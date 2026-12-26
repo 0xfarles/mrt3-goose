@@ -103,6 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--target-scope",
         choices=(
+            "depth_decoder",
             "temporal_decoder",
             "temporal_decoder_and_depth",
             "temporal_decoder_and_encoder",

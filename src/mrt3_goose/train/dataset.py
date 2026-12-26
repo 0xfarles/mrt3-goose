@@ -623,9 +623,14 @@ def build_deterministic_eval_batches(
     cfg_audio: float = 0.6,
     cfg_role: float = 3.6,
 ) -> list[TrainingBatch]:
-    """Build reproducible validation batches matching Hello A2A inference defaults."""
+    """Build reproducible validation batches on original (unshifted) val slices when available."""
     if not val_shards:
         return []
+
+    # Exclude pitch-shifted (__p+-N) copies from validation whenever original slices exist
+    # so validation loss compares shifted vs. unshifted training arms apples-to-apples.
+    orig_val = [s for s in val_shards if not is_pitch_shifted_shard(s.slice_id)]
+    eval_pool = orig_val if orig_val else list(val_shards)
 
     n_batches = num_batches if num_batches is not None else cfg.eval_num_batches
     w = cfg.window_frames
@@ -641,9 +646,9 @@ def build_deterministic_eval_batches(
         roles_used: list[str] = []
 
         for b_idx in range(batch_size):
-            loaded = val_shards[sample_idx % len(val_shards)]
+            loaded = eval_pool[sample_idx % len(eval_pool)]
             avail = tuple(r for r in cfg.roles if r in loaded.available_roles)
-            role = avail[(sample_idx // len(val_shards)) % len(avail)]
+            role = avail[(sample_idx // len(eval_pool)) % len(avail)]
             sample_idx += 1
 
             max_start = max(0, loaded.aligned_frames - w)

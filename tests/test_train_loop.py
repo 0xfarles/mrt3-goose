@@ -611,6 +611,12 @@ def test_sampler_caps_pitch_shifted_shard_probability(tmp_path: Path) -> None:
     s_orig = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32, max_shifted_prob=0.0))
     assert float(np.sum(s_orig.shard_probs[shifted_idx])) == pytest.approx(0.0, abs=1e-9)
 
+    # Validation batches must evaluate strictly on original (unshifted) slices when present
+    eval_batches = build_deterministic_eval_batches(
+        loaded, TrainDataConfig(window_frames=32), batch_size=2, num_batches=3
+    )
+    assert all("__p" not in sid for eb in eval_batches for sid in eb.slice_ids)
+
 
 def test_training_logs_step0_base_val_and_per_rvq_losses(tmp_path: Path) -> None:
     """Step-0 validation anchor and 12-level per_rvq_loss are logged cleanly."""

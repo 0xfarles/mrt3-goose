@@ -16,6 +16,7 @@ VALID_CODEC_BACKENDS = frozenset({"auto", "mlx", "jax"})
 VALID_DTYPES = frozenset({"float32", "bfloat16", "float16"})
 VALID_LORA_SCOPES = frozenset(
     {
+        "depth_decoder",
         "temporal_decoder",
         "temporal_decoder_and_depth",
         "temporal_decoder_and_encoder",
