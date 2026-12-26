@@ -1,0 +1,78 @@
+# Production Multi-Show Goose LoRA SFT Configuration (AGENTS.md Section 5)
+# Fits comfortably on a single Vast.ai / RunPod L40S 48 GB (~24-30 GB VRAM) or
+# A100/H100 80 GB (increase window_frames to 1000 for full 40 s context on 80 GB).
+
+shards_dir: data/shards
+
+lora:
+  rank: 16
+  alpha: 32.0
+  target_scope: temporal_decoder
+  include_self_attention: true
+  include_cross_attention: true
+  include_ffn: true
+  dtype: float32                # fp32 master weights (~45 MB); cast to bf16 on forward
+
+data:
+  window_frames: 500            # 20 s @ 25 Hz (set 1000 on 80 GB A100/H100 for full 40 s)
+  trim_edge_frames: 0
+  val_fraction: 0.15            # deterministic track-level holdout (zero track leakage)
+  split_seed: 42
+  # AGENTS.md Section 4 target dynamic balance
+  energy_weights:
+    groove: 0.40
+    build: 0.30
+    quiet: 0.15
+    peak: 0.15
+  roles:
+    - bass
+    - drums
+    - other
+    - bass+drums
+    - bass+other
+    - drums+other
+    - bass+drums+other
+  role_weights:
+    bass+drums+other: 0.34
+    bass: 0.11
+    drums: 0.11
+    other: 0.11
+    bass+drums: 0.11
+    bass+other: 0.11
+    drums+other: 0.11
+  # AGENTS.md Section 5: keep live Hello A2A knobs responsive across operating ranges
+  style_range: [-1.0, 4.0]
+  audio_range: [0.0, 2.0]
+  role_range: [-1.0, 4.0]
+  style_mask_prob: 0.15
+  guitar_mask_prob: 0.05
+  role_mask_prob: 0.20
+  # Match Hello A2A default style_rvq_levels=6 (50%), full 12 (35%), random k in 1..11 (15%)
+  style_suffix_prob_k6: 0.50
+  style_suffix_prob_k12: 0.35
+  eval_num_batches: 8
+
+optim:
+  learning_rate: 1.0e-4
+  min_learning_rate: 1.0e-5
+  warmup_steps: 100
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+
+loop:
+  max_steps: 3000
+  micro_batch_size: 2
+  grad_accum_steps: 4           # effective batch = 8 (160 s of music per step)
+  compute_dtype: bfloat16
+  base_param_dtype: bfloat16    # frozen 2.3B weights = 4.6 GB VRAM
+  remat: true                   # per-transformer-block gradient checkpointing
+  dropout_enabled: true
+  # Responsiveness guard (AGENTS.md Section 5): prevent auto-looping memorized grooves
+  decoder_token_dropout_prob: 0.15
+  decoder_corruption_mode: random_token
+  mask_invalid_codebook_logits: false
+  log_every: 10
+  eval_every: 100
+  save_every: 250
+  seed: 42
+  out_dir: data/checkpoints/goose_lora_r16

@@ -1,4 +1,4 @@
-"""YAML configuration schemas and validation for Milestone 1 (demix & QA)."""
+"""YAML configuration schemas and validation for mrt3-goose pipelines."""
 
 from __future__ import annotations
 
@@ -13,11 +13,28 @@ from mrt3_goose.audio import TARGET_SAMPLE_RATE
 VALID_DEVICES = frozenset({"auto", "mps", "cuda", "cpu"})
 VALID_COMBINE_STRATEGIES = frozenset({"direct", "avg_fft", "min_fft"})
 VALID_CODEC_BACKENDS = frozenset({"auto", "mlx", "jax"})
+VALID_DTYPES = frozenset({"float32", "bfloat16", "float16"})
+VALID_LORA_SCOPES = frozenset(
+    {"temporal_decoder", "temporal_decoder_and_encoder", "all_transformers"}
+)
+VALID_CORRUPTION_MODES = frozenset({"random_token", "sos"})
+CANONICAL_ROLE_NAMES: tuple[str, ...] = (
+    "bass",
+    "drums",
+    "other",
+    "bass+drums",
+    "bass+other",
+    "drums+other",
+    "bass+drums+other",
+)
 
 DEFAULT_CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"
 DEFAULT_DEMIX_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "demix_default.yaml"
 DEFAULT_QA_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "qa_default.yaml"
+DEFAULT_AUGMENT_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "augment_default.yaml"
 DEFAULT_TOKENIZE_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "tokenize_default.yaml"
+DEFAULT_TRAIN_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "train_lora_default.yaml"
+DEFAULT_GATE3_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "train_gate3_overfit.yaml"
 
 
 @dataclass(frozen=True)
@@ -345,3 +362,282 @@ def load_tokenize_config(path: Path | None = None) -> TokenizeConfig:
     if "include_audit_decisions" in raw and raw["include_audit_decisions"] is not None:
         raw["include_audit_decisions"] = tuple(str(d) for d in raw["include_audit_decisions"])
     return TokenizeConfig(**raw)
+
+
+@dataclass(frozen=True)
+class AugmentConfig:
+    """Configuration for locked multi-stem Rubber Band pitch-shift augmentation."""
+
+    sample_rate: int = TARGET_SAMPLE_RATE
+    output_subtype: str = "PCM_24"
+    semitones: tuple[float, ...] = (-2.0, -1.0, 1.0, 2.0)
+    crispness: int = 5
+    preserve_formant: bool = False
+    shift_drums: bool = True
+    max_parity_delta_samples: int = 256
+    rubberband_bin: str = "rubberband"
+    include_buckets: tuple[str, ...] = ("green",)
+    include_audit_decisions: tuple[str, ...] = ("keep",)
+    out_dir: str = "data/slices_augmented"
+
+    def __post_init__(self) -> None:
+        assert self.sample_rate == TARGET_SAMPLE_RATE, (
+            f"Augment sample_rate must be {TARGET_SAMPLE_RATE} Hz per AGENTS.md."
+        )
+        if not self.semitones:
+            raise ValueError("AugmentConfig.semitones must contain at least one non-zero shift.")
+        for st in self.semitones:
+            if float(st) == 0.0:
+                raise ValueError("Semitone shift of 0.0 is invalid; omit unshifted copies.")
+            if abs(float(st)) > 6.0:
+                raise ValueError(
+                    f"Semitone shift {st} exceeds safe musical range [-6, +6] semitones."
+                )
+        if not (0 <= self.crispness <= 6):
+            raise ValueError(f"Rubber Band crispness must be in [0, 6], got {self.crispness}.")
+        if self.max_parity_delta_samples < 0:
+            raise ValueError("max_parity_delta_samples must be >= 0.")
+
+
+@dataclass(frozen=True)
+class TrainLoRASpec:
+    """Pure-Python LoRA config section (zero JAX import in config.py)."""
+
+    rank: int = 16
+    alpha: float = 32.0
+    target_scope: str = "temporal_decoder"
+    include_self_attention: bool = True
+    include_cross_attention: bool = True
+    include_ffn: bool = True
+    dtype: str = "float32"
+
+    def __post_init__(self) -> None:
+        if self.rank <= 0:
+            raise ValueError(f"LoRA rank must be > 0, got {self.rank}.")
+        if self.alpha <= 0.0:
+            raise ValueError(f"LoRA alpha must be > 0, got {self.alpha}.")
+        if self.target_scope not in VALID_LORA_SCOPES:
+            raise ValueError(
+                f"Invalid target_scope '{self.target_scope}'. "
+                f"Expected one of {sorted(VALID_LORA_SCOPES)}."
+            )
+        if not (
+            self.include_self_attention or self.include_cross_attention or self.include_ffn
+        ):
+            raise ValueError("At least one LoRA projection family must be enabled.")
+        if self.dtype not in VALID_DTYPES:
+            raise ValueError(f"Invalid LoRA dtype '{self.dtype}'.")
+
+
+@dataclass(frozen=True)
+class TrainDataConfig:
+    """Dataset sampling, energy-state balance, guidance range, and MusicCoCa masking."""
+
+    window_frames: int = 500
+    trim_edge_frames: int = 0
+    val_fraction: float = 0.15
+    split_seed: int = 42
+    explicit_val_tracks: tuple[str, ...] = ()
+    energy_weights: dict[str, float] = field(
+        default_factory=lambda: {
+            "groove": 0.40,
+            "build": 0.30,
+            "quiet": 0.15,
+            "peak": 0.15,
+        }
+    )
+    roles: tuple[str, ...] = CANONICAL_ROLE_NAMES
+    role_weights: dict[str, float] | None = None
+    style_range: tuple[float, float] = (-1.0, 4.0)
+    audio_range: tuple[float, float] = (0.0, 2.0)
+    role_range: tuple[float, float] = (-1.0, 4.0)
+    style_mask_prob: float = 0.15
+    guitar_mask_prob: float = 0.05
+    role_mask_prob: float = 0.20
+    style_suffix_prob_k6: float = 0.50
+    style_suffix_prob_k12: float = 0.35
+    eval_num_batches: int = 4
+
+    def __post_init__(self) -> None:
+        if self.window_frames <= 0:
+            raise ValueError(f"window_frames must be > 0, got {self.window_frames}.")
+        if self.trim_edge_frames < 0:
+            raise ValueError("trim_edge_frames must be >= 0.")
+        if not (0.0 <= self.val_fraction < 1.0):
+            raise ValueError(f"val_fraction must be in [0, 1), got {self.val_fraction}.")
+        if not self.roles:
+            raise ValueError("TrainDataConfig.roles cannot be empty.")
+        unknown = [r for r in self.roles if r not in CANONICAL_ROLE_NAMES]
+        if unknown:
+            raise ValueError(f"Unknown roles in TrainDataConfig: {unknown}")
+        if self.role_weights is not None:
+            for r, w in self.role_weights.items():
+                if r not in CANONICAL_ROLE_NAMES:
+                    raise ValueError(f"Unknown role '{r}' in role_weights.")
+                if w < 0.0:
+                    raise ValueError(f"Negative role weight for '{r}': {w}")
+            if sum(self.role_weights.get(r, 0.0) for r in self.roles) <= 0.0:
+                raise ValueError("role_weights must assign positive mass to active roles.")
+        if any(w < 0.0 for w in self.energy_weights.values()):
+            raise ValueError("energy_weights must be non-negative.")
+        if self.style_range[0] > self.style_range[1]:
+            raise ValueError(f"Invalid style_range {self.style_range}.")
+        if self.audio_range[0] > self.audio_range[1]:
+            raise ValueError(f"Invalid audio_range {self.audio_range}.")
+        if self.role_range[0] > self.role_range[1]:
+            raise ValueError(f"Invalid role_range {self.role_range}.")
+        for name, p in (
+            ("style_mask_prob", self.style_mask_prob),
+            ("guitar_mask_prob", self.guitar_mask_prob),
+            ("role_mask_prob", self.role_mask_prob),
+            ("style_suffix_prob_k6", self.style_suffix_prob_k6),
+            ("style_suffix_prob_k12", self.style_suffix_prob_k12),
+        ):
+            if not (0.0 <= p <= 1.0):
+                raise ValueError(f"{name} must be in [0, 1], got {p}.")
+        if self.style_suffix_prob_k6 + self.style_suffix_prob_k12 > 1.0 + 1e-9:
+            raise ValueError(
+                "style_suffix_prob_k6 + style_suffix_prob_k12 cannot exceed 1.0."
+            )
+        if self.eval_num_batches <= 0:
+            raise ValueError("eval_num_batches must be > 0.")
+
+
+@dataclass(frozen=True)
+class TrainOptimConfig:
+    """Optimizer and LR schedule hyperparameters for LoRA AdamW updates."""
+
+    learning_rate: float = 1e-4
+    min_learning_rate: float = 1e-5
+    warmup_steps: int = 100
+    weight_decay: float = 0.01
+    grad_clip_norm: float = 1.0
+    adam_b1: float = 0.9
+    adam_b2: float = 0.999
+    adam_eps: float = 1e-8
+
+    def __post_init__(self) -> None:
+        if self.learning_rate <= 0.0:
+            raise ValueError("learning_rate must be > 0.")
+        if self.min_learning_rate < 0.0 or self.min_learning_rate > self.learning_rate:
+            raise ValueError("min_learning_rate must be in [0, learning_rate].")
+        if self.warmup_steps < 0:
+            raise ValueError("warmup_steps must be >= 0.")
+        if self.weight_decay < 0.0:
+            raise ValueError("weight_decay must be >= 0.")
+        if self.grad_clip_norm <= 0.0:
+            raise ValueError("grad_clip_norm must be > 0.")
+
+
+@dataclass(frozen=True)
+class TrainLoopConfig:
+    """Execution, precision, rematerialization, responsiveness guards, and checkpointing."""
+
+    max_steps: int = 3000
+    micro_batch_size: int = 2
+    grad_accum_steps: int = 4
+    compute_dtype: str = "bfloat16"
+    base_param_dtype: str = "bfloat16"
+    remat: bool = True
+    dropout_enabled: bool = True
+    decoder_token_dropout_prob: float = 0.15
+    decoder_corruption_mode: str = "random_token"
+    mask_invalid_codebook_logits: bool = False
+    log_every: int = 10
+    eval_every: int = 100
+    save_every: int = 250
+    seed: int = 42
+    out_dir: str = "data/checkpoints/lora_run"
+
+    def __post_init__(self) -> None:
+        if self.max_steps <= 0:
+            raise ValueError("max_steps must be > 0.")
+        if self.micro_batch_size <= 0 or self.grad_accum_steps <= 0:
+            raise ValueError("micro_batch_size and grad_accum_steps must be > 0.")
+        if self.compute_dtype not in VALID_DTYPES:
+            raise ValueError(f"Invalid compute_dtype '{self.compute_dtype}'.")
+        if self.base_param_dtype not in VALID_DTYPES:
+            raise ValueError(f"Invalid base_param_dtype '{self.base_param_dtype}'.")
+        if not (0.0 <= self.decoder_token_dropout_prob <= 1.0):
+            raise ValueError("decoder_token_dropout_prob must be in [0, 1].")
+        if self.decoder_corruption_mode not in VALID_CORRUPTION_MODES:
+            raise ValueError(
+                f"Invalid decoder_corruption_mode '{self.decoder_corruption_mode}'."
+            )
+        if self.log_every <= 0 or self.eval_every <= 0 or self.save_every <= 0:
+            raise ValueError("log_every, eval_every, and save_every must be > 0.")
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """Top-level configuration for JAX/Flax MRT3 LoRA SFT training."""
+
+    shards_dir: str = "data/shards"
+    lora: TrainLoRASpec = field(default_factory=TrainLoRASpec)
+    data: TrainDataConfig = field(default_factory=TrainDataConfig)
+    optim: TrainOptimConfig = field(default_factory=TrainOptimConfig)
+    loop: TrainLoopConfig = field(default_factory=TrainLoopConfig)
+
+
+def load_augment_config(path: Path | None = None) -> AugmentConfig:
+    """Load and validate a pitch-shift augmentation YAML configuration file."""
+    cfg_path = Path(path) if path is not None else DEFAULT_AUGMENT_CONFIG_PATH
+    raw = dict(_read_yaml(cfg_path))
+    if "semitones" in raw and raw["semitones"] is not None:
+        raw["semitones"] = tuple(float(s) for s in raw["semitones"])
+    if "include_buckets" in raw and raw["include_buckets"] is not None:
+        raw["include_buckets"] = tuple(str(b) for b in raw["include_buckets"])
+    if "include_audit_decisions" in raw and raw["include_audit_decisions"] is not None:
+        raw["include_audit_decisions"] = tuple(str(d) for d in raw["include_audit_decisions"])
+    return AugmentConfig(**raw)
+
+
+def load_train_config(path: Path | None = None) -> TrainConfig:
+    """Load and validate a LoRA training YAML configuration file."""
+    cfg_path = Path(path) if path is not None else DEFAULT_TRAIN_CONFIG_PATH
+    raw = dict(_read_yaml(cfg_path))
+
+    lora_cfg = TrainLoRASpec(**raw.get("lora", {}))
+
+    data_raw = dict(raw.get("data", {}))
+    if "explicit_val_tracks" in data_raw and data_raw["explicit_val_tracks"] is not None:
+        data_raw["explicit_val_tracks"] = tuple(str(t) for t in data_raw["explicit_val_tracks"])
+    if "roles" in data_raw and data_raw["roles"] is not None:
+        data_raw["roles"] = tuple(str(r) for r in data_raw["roles"])
+    if "energy_weights" in data_raw and data_raw["energy_weights"] is not None:
+        data_raw["energy_weights"] = {
+            str(k): float(v) for k, v in data_raw["energy_weights"].items()
+        }
+    if "role_weights" in data_raw and data_raw["role_weights"] is not None:
+        data_raw["role_weights"] = {
+            str(k): float(v) for k, v in data_raw["role_weights"].items()
+        }
+    for rng_key in ("style_range", "audio_range", "role_range"):
+        if rng_key in data_raw and data_raw[rng_key] is not None:
+            vals = data_raw[rng_key]
+            assert len(vals) == 2, f"Expected 2-element list for {rng_key}, got {vals}"
+            data_raw[rng_key] = (float(vals[0]), float(vals[1]))
+    data_cfg = TrainDataConfig(**data_raw)
+
+    optim_raw = dict(raw.get("optim", {}))
+    for float_key in (
+        "learning_rate",
+        "min_learning_rate",
+        "weight_decay",
+        "grad_clip_norm",
+        "adam_b1",
+        "adam_b2",
+        "adam_eps",
+    ):
+        if float_key in optim_raw and optim_raw[float_key] is not None:
+            optim_raw[float_key] = float(optim_raw[float_key])
+    optim_cfg = TrainOptimConfig(**optim_raw)
+
+    loop_cfg = TrainLoopConfig(**raw.get("loop", {}))
+    return TrainConfig(
+        shards_dir=str(raw.get("shards_dir", "data/shards")),
+        lora=lora_cfg,
+        data=data_cfg,
+        optim=optim_cfg,
+        loop=loop_cfg,
+    )

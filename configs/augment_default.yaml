@@ -1,0 +1,32 @@
+# Locked multi-stem Rubber Band pitch-shift augmentation config (AGENTS.md Rule 3.4)
+# Processes all 4 stems (drums, bass, guitar, other) with identical Rubber Band
+# parameters and enforces 48 kHz stereo PCM + exact sample-count parity.
+
+sample_rate: 48000
+output_subtype: PCM_24
+
+# Musical ±1, ±2 semitone transpositions (5x dataset expansion with originals)
+semitones:
+  - -2
+  - -1
+  - 1
+  - 2
+
+# Rubber Band crispness (0..6; 5 = smooth/crisp balance for live instruments)
+crispness: 5
+preserve_formant: false
+
+# Strictly true by default per AGENTS.md Rule 3.4 so all 4 stems remain locked
+shift_drums: true
+
+# Max allowed Rubber Band frame-edge sample delta before failing loudly (256 = 5.3 ms)
+max_parity_delta_samples: 256
+rubberband_bin: rubberband
+
+# QA filtering when qa_manifest.json / audit_decisions.json are provided
+include_buckets:
+  - green
+include_audit_decisions:
+  - keep
+
+out_dir: data/slices_augmented

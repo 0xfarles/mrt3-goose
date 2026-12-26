@@ -78,8 +78,12 @@ dev = [
 mrt3-inspect-flac = "mrt3_goose.cli.inspect_flac:main"
 mrt3-demix = "mrt3_goose.cli.demix:main"
 mrt3-qa = "mrt3_goose.cli.qa:main"
+mrt3-augment = "mrt3_goose.cli.augment:main"
 mrt3-tokenize = "mrt3_goose.cli.tokenize:main"
 mrt3-verify-parity = "mrt3_goose.cli.verify_parity:main"
+mrt3-train = "mrt3_goose.cli.train:main"
+mrt3-export = "mrt3_goose.cli.export:main"
+mrt3-eval = "mrt3_goose.cli.eval:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mrt3_goose"]
@@ -98,3 +102,4 @@ ignore = ["B008"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/mrt3_goose/qa/audit_html.py" = ["E501"]
+"src/mrt3_goose/export/batch_eval.py" = ["E501"]

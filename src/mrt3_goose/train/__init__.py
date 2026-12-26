@@ -1,5 +1,17 @@
-"""Teacher-forced JAX/Flax MRT3 forward pass, functional LoRA, and weight merge."""
+"""Teacher-forced JAX/Flax MRT3 forward pass, dataset loader, functional LoRA, and trainer."""
 
+from mrt3_goose.train.dataset import (
+    LoadedShard,
+    ShardBatchSampler,
+    TrainingBatch,
+    apply_style_suffix_mask,
+    build_deterministic_eval_batches,
+    canonical_track_id,
+    compute_energy_sampling_weights,
+    discover_shard_paths,
+    load_shards,
+    split_shards_by_track,
+)
 from mrt3_goose.train.forward import (
     ForwardOutputs,
     MagentaRTA2AMicro,
@@ -12,6 +24,13 @@ from mrt3_goose.train.forward import (
     load_depthformer_params_from_checkpoint,
     streaming_teacher_forced_reference,
     teacher_forced_forward,
+)
+from mrt3_goose.train.loop import (
+    TrainResult,
+    build_lr_schedule,
+    build_optimizer,
+    run_lora_training,
+    to_lora_config,
 )
 from mrt3_goose.train.lora import (
     LoRAConfig,
@@ -29,21 +48,36 @@ __all__ = [
     "ForwardOutputs",
     "LoRAConfig",
     "LoRAPair",
+    "LoadedShard",
     "MagentaRTA2AMicro",
     "ParityReport",
+    "ShardBatchSampler",
     "StreamingReferenceOutputs",
+    "TrainResult",
+    "TrainingBatch",
     "apply_lora_deltas",
+    "apply_style_suffix_mask",
     "build_a2a_encoder_decoder",
+    "build_deterministic_eval_batches",
+    "build_lr_schedule",
+    "build_optimizer",
+    "canonical_track_id",
     "compare_parallel_vs_streaming",
+    "compute_energy_sampling_weights",
     "compute_rvq_cross_entropy_loss",
     "count_lora_parameters",
+    "discover_shard_paths",
     "find_lora_targets",
     "init_a2a_params",
     "init_lora_params",
     "load_depthformer_params_from_checkpoint",
     "load_lora_safetensors",
+    "load_shards",
     "merge_lora_to_safetensors",
+    "run_lora_training",
     "save_lora_safetensors",
+    "split_shards_by_track",
     "streaming_teacher_forced_reference",
     "teacher_forced_forward",
+    "to_lora_config",
 ]

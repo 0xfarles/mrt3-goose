@@ -1,0 +1,199 @@
+"""CLI entrypoint for JAX/Flax MRT3 LoRA SFT training."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+
+from mrt3_goose.config import DEFAULT_TRAIN_CONFIG_PATH, load_train_config
+from mrt3_goose.train.loop import run_lora_training
+
+logger = logging.getLogger(__name__)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mrt3-train",
+        description=(
+            "Fine-tune Magenta RealTime 3 (A2A) temporal decoder via functional JAX/Flax LoRA "
+            "on pre-tokenized 25 Hz .npz shards."
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_TRAIN_CONFIG_PATH,
+        help="Path to LoRA training YAML config (e.g. configs/train_lora_default.yaml).",
+    )
+    parser.add_argument(
+        "--shards-dir",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="One or more .npz shard files or directories (defaults to config shards_dir).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Path to frozen mrt3_base.safetensors checkpoint (required unless --micro).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output directory for LoRA checkpoints and JSONL metrics.",
+    )
+    parser.add_argument(
+        "--micro",
+        action="store_true",
+        help="Run on MagentaRTA2AMicro (2 layers, 64d) for fast local CPU smoke tests.",
+    )
+    parser.add_argument(
+        "--resume-from",
+        type=Path,
+        default=None,
+        help="Resume from an existing run directory, checkpoints dir, or lora_*.safetensors.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Override maximum optimizer steps.",
+    )
+    parser.add_argument(
+        "--window-frames",
+        type=int,
+        default=None,
+        help="Override training crop length in 25 Hz frames (e.g. 500=20s, 1000=40s).",
+    )
+    parser.add_argument(
+        "--micro-batch-size",
+        type=int,
+        default=None,
+        help="Override micro-batch size per gradient accumulation step.",
+    )
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=None,
+        help="Override gradient accumulation steps.",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Override peak learning rate.",
+    )
+    parser.add_argument(
+        "--rank",
+        type=int,
+        default=None,
+        help="Override LoRA rank (alpha scales proportionally if --alpha omitted).",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=None,
+        help="Override LoRA alpha.",
+    )
+    parser.add_argument(
+        "--compute-dtype",
+        choices=("float32", "bfloat16", "float16"),
+        default=None,
+        help="Override forward compute dtype.",
+    )
+    parser.add_argument(
+        "--no-remat",
+        action="store_true",
+        help="Disable per-transformer-block gradient checkpointing.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Override PRNG seed.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate shards, split, and schedule without allocating weights or training.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    cfg = load_train_config(args.config)
+    lora = cfg.lora
+    data = cfg.data
+    optim = cfg.optim
+    loop = cfg.loop
+
+    if args.rank is not None:
+        new_alpha = args.alpha if args.alpha is not None else float(args.rank * 2)
+        lora = replace(lora, rank=args.rank, alpha=new_alpha)
+    elif args.alpha is not None:
+        lora = replace(lora, alpha=args.alpha)
+
+    if args.window_frames is not None:
+        data = replace(data, window_frames=args.window_frames)
+    if args.lr is not None:
+        min_lr = min(optim.min_learning_rate, args.lr)
+        optim = replace(optim, learning_rate=args.lr, min_learning_rate=min_lr)
+
+    if args.max_steps is not None:
+        loop = replace(loop, max_steps=args.max_steps)
+    if args.micro_batch_size is not None:
+        loop = replace(loop, micro_batch_size=args.micro_batch_size)
+    if args.grad_accum_steps is not None:
+        loop = replace(loop, grad_accum_steps=args.grad_accum_steps)
+    if args.compute_dtype is not None:
+        loop = replace(loop, compute_dtype=args.compute_dtype)
+    elif args.micro:
+        # Micro CPU smoke runs default cleanly to float32 unless user explicitly set dtype
+        loop = replace(loop, compute_dtype="float32", base_param_dtype="float32")
+    if args.no_remat:
+        loop = replace(loop, remat=False)
+    if args.seed is not None:
+        loop = replace(loop, seed=args.seed)
+
+    cfg = replace(cfg, lora=lora, data=data, optim=optim, loop=loop)
+    shard_inputs = list(args.shards_dir) if args.shards_dir else [Path(cfg.shards_dir)]
+    out_dir = Path(args.out_dir) if args.out_dir is not None else Path(cfg.loop.out_dir)
+
+    result = run_lora_training(
+        cfg,
+        shard_inputs=shard_inputs,
+        checkpoint_path=args.checkpoint,
+        out_dir=out_dir,
+        micro=args.micro,
+        resume_from=args.resume_from,
+        dry_run=args.dry_run,
+    )
+
+    if result.dry_run:
+        print(
+            f"Dry-run OK: train_shards={result.num_train_shards}, "
+            f"val_shards={result.num_val_shards}, max_steps={cfg.loop.max_steps}"
+        )
+    else:
+        print(
+            f"Train complete: steps={result.start_step}->{result.final_step} | "
+            f"loss {result.initial_loss:.4f} -> {result.final_loss:.4f} | "
+            f"elapsed={result.elapsed_sec:.2f}s | adapter={result.latest_adapter_path}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

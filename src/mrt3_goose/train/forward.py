@@ -289,16 +289,64 @@ def compute_rvq_cross_entropy_loss(
     return total_loss, per_rvq_loss
 
 
+def _run_transformer_with_remat(
+    transformer_mod: Any,
+    x: sl.Sequence,
+    *,
+    training: bool,
+    constants: dict[str, Any] | None,
+) -> sl.Sequence:
+    """Apply `nn.remat` gradient checkpointing around every transformer block `x_layers_i`."""
+    for child in transformer_mod.layers:
+        remat_block = nn.remat(
+            lambda mod, seq, c: mod.layer(seq, training=training, constants=c),
+            prevent_cse=False,
+        )
+        x = remat_block(child, x, constants)
+    return x
+
+
+def _run_serial_with_transformer_remat(
+    serial_mod: Any,
+    x: sl.Sequence,
+    *,
+    training: bool,
+    constants: dict[str, Any] | None = None,
+) -> sl.Sequence:
+    """Execute a `sl.Serial` body with per-block `nn.remat` on nested `SLTransformer` modules."""
+    for child in serial_mod.layers:
+        if getattr(child, "name", None) == "transformer" and hasattr(child, "layers"):
+            x = _run_transformer_with_remat(
+                child,
+                x,
+                training=training,
+                constants=constants,
+            )
+        else:
+            x = child.layer(x, training=training, constants=constants)
+    return x
+
+
 def _parallel_teacher_forced_method(
     module: depthformer.EncoderDecoder,
     source_seq: sl.Sequence,
     target_seq: sl.Sequence,
     temporal_target_seq: sl.Sequence,
     training: bool,
+    use_remat: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Parallel teacher-forced forward pass returning `(temporal_outputs, depth_logits)`."""
     # 1. Encoder pass (bypasses upstream EncoderDecoder.encode() bug calling encoder.layer)
-    encoded = module.encoder.body.layer(source_seq, training=training)
+    if use_remat:
+        encoded = _run_serial_with_transformer_remat(
+            module.encoder.body,
+            source_seq,
+            training=training,
+            constants=None,
+        )
+    else:
+        encoded = module.encoder.body.layer(source_seq, training=training)
+
     constants: dict[str, Any] = {}
     if module.config.conditioning_name is not None:
         constants[module.config.conditioning_name] = encoded
@@ -320,11 +368,19 @@ def _parallel_teacher_forced_method(
     embedded_temporal: sl.Sequence = decoder.embedder(padded_temporal, training=training)
     temporal_inputs = embedded_temporal.apply_values(jnp.mean, axis=-2)[:, :-1]
 
-    temporal_outputs = decoder.temporal_body.layer(
-        temporal_inputs,
-        training=training,
-        constants=constants,
-    )
+    if use_remat:
+        temporal_outputs = _run_serial_with_transformer_remat(
+            decoder.temporal_body,
+            temporal_inputs,
+            training=training,
+            constants=constants,
+        )
+    else:
+        temporal_outputs = decoder.temporal_body.layer(
+            temporal_inputs,
+            training=training,
+            constants=constants,
+        )
 
     # Reuse clean embeddings directly when no past-token corruption is active
     if temporal_target_seq is target_seq:
@@ -349,8 +405,18 @@ def _parallel_teacher_forced_method(
             axis=-2,
         )
     )
+    flat_depth_inputs = depthformer._flatten_batch_time(depth_inputs)
+    if use_remat:
+        flat_depth_outputs = _run_serial_with_transformer_remat(
+            decoder.depth_body,
+            flat_depth_inputs,
+            training=training,
+            constants=None,
+        )
+    else:
+        flat_depth_outputs = decoder.depth_body(flat_depth_inputs, training=training)
     depth_outputs = depthformer._unflatten_batch_time(
-        decoder.depth_body(depthformer._flatten_batch_time(depth_inputs), training=training),
+        flat_depth_outputs,
         batch_size=batch_size,
     )
 
@@ -375,6 +441,7 @@ def teacher_forced_forward(
     decoder_token_dropout_prob: float = 0.0,
     decoder_corruption_mode: str = "random_token",
     mask_invalid_codebook_logits: bool = False,
+    remat: bool = False,
 ) -> ForwardOutputs:
     """Run parallel teacher-forced forward pass with optional functional LoRA.
 
@@ -455,6 +522,7 @@ def teacher_forced_forward(
         target_seq,
         temporal_target_seq,
         training,
+        remat,
         rngs=apply_rngs,
         method=_parallel_teacher_forced_method,
     )

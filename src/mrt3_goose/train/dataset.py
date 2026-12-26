@@ -1,0 +1,561 @@
+"""Sharded `.npz` dataset loader & balanced batch sampler for MRT3 A2A LoRA training.
+
+Enforces AGENTS.md invariants:
+- Consumes offline pre-tokenized `.npz` shards (zero audio codecs in training loop).
+- Strict 8-frame (320 ms) look-ahead alignment via `align_input_and_target`.
+- Deterministic track-level train/val splitting (never splits slices or pitch-shifted
+  transpositions of the same song across train and validation).
+- Energy-state balanced sampling (`40% groove / 30% build / 15% quiet / 15% peak`).
+- Live-knob CFG guidance sampling across normal operating ranges plus MusicCoCa suffix
+  masking (`k = 6` matching Hello A2A's `style_rvq_levels = 6`, `k = 12`, and random `k`).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from mrt3_goose.config import TrainDataConfig
+from mrt3_goose.tokenize.alignment import (
+    ENCODER_NUM_CHANNELS,
+    FRAME_RATE_HZ,
+    INPUT_RVQ_LEVELS,
+    MASK_TOKEN_RAW,
+    STYLE_RVQ_LEVELS,
+    TARGET_RVQ_LEVELS,
+    align_input_and_target,
+    encode_target_unique_tokens,
+    expand_style_windows_to_frames,
+    pack_encoder_inputs,
+    sample_training_guidance,
+)
+from mrt3_goose.tokenize.sharder import TokenShard, load_token_shard
+
+logger = logging.getLogger(__name__)
+
+_PITCH_SUFFIX_RE = re.compile(r"__p[+-]\d+(?:d\d+)?$")
+_SLICE_SUFFIX_RE = re.compile(r"__s\d+$")
+
+
+@dataclass(frozen=True)
+class LoadedShard:
+    """One pre-tokenized `.npz` shard loaded into RAM with canonical split/sampling metadata."""
+
+    shard: TokenShard
+    shard_path: Path
+    slice_id: str
+    track_id: str
+    energy_state: str
+    aligned_frames: int
+    available_roles: tuple[str, ...]
+
+    @property
+    def aligned_duration_sec(self) -> float:
+        return self.aligned_frames / float(FRAME_RATE_HZ)
+
+
+@dataclass(frozen=True)
+class TrainingBatch:
+    """Collated parallel teacher-forcing batch ready for `teacher_forced_forward`."""
+
+    source_tokens: np.ndarray  # (B, T, 24) int32
+    target_unique_tokens: np.ndarray  # (B, T, 12) int32
+    valid_mask: np.ndarray  # (B, T) bool
+    slice_ids: tuple[str, ...]
+    roles: tuple[str, ...]
+
+
+def canonical_track_id(slice_id: str, metadata_track_id: str | None = None) -> str:
+    """Resolve canonical song-level `track_id` stripping slice (`__sNNN`) and pitch (`__p±N`) tags.
+
+    Guarantees that multiple slices and ±1/±2 semitone pitch-shifted copies of the same
+    track ALWAYS share one `track_id` and never leak across train/val splits.
+    """
+    base = (metadata_track_id or "").strip()
+    if base:
+        base = _PITCH_SUFFIX_RE.sub("", base)
+        return base
+    cleaned = _PITCH_SUFFIX_RE.sub("", slice_id.strip())
+    cleaned = _SLICE_SUFFIX_RE.sub("", cleaned)
+    return cleaned or slice_id
+
+
+def discover_shard_paths(inputs: Sequence[Path]) -> list[Path]:
+    """Discover `.npz` token shard files deterministically from files or directories."""
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for raw in inputs:
+        path = Path(raw)
+        if not path.exists():
+            raise FileNotFoundError(f"Shard path does not exist: {path}")
+        if path.is_file():
+            if path.suffix.lower() != ".npz":
+                raise ValueError(f"Expected .npz token shard, got {path}")
+            rp = path.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                paths.append(path)
+        elif path.is_dir():
+            for cand in sorted(path.rglob("*.npz")):
+                if cand.name.startswith("."):
+                    continue
+                rp = cand.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    paths.append(cand)
+    return paths
+
+
+def load_shards(
+    shard_inputs: Sequence[Path],
+    *,
+    trim_edge_frames: int = 0,
+    allowed_roles: Sequence[str] | None = None,
+) -> list[LoadedShard]:
+    """Load pre-tokenized `.npz` shards into RAM and validate frame alignment & roles."""
+    shard_paths = discover_shard_paths(shard_inputs)
+    if not shard_paths:
+        raise FileNotFoundError(f"No .npz token shards found under {list(shard_inputs)}")
+
+    allowed_set = set(allowed_roles) if allowed_roles is not None else None
+    loaded: list[LoadedShard] = []
+    for sp in shard_paths:
+        shard = load_token_shard(sp)
+        num_frames = int(shard.guitar_tokens.shape[0])
+        aligned_frames = num_frames - 2 * trim_edge_frames - shard.lookahead_frames
+        if aligned_frames <= 0:
+            raise ValueError(
+                f"Shard '{shard.slice_id}' ({sp}) has {num_frames} frames, too short for "
+                f"trim_edge_frames={trim_edge_frames} and "
+                f"lookahead_frames={shard.lookahead_frames}."
+            )
+
+        avail_roles = tuple(
+            r for r in shard.role_tokens if (allowed_set is None or r in allowed_set)
+        )
+        if not avail_roles:
+            raise ValueError(
+                f"Shard '{shard.slice_id}' ({sp}) has none of the requested roles "
+                f"{sorted(allowed_set or [])}; available: {sorted(shard.role_tokens.keys())}"
+            )
+
+        meta = shard.metadata
+        track_id = canonical_track_id(
+            shard.slice_id,
+            str(meta["track_id"]) if meta.get("track_id") else None,
+        )
+        energy_state = str(meta.get("energy_state", "unknown")).strip().lower() or "unknown"
+        loaded.append(
+            LoadedShard(
+                shard=shard,
+                shard_path=sp,
+                slice_id=shard.slice_id,
+                track_id=track_id,
+                energy_state=energy_state,
+                aligned_frames=aligned_frames,
+                available_roles=avail_roles,
+            )
+        )
+    return loaded
+
+
+def split_shards_by_track(
+    shards: Sequence[LoadedShard],
+    *,
+    val_fraction: float = 0.15,
+    seed: int = 42,
+    explicit_val_tracks: Sequence[str] = (),
+) -> tuple[list[LoadedShard], list[LoadedShard]]:
+    """Deterministically split shards into `(train, val)` strictly grouped by `track_id`.
+
+    Never splits slices or pitch-shifted variants of the same song across train and val.
+    If `val_fraction == 0.0` or only 1 unique track is present (e.g. Gate 3 overfit),
+    returns `(list(shards), [])`.
+    """
+    if not shards:
+        raise ValueError("Cannot split an empty shard list.")
+
+    unique_tracks = sorted({s.track_id for s in shards})
+
+    if explicit_val_tracks:
+        val_set = {canonical_track_id(t, t) for t in explicit_val_tracks}
+        missing = val_set - set(unique_tracks)
+        if missing:
+            raise KeyError(
+                f"explicit_val_tracks not found in shards: {sorted(missing)}. "
+                f"Available tracks: {unique_tracks}"
+            )
+        train_shards = [s for s in shards if s.track_id not in val_set]
+        val_shards = [s for s in shards if s.track_id in val_set]
+        if not train_shards:
+            raise ValueError("explicit_val_tracks selected all tracks; train split is empty.")
+    elif val_fraction <= 0.0 or len(unique_tracks) < 2:
+        return list(shards), []
+    else:
+        rng = np.random.default_rng(seed)
+        perm = rng.permutation(len(unique_tracks))
+        n_val = max(1, min(len(unique_tracks) - 1, int(round(len(unique_tracks) * val_fraction))))
+        val_set = {unique_tracks[int(i)] for i in perm[:n_val]}
+        train_shards = [s for s in shards if s.track_id not in val_set]
+        val_shards = [s for s in shards if s.track_id in val_set]
+
+    train_tracks = {s.track_id for s in train_shards}
+    val_tracks = {s.track_id for s in val_shards}
+    assert train_tracks.isdisjoint(val_tracks), (
+        f"Track leakage detected between train and val splits: {train_tracks & val_tracks}"
+    )
+    return train_shards, val_shards
+
+
+def compute_energy_sampling_weights(
+    shards: Sequence[LoadedShard],
+    energy_weights: Mapping[str, float],
+) -> np.ndarray:
+    """Compute per-shard sampling probabilities balancing energy states per AGENTS.md Section 4.
+
+    - Canonical states present in `shards` receive their configured target probability mass
+      (re-normalized across present states when a subset like Gate 3 lacks some states).
+    - Within each energy state bucket, shards are weighted proportionally to `aligned_frames`.
+    - Any shards whose state is not configured with positive weight receive fallback mass
+      proportional to their fraction of total aligned frames so no shard is silently starved.
+    """
+    if not shards:
+        raise ValueError("Cannot compute sampling weights on an empty shard list.")
+
+    by_state: dict[str, list[int]] = {}
+    for idx, s in enumerate(shards):
+        by_state.setdefault(s.energy_state, []).append(idx)
+
+    total_frames = float(sum(s.aligned_frames for s in shards))
+    assert total_frames > 0.0
+
+    configured_states = [
+        st for st in by_state if float(energy_weights.get(st, 0.0)) > 0.0
+    ]
+    unconfigured_states = [st for st in by_state if st not in configured_states]
+
+    state_probs: dict[str, float] = {}
+    if not configured_states:
+        # Fallback: weight every state proportionally to its total aligned frames
+        for st, idxs in by_state.items():
+            state_probs[st] = sum(shards[i].aligned_frames for i in idxs) / total_frames
+    else:
+        unconf_frames = sum(
+            shards[i].aligned_frames for st in unconfigured_states for i in by_state[st]
+        )
+        unconf_mass = unconf_frames / total_frames
+        conf_mass = 1.0 - unconf_mass
+        raw_conf_sum = sum(float(energy_weights[st]) for st in configured_states)
+        for st in configured_states:
+            state_probs[st] = conf_mass * (float(energy_weights[st]) / raw_conf_sum)
+        for st in unconfigured_states:
+            st_frames = sum(shards[i].aligned_frames for i in by_state[st])
+            state_probs[st] = st_frames / total_frames
+
+    weights = np.zeros((len(shards),), dtype=np.float64)
+    for st, idxs in by_state.items():
+        st_prob = state_probs[st]
+        st_frames = float(sum(shards[i].aligned_frames for i in idxs))
+        for i in idxs:
+            weights[i] = st_prob * (shards[i].aligned_frames / st_frames)
+
+    weights = weights / np.sum(weights)
+    assert weights.shape == (len(shards),)
+    assert bool(np.all(weights > 0.0)), f"Zero/negative shard weight produced: {weights}"
+    assert abs(float(np.sum(weights)) - 1.0) < 1e-9
+    return weights
+
+
+def apply_style_suffix_mask(
+    style_frames: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    prob_k6: float = 0.50,
+    prob_k12: float = 0.35,
+) -> tuple[np.ndarray, int]:
+    """Randomly mask trailing MusicCoCa RVQ levels to match Hello A2A (`k=6`) and full `k=12`.
+
+    Returns `(masked_style_frames, active_levels_k)`.
+    """
+    assert style_frames.ndim == 2 and style_frames.shape[1] == STYLE_RVQ_LEVELS, (
+        f"Expected style_frames shape (T, {STYLE_RVQ_LEVELS}), got {style_frames.shape}"
+    )
+    out = np.array(style_frames, dtype=np.int32, copy=True)
+    u = float(rng.random())
+    if u < prob_k6:
+        k = 6
+    elif u < prob_k6 + prob_k12:
+        k = STYLE_RVQ_LEVELS
+    else:
+        k = int(rng.integers(1, STYLE_RVQ_LEVELS))
+
+    if k < STYLE_RVQ_LEVELS:
+        out[:, k:] = MASK_TOKEN_RAW
+    return out, k
+
+
+def _crop_and_pad_window(
+    loaded: LoadedShard,
+    *,
+    role: str,
+    window_frames: int,
+    trim_edge_frames: int,
+    start_frame: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract an 8-frame-aligned `(guitar, target_raw, style_frames, valid_mask)` crop."""
+    shard = loaded.shard
+    guitar_al, target_al = align_input_and_target(
+        shard.guitar_tokens,
+        shard.role_tokens[role],
+        lookahead_frames=shard.lookahead_frames,
+        trim_edge_frames=trim_edge_frames,
+    )
+    t_avail = int(guitar_al.shape[0])
+    assert t_avail == loaded.aligned_frames
+
+    if t_avail >= window_frames:
+        assert 0 <= start_frame <= t_avail - window_frames, (
+            f"start_frame={start_frame} out of [0, {t_avail - window_frames}]"
+        )
+        g_win = guitar_al[start_frame : start_frame + window_frames]
+        t_win = target_al[start_frame : start_frame + window_frames]
+        s_win = expand_style_windows_to_frames(
+            shard.style_tokens,
+            num_frames=window_frames,
+            style_hop_frames=shard.style_hop_frames,
+            frame_offset=trim_edge_frames + start_frame,
+        )
+        valid = np.ones((window_frames,), dtype=np.bool_)
+        return g_win, t_win, s_win, valid
+
+    # Short shard (< window_frames): right-pad with valid dummy tokens and valid_mask=False
+    g_pad = np.full((window_frames, INPUT_RVQ_LEVELS), MASK_TOKEN_RAW, dtype=np.int32)
+    t_pad = np.zeros((window_frames, TARGET_RVQ_LEVELS), dtype=np.int32)
+    s_pad = np.full((window_frames, STYLE_RVQ_LEVELS), MASK_TOKEN_RAW, dtype=np.int32)
+    valid = np.zeros((window_frames,), dtype=np.bool_)
+
+    g_pad[:t_avail] = guitar_al
+    t_pad[:t_avail] = target_al
+    s_pad[:t_avail] = expand_style_windows_to_frames(
+        shard.style_tokens,
+        num_frames=t_avail,
+        style_hop_frames=shard.style_hop_frames,
+        frame_offset=trim_edge_frames,
+    )
+    valid[:t_avail] = True
+    return g_pad, t_pad, s_pad, valid
+
+
+class ShardBatchSampler:
+    """Energy-balanced, role-diverse, live-knob training batch sampler over in-RAM shards."""
+
+    def __init__(self, shards: Sequence[LoadedShard], cfg: TrainDataConfig) -> None:
+        if not shards:
+            raise ValueError("ShardBatchSampler requires at least one LoadedShard.")
+        self.shards: tuple[LoadedShard, ...] = tuple(shards)
+        self.cfg = cfg
+        self.shard_probs = compute_energy_sampling_weights(self.shards, cfg.energy_weights)
+        self._role_probs_per_shard: tuple[tuple[tuple[str, ...], np.ndarray], ...] = tuple(
+            self._build_role_probs(s.available_roles) for s in self.shards
+        )
+
+    def _build_role_probs(
+        self, available_roles: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], np.ndarray]:
+        roles = tuple(r for r in self.cfg.roles if r in available_roles)
+        assert roles, f"No configured roles present in shard roles {available_roles}."
+        if self.cfg.role_weights is None:
+            probs = np.full((len(roles),), 1.0 / len(roles), dtype=np.float64)
+        else:
+            raw = np.array(
+                [float(self.cfg.role_weights.get(r, 0.0)) for r in roles], dtype=np.float64
+            )
+            if float(np.sum(raw)) <= 0.0:
+                raw = np.ones((len(roles),), dtype=np.float64)
+            probs = raw / np.sum(raw)
+        return roles, probs
+
+    def summarize_energy_distribution(self) -> dict[str, dict[str, float]]:
+        """Return count, duration (sec), and effective sampling probability per energy state."""
+        summary: dict[str, dict[str, float]] = {}
+        for shard, prob in zip(self.shards, self.shard_probs, strict=True):
+            entry = summary.setdefault(
+                shard.energy_state,
+                {"count": 0.0, "aligned_sec": 0.0, "sample_prob": 0.0},
+            )
+            entry["count"] += 1.0
+            entry["aligned_sec"] += shard.aligned_duration_sec
+            entry["sample_prob"] += float(prob)
+        return summary
+
+    def sample_batch(self, rng: np.random.Generator, batch_size: int) -> TrainingBatch:
+        """Sample one collated batch `(B, T, 24)` / `(B, T, 12)` / `(B, T)`."""
+        assert batch_size > 0, f"batch_size must be > 0, got {batch_size}"
+        w = self.cfg.window_frames
+        src_batch = np.empty((batch_size, w, ENCODER_NUM_CHANNELS), dtype=np.int32)
+        tgt_batch = np.empty((batch_size, w, TARGET_RVQ_LEVELS), dtype=np.int32)
+        mask_batch = np.empty((batch_size, w), dtype=np.bool_)
+        slice_ids: list[str] = []
+        roles_picked: list[str] = []
+
+        shard_indices = rng.choice(
+            len(self.shards), size=batch_size, replace=True, p=self.shard_probs
+        )
+        for b_idx, s_idx in enumerate(shard_indices):
+            loaded = self.shards[int(s_idx)]
+            roles, r_probs = self._role_probs_per_shard[int(s_idx)]
+            role = str(roles[int(rng.choice(len(roles), p=r_probs))])
+
+            max_start = max(0, loaded.aligned_frames - w)
+            start_frame = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
+
+            g_win, t_win, s_win, valid = _crop_and_pad_window(
+                loaded,
+                role=role,
+                window_frames=w,
+                trim_edge_frames=self.cfg.trim_edge_frames,
+                start_frame=start_frame,
+            )
+
+            # Apply MusicCoCa suffix masking (k=6 Hello A2A default / k=12 / random k)
+            s_win_masked, _ = apply_style_suffix_mask(
+                s_win,
+                rng,
+                prob_k6=self.cfg.style_suffix_prob_k6,
+                prob_k12=self.cfg.style_suffix_prob_k12,
+            )
+            # Sample diverse live-knob CFG scales & modality dropout
+            guidance = sample_training_guidance(
+                rng,
+                style_range=self.cfg.style_range,
+                audio_range=self.cfg.audio_range,
+                role_range=self.cfg.role_range,
+                style_mask_prob=self.cfg.style_mask_prob,
+                guitar_mask_prob=self.cfg.guitar_mask_prob,
+                role_mask_prob=self.cfg.role_mask_prob,
+            )
+
+            src_batch[b_idx] = pack_encoder_inputs(
+                style_tokens=s_win_masked,
+                guitar_tokens=g_win,
+                role_id=role,
+                cfg_musiccoca=guidance.cfg_musiccoca,
+                cfg_audio=guidance.cfg_audio,
+                cfg_role=guidance.cfg_role,
+                num_frames=w,
+                mask_style=guidance.mask_style,
+                mask_guitar=guidance.mask_guitar,
+                mask_role=guidance.mask_role,
+            )
+            tgt_batch[b_idx] = encode_target_unique_tokens(t_win)
+            mask_batch[b_idx] = valid
+            slice_ids.append(loaded.slice_id)
+            roles_picked.append(role)
+
+        return TrainingBatch(
+            source_tokens=src_batch,
+            target_unique_tokens=tgt_batch,
+            valid_mask=mask_batch,
+            slice_ids=tuple(slice_ids),
+            roles=tuple(roles_picked),
+        )
+
+    def sample_micro_batches(
+        self,
+        rng: np.random.Generator,
+        *,
+        micro_batch_size: int,
+        grad_accum_steps: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Sample `K` micro-batches stacked along axis 0 for `jax.lax.scan` accumulation."""
+        assert grad_accum_steps > 0
+        srcs, tgts, masks = [], [], []
+        for _ in range(grad_accum_steps):
+            batch = self.sample_batch(rng, micro_batch_size)
+            srcs.append(batch.source_tokens)
+            tgts.append(batch.target_unique_tokens)
+            masks.append(batch.valid_mask)
+        return (
+            np.stack(srcs, axis=0),
+            np.stack(tgts, axis=0),
+            np.stack(masks, axis=0),
+        )
+
+
+def build_deterministic_eval_batches(
+    val_shards: Sequence[LoadedShard],
+    cfg: TrainDataConfig,
+    *,
+    batch_size: int,
+    num_batches: int | None = None,
+    style_rvq_levels: int = 6,
+    cfg_musiccoca: float = 1.4,
+    cfg_audio: float = 0.6,
+    cfg_role: float = 3.6,
+) -> list[TrainingBatch]:
+    """Build reproducible validation batches matching Hello A2A inference defaults."""
+    if not val_shards:
+        return []
+
+    n_batches = num_batches if num_batches is not None else cfg.eval_num_batches
+    w = cfg.window_frames
+    rng = np.random.default_rng(cfg.split_seed + 10_007)
+    batches: list[TrainingBatch] = []
+
+    sample_idx = 0
+    for _ in range(n_batches):
+        src_batch = np.empty((batch_size, w, ENCODER_NUM_CHANNELS), dtype=np.int32)
+        tgt_batch = np.empty((batch_size, w, TARGET_RVQ_LEVELS), dtype=np.int32)
+        mask_batch = np.empty((batch_size, w), dtype=np.bool_)
+        slice_ids: list[str] = []
+        roles_used: list[str] = []
+
+        for b_idx in range(batch_size):
+            loaded = val_shards[sample_idx % len(val_shards)]
+            avail = tuple(r for r in cfg.roles if r in loaded.available_roles)
+            role = avail[(sample_idx // len(val_shards)) % len(avail)]
+            sample_idx += 1
+
+            max_start = max(0, loaded.aligned_frames - w)
+            start_frame = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
+
+            g_win, t_win, s_win, valid = _crop_and_pad_window(
+                loaded,
+                role=role,
+                window_frames=w,
+                trim_edge_frames=cfg.trim_edge_frames,
+                start_frame=start_frame,
+            )
+            if 0 <= style_rvq_levels < STYLE_RVQ_LEVELS:
+                s_win = np.array(s_win, dtype=np.int32, copy=True)
+                s_win[:, style_rvq_levels:] = MASK_TOKEN_RAW
+
+            src_batch[b_idx] = pack_encoder_inputs(
+                style_tokens=s_win,
+                guitar_tokens=g_win,
+                role_id=role,
+                cfg_musiccoca=cfg_musiccoca,
+                cfg_audio=cfg_audio,
+                cfg_role=cfg_role,
+                num_frames=w,
+            )
+            tgt_batch[b_idx] = encode_target_unique_tokens(t_win)
+            mask_batch[b_idx] = valid
+            slice_ids.append(loaded.slice_id)
+            roles_used.append(role)
+
+        batches.append(
+            TrainingBatch(
+                source_tokens=src_batch,
+                target_unique_tokens=tgt_batch,
+                valid_mask=mask_batch,
+                slice_ids=tuple(slice_ids),
+                roles=tuple(roles_used),
+            )
+        )
+    return batches
