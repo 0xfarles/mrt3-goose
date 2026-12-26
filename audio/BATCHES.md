@@ -7,12 +7,13 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 | Batch | Era / Year | Directory | Tracks | Total Duration | Size | Hi-Res (48k/96k) | Purpose |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Batch 2018** | 2018 | `audio/batch_2018/` | 28 | 353.3 min (5.89 hrs) | 2.38 GB | 16 / 28 | Early 4-piece club era (Peter on keys behind Rick's lone guitar + classic funk/disco jams) |
+| **Batch 2019** | 2019 | `audio/batch_2019/` | 24 | 415.9 min (6.93 hrs) | 2.91 GB | 24 / 24 | Breakout 4-piece era (*Peach Fest*, *Buffalo* LP, *Mousetrap*, *Goosemas VI*, 100% native 48 kHz) |
 | **Batch 1** | 2023 | `audio/batch1/` | 17 | 383.9 min (6.40 hrs) | 2.75 GB | 13 / 17 | 2023 Jam of the Year / top-tier heaters (`goose_batch1_r16`) |
 | **Batch 2** | 2023 | `audio/batch2/` | 21 | 369.0 min (6.15 hrs) | 2.68 GB | 17 / 21 | 2023 user favorites + melodic/chordal/quiet-to-build dynamics (0 overlap with Batch 1) |
 | **Batch 2024** | 2024 | `audio/batch_2024/` | 21 | 455.7 min (7.59 hrs) | 3.46 GB | 8 / 21 | 2024 Cotter-era debut tour & Summer Tour heaters (standalone or combined) |
 | **Heldout Eval** | 2023 | `audio/heldout_eval/` | 3 | 69.5 min (1.16 hrs) | 0.50 GB | 1 / 3 | Unseen 2023 recordings reserved strictly for Gate 4 A/B ear evaluation |
 | **Total 2023 Train (B1+B2)** | **2023** | — | **38** | **752.9 min (12.55 hrs)** | **5.43 GB** | **30 / 38** | Full 38-song 2023 Ben-era corpus (0.0000% clipping) |
-| **Total All Curated Train** | **2018, 2023–2024** | — | **87** | **1,561.9 min (26.03 hrs)** | **11.27 GB** | **54 / 87** | Combined multi-era corpus across 2018, 2023, and 2024 |
+| **Total All Curated Train** | **2018–2019, 2023–2024** | — | **111** | **1,977.8 min (32.96 hrs)** | **14.18 GB** | **78 / 111** | Combined multi-era corpus across 2018, 2019, 2023, and 2024 |
 
 ---
 
@@ -50,6 +51,39 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 | 26 | Doc Brown | 2018-10-27 | BRYAC (Netflox & Chill), Bridgeport, CT | 12:36 | 48 kHz / 16-bit | `2018-10-27__Goose - 2018-10-27 BRYAC, Bridgeport, CT - 10 Doc Brown.flac` |
 | 27 | Creatures | 2018-10-27 | BRYAC (Netflox & Chill), Bridgeport, CT | 17:13 | 48 kHz / 16-bit | `2018-10-27__Goose - 2018-10-27 BRYAC, Bridgeport, CT - 11 Creatures.flac` |
 | 28 | Yeti | 2018-12-14 | Madison Live, Covington, KY | 12:38 | 44.1 kHz / 16-bit | `2018-12-14__Goose - 2018-12-14 Madison Live, Covington, KY - 04 Yeti.flac` |
+
+---
+
+## Batch 2019 (`audio/batch_2019/`)
+
+24 curated 2019 breakout-year tracks spanning the band's most revered 4-piece shows (*Peach Music Festival*, *Buffalo* LP at Nietzsche's, *The Mousetrap*, *Goosemas VI*, *The Summit*, *Wilkes-Barre*, *Lincoln Hall*, *St. Louis*) — **24/24 native 48 kHz** and **0.0000% clipping** across every track.
+
+| # | Song | Date | Venue | Duration | Format | Filename |
+| ---: | --- | --- | --- | ---: | --- | --- |
+| 1 | Jive Lee | 2019-07-11 | Doc Taylor's, Virginia Beach, VA | 14:55 | 48 kHz / 16-bit | `2019-07-11__Goose - 2019-07-11 Doc Taylor's, Virginia Beach, VA - 10 Jive Lee.flac` |
+| 2 | Mississippi Half-Step Uptown Toodeloo | 2019-07-27 | The Peach Music Festival, Scranton, PA | 11:20 | 48 kHz / 16-bit | `2019-07-27__Goose - 2019-07-27 The Peach Music Festival, Scranton, PA - 05 Mississippi Half-Step Uptown Toodeloo.flac` |
+| 3 | Arcadia | 2019-07-27 | The Peach Music Festival, Scranton, PA | 09:14 | 48 kHz / 16-bit | `2019-07-27__Goose - 2019-07-27 The Peach Music Festival, Scranton, PA - 06 Arcadia.flac` |
+| 4 | Hot Tea | 2019-08-10 | The Mousetrap, Indianapolis, IN | 17:14 | 48 kHz / 16-bit | `2019-08-10__Goose - 2019-08-10 The Mousetrap, Indianapolis, IN - 02 Hot Tea.flac` |
+| 5 | Flodown | 2019-08-17 | Birds of a Feather, Morning View, KY | 11:33 | 48 kHz / 16-bit | `2019-08-17__goo190817d1_03_Flodown.flac` |
+| 6 | Time to Flee | 2019-10-18 | Parish Public House, Albany, NY | 17:18 | 48 kHz / 16-bit | `2019-10-18__goo191018d1_01_Time_to_Flee.flac` |
+| 7 | A Western Sun | 2019-10-25 | River Street Jazz Cafe, Wilkes-Barre, PA | 15:04 | 48 kHz / 16-bit | `2019-10-25__05 A Western Sun.flac` |
+| 8 | Into the Myst | 2019-10-25 | River Street Jazz Cafe, Wilkes-Barre, PA | 17:34 | 48 kHz / 16-bit | `2019-10-25__07 Into the Myst.flac` |
+| 9 | Wysteria Lane | 2019-11-10 | The Broadberry, Richmond, VA | 20:22 | 48 kHz / 16-bit | `2019-11-10__01. Wysteria Lane.flac` |
+| 10 | All I Need | 2019-11-15 | The Summit, Columbus, OH | 27:45 | 48 kHz / 16-bit | `2019-11-15__02 All I Need.flac` |
+| 11 | Turned Clouds | 2019-11-15 | The Summit, Columbus, OH | 14:09 | 48 kHz / 16-bit | `2019-11-15__12 Turned Clouds.flac` |
+| 12 | Atlas | 2019-11-16 | Nietzsche's, Buffalo, NY | 15:08 | 48 kHz / 16-bit | `2019-11-16__01_Atlas.flac` |
+| 13 | Arcadia | 2019-11-16 | Nietzsche's, Buffalo, NY | 23:20 | 48 kHz / 16-bit | `2019-11-16__02_Arcadia.flac` |
+| 14 | Drive | 2019-11-16 | Nietzsche's, Buffalo, NY | 30:59 | 48 kHz / 16-bit | `2019-11-16__04_Drive.flac` |
+| 15 | Slow Ready | 2019-11-16 | Nietzsche's, Buffalo, NY | 13:32 | 48 kHz / 16-bit | `2019-11-16__07_Slow_Ready.flac` |
+| 16 | Elizabeth | 2019-12-11 | The Bootleg, St. Louis, MO | 17:28 | 48 kHz / 16-bit | `2019-12-11__Goose - 2019-12-11 The Bootleg, St. Louis, MO - 05 Elizabeth.flac` |
+| 17 | Creatures | 2019-12-12 | Lincoln Hall, Chicago, IL | 19:55 | 48 kHz / 16-bit | `2019-12-12__Goose - 2019-12-12 Lincoln Hall, Chicago, IL - 06 Creatures.flac` |
+| 18 | Crosseyed and Painless | 2019-12-14 | The Mousetrap, Indianapolis, IN | 23:18 | 48 kHz / 16-bit | `2019-12-14__Goose - 2019-12-14 The Mousetrap, Indianapolis, IN - 02 Crosseyed and Painless.flac` |
+| 19 | Indian River | 2019-12-14 | The Mousetrap, Indianapolis, IN | 11:54 | 48 kHz / 16-bit | `2019-12-14__Goose - 2019-12-14 The Mousetrap, Indianapolis, IN - 05 Indian River.flac` |
+| 20 | Madhuvan | 2019-12-14 | The Mousetrap, Indianapolis, IN | 23:11 | 48 kHz / 16-bit | `2019-12-14__Goose - 2019-12-14 The Mousetrap, Indianapolis, IN - 06 Madhuvan.flac` |
+| 21 | So Ready | 2019-12-14 | The Mousetrap, Indianapolis, IN | 15:24 | 48 kHz / 16-bit | `2019-12-14__Goose - 2019-12-14 The Mousetrap, Indianapolis, IN - 14 So Ready.flac` |
+| 22 | White Lights | 2019-12-14 | The Mousetrap, Indianapolis, IN | 13:05 | 48 kHz / 16-bit | `2019-12-14__Goose - 2019-12-14 The Mousetrap, Indianapolis, IN - 16 White Lights.flac` |
+| 23 | Tumble | 2019-12-21 | Wall Street Theater (Goosemas VI), Norwalk, CT | 17:25 | 48 kHz / 16-bit | `2019-12-21__03. Tumble.flac` |
+| 24 | Arrow | 2019-12-21 | Wall Street Theater (Goosemas VI), Norwalk, CT | 14:48 | 48 kHz / 16-bit | `2019-12-21__13. Arrow.flac` |
 
 ---
 
