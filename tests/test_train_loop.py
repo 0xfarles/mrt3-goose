@@ -581,3 +581,86 @@ def test_sampler_avoids_silent_keys_roles_on_dual_guitar_shards(tmp_path: Path) 
     sampler = ShardBatchSampler(loaded, cfg)
     batch = sampler.sample_batch(np.random.default_rng(1), batch_size=16)
     assert all(r == "bass+drums" for r in batch.roles)
+
+
+def test_sampler_caps_pitch_shifted_shard_probability(tmp_path: Path) -> None:
+    """Verify max_shifted_prob caps Rubber Band pitch-shifted shard mass cleanly."""
+    shards_dir = tmp_path / "shards"
+    names = ["t1__s001", "t1__s001__p+1", "t1__s001__p-1", "t1__s001__p+2", "t1__s001__p-2"]
+    for i, sid in enumerate(names):
+        _write_synthetic_shard(
+            shards_dir / f"{sid}.npz",
+            slice_id=sid,
+            track_id="t1",
+            energy_state="groove",
+            num_frames=80,
+            seed=90 + i,
+        )
+    loaded = load_shards([shards_dir])
+
+    # Uncapped: 4/5 = 80% shifted
+    s_uncapped = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32))
+    shifted_idx = [i for i, s in enumerate(loaded) if "__p" in s.slice_id]
+    assert float(np.sum(s_uncapped.shard_probs[shifted_idx])) == pytest.approx(0.80, abs=1e-6)
+
+    # Capped at 0.50: 50% originals, 50% shifted
+    s_half = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32, max_shifted_prob=0.50))
+    assert float(np.sum(s_half.shard_probs[shifted_idx])) == pytest.approx(0.50, abs=1e-6)
+
+    # Disabled (0.0): 100% originals
+    s_orig = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32, max_shifted_prob=0.0))
+    assert float(np.sum(s_orig.shard_probs[shifted_idx])) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_training_logs_step0_base_val_and_per_rvq_losses(tmp_path: Path) -> None:
+    """Step-0 validation anchor and 12-level per_rvq_loss are logged cleanly."""
+    shards_dir = tmp_path / "shards"
+    for i, tid in enumerate(("trA", "trB")):
+        _write_synthetic_shard(
+            shards_dir / f"{tid}__s001.npz",
+            slice_id=f"{tid}__s001",
+            track_id=tid,
+            energy_state="groove",
+            num_frames=64,
+            seed=200 + i,
+        )
+    model = build_a2a_encoder_decoder(micro=True, compute_dtype=jnp.float32)
+    base_params = init_a2a_params(model, jax.random.PRNGKey(210))
+    out_dir = tmp_path / "run_step0"
+    cfg = TrainConfig(
+        shards_dir=str(shards_dir),
+        lora=TrainLoRASpec(
+            rank=4, alpha=8.0, target_scope="temporal_decoder_and_depth", dtype="float32"
+        ),
+        data=TrainDataConfig(window_frames=24, val_fraction=0.5, eval_num_batches=1),
+        optim=TrainOptimConfig(learning_rate=1e-3, min_learning_rate=1e-4, warmup_steps=1),
+        loop=TrainLoopConfig(
+            max_steps=2,
+            micro_batch_size=1,
+            grad_accum_steps=1,
+            compute_dtype="float32",
+            base_param_dtype="float32",
+            remat=True,
+            dad_alpha=1.0,
+            dropout_enabled=False,
+            decoder_token_dropout_prob=0.10,
+            log_every=1,
+            eval_every=2,
+            save_every=2,
+            out_dir=str(out_dir),
+        ),
+    )
+    res = run_lora_training(
+        cfg,
+        shard_inputs=[shards_dir],
+        out_dir=out_dir,
+        micro=True,
+        preloaded_base_params=base_params,
+    )
+    assert res.metrics_path is not None
+    rows = [json.loads(line) for line in res.metrics_path.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["step"] == 0
+    assert "val_loss" in rows[0] and len(rows[0]["val_per_rvq_loss"]) == 12
+    assert rows[0]["dad_alpha"] == 1.0
+    assert len(rows[-1]["per_rvq_loss"]) == 12
+    assert len(rows[-1]["val_per_rvq_loss"]) == 12

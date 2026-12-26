@@ -15,7 +15,12 @@ VALID_COMBINE_STRATEGIES = frozenset({"direct", "avg_fft", "min_fft"})
 VALID_CODEC_BACKENDS = frozenset({"auto", "mlx", "jax"})
 VALID_DTYPES = frozenset({"float32", "bfloat16", "float16"})
 VALID_LORA_SCOPES = frozenset(
-    {"temporal_decoder", "temporal_decoder_and_encoder", "all_transformers"}
+    {
+        "temporal_decoder",
+        "temporal_decoder_and_depth",
+        "temporal_decoder_and_encoder",
+        "all_transformers",
+    }
 )
 VALID_CORRUPTION_MODES = frozenset({"random_token", "sos"})
 CANONICAL_ROLE_NAMES: tuple[str, ...] = (
@@ -466,6 +471,7 @@ class TrainDataConfig:
     role_mask_prob: float = 0.20
     style_suffix_prob_k6: float = 0.50
     style_suffix_prob_k12: float = 0.35
+    max_shifted_prob: float | None = None
     eval_num_batches: int = 4
 
     def __post_init__(self) -> None:
@@ -509,6 +515,10 @@ class TrainDataConfig:
             raise ValueError(
                 "style_suffix_prob_k6 + style_suffix_prob_k12 cannot exceed 1.0."
             )
+        if self.max_shifted_prob is not None and not (0.0 <= self.max_shifted_prob <= 1.0):
+            raise ValueError(
+                f"max_shifted_prob must be in [0, 1] or None, got {self.max_shifted_prob}."
+            )
         if self.eval_num_batches <= 0:
             raise ValueError("eval_num_batches must be > 0.")
 
@@ -549,6 +559,7 @@ class TrainLoopConfig:
     compute_dtype: str = "bfloat16"
     base_param_dtype: str = "bfloat16"
     remat: bool = True
+    dad_alpha: float | None = None
     dropout_enabled: bool = True
     decoder_token_dropout_prob: float = 0.15
     decoder_corruption_mode: str = "random_token"
@@ -568,6 +579,8 @@ class TrainLoopConfig:
             raise ValueError(f"Invalid compute_dtype '{self.compute_dtype}'.")
         if self.base_param_dtype not in VALID_DTYPES:
             raise ValueError(f"Invalid base_param_dtype '{self.base_param_dtype}'.")
+        if self.dad_alpha is not None and not (0.0 < self.dad_alpha <= 1.0):
+            raise ValueError(f"dad_alpha must be in (0, 1] or None, got {self.dad_alpha}.")
         if not (0.0 <= self.decoder_token_dropout_prob <= 1.0):
             raise ValueError("decoder_token_dropout_prob must be in [0, 1].")
         if self.decoder_corruption_mode not in VALID_CORRUPTION_MODES:

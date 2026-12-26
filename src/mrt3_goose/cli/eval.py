@@ -85,14 +85,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--style-rvq-levels",
         type=int,
-        default=6,
-        help="Active MusicCoCa RVQ levels (default: 6, matching Hello A2A; pass 12 for full).",
+        default=4,
+        help="Active MusicCoCa RVQ levels (default: 4, matching Hello A2A; pass 6 or 12 for more).",
+    )
+    parser.add_argument(
+        "--use-style-mapper",
+        action="store_true",
+        help="Enable MusicCoCa text->audio mapper (off by default, matching Hello A2A).",
     )
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-k", type=int, default=30)
     parser.add_argument("--cfg-musiccoca", type=float, default=1.4)
     parser.add_argument("--cfg-audio", type=float, default=0.6)
     parser.add_argument("--cfg-role", type=float, default=3.6)
+    parser.add_argument(
+        "--dad-alpha",
+        type=float,
+        default=1.0,
+        help="DistanceAwareDropout Coherence alpha (default: 1.0, matching Hello A2A).",
+    )
+    parser.add_argument(
+        "--accomp-delay-frames",
+        type=int,
+        default=7,
+        help=(
+            "Frames (40 ms each) to delay generated accomp for beat alignment "
+            "(default: 7 = 280 ms)."
+        ),
+    )
     parser.add_argument(
         "--max-duration-sec",
         type=float,
@@ -132,10 +152,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg_musiccoca=args.cfg_musiccoca,
         cfg_audio=args.cfg_audio,
         cfg_role=args.cfg_role,
+        dad_alpha=args.dad_alpha,
         style_rvq_levels=args.style_rvq_levels,
+        use_style_mapper=args.use_style_mapper,
         style_prompt=args.style_prompt if args.style_prompt else None,
         style_audio_path=args.style_audio,
         max_duration_sec=args.max_duration_sec,
+        accomp_delay_frames=args.accomp_delay_frames,
     )
     results, html_path = run_batch_eval(
         guitar_inputs=args.guitar_inputs,

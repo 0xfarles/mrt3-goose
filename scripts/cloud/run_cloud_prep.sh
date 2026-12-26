@@ -97,12 +97,13 @@ if [[ "$SKIP_QA" -eq 0 ]]; then
   else
     uv run mrt3-qa "${STEMS_DIR}" --out-dir "${QA_DIR}" --write-slices
     SLICE_COUNT="$(find "${QA_DIR}/slices" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
-    if [[ ! -f "${QA_DIR}/qa_manifest.json" || "$SLICE_COUNT" -eq 0 ]]; then
-      echo "Error: mrt3-qa did not produce qa_manifest.json and non-empty ${QA_DIR}/slices!" >&2
+    MANIFEST_SLICES="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(int(d.get('total_slices',0)))" "${QA_DIR}/qa_manifest.json" 2>/dev/null || echo 0)"
+    if [[ ! -f "${QA_DIR}/qa_manifest.json" || "$SLICE_COUNT" -eq 0 || "$SLICE_COUNT" -lt "$MANIFEST_SLICES" ]]; then
+      echo "Error: mrt3-qa slice count (${SLICE_COUNT}) does not match qa_manifest (${MANIFEST_SLICES})!" >&2
       exit 1
     fi
-    echo "    Verified ${SLICE_COUNT} curated 48 kHz slices in ${QA_DIR}/slices."
-    if [[ "$CLEANUP_STEMS" -eq 1 ]]; then
+    echo "    Verified ${SLICE_COUNT} curated 48 kHz slices in ${QA_DIR}/slices (manifest=${MANIFEST_SLICES})."
+    if [[ "$CLEANUP_STEMS" -eq 1 && "$STOP_AFTER_QA" -eq 0 ]]; then
       echo "    Cleaning up ${STEMS_DIR} to reclaim disk space (--cleanup-stems-after-qa)..."
       rm -rf "${STEMS_DIR}"
     fi
@@ -144,6 +145,7 @@ if [[ "$SKIP_TOKENIZE" -eq 0 ]]; then
     echo "==> [4b/4] Pre-tokenizing pitch-shifted slices (JAX CUDA, style_workers=${AUG_WORKERS})..."
     uv run mrt3-tokenize "${AUG_DIR}" \
       --qa-manifest "${AUG_DIR}/augment_manifest.json" \
+      "${DEC_ARGS[@]}" \
       --backend jax \
       --style-workers "${AUG_WORKERS}" \
       --magenta-home "${MAGENTA_HOME_ARG}" \
@@ -152,11 +154,13 @@ if [[ "$SKIP_TOKENIZE" -eq 0 ]]; then
       ${DRY_RUN_FLAG}
   fi
 
-  if [[ -z "$DRY_RUN_FLAG" && "$CLEANUP_AUG" -eq 1 ]]; then
-    SHARD_COUNT="$(find "${SHARDS_DIR}" -maxdepth 1 -name '*.npz' 2>/dev/null | wc -l | tr -d ' ')"
-    if [[ "$SHARD_COUNT" -gt 0 ]]; then
-      echo "    Verified ${SHARD_COUNT} .npz shards; cleaning up ${AUG_DIR} (--cleanup-aug-after-tokenize)..."
+  if [[ -z "$DRY_RUN_FLAG" && "$CLEANUP_AUG" -eq 1 && -f "${AUG_DIR}/augment_manifest.json" ]]; then
+    MISSING_AUG="$(python3 -c "import json,pathlib,sys; m=json.load(open(sys.argv[1])); sd=pathlib.Path(sys.argv[2]); ids=[s['slice_id'] for s in m.get('slices',[]) if s.get('bucket')=='green']; print(sum(1 for i in ids if not (sd/f'{i}.npz').exists()))" "${AUG_DIR}/augment_manifest.json" "${SHARDS_DIR}" 2>/dev/null || echo 1)"
+    if [[ "$MISSING_AUG" -eq 0 ]]; then
+      echo "    Verified all augmented slices tokenized in ${SHARDS_DIR}; cleaning up ${AUG_DIR} (--cleanup-aug-after-tokenize)..."
       rm -rf "${AUG_DIR}"
+    else
+      echo "    WARNING: ${MISSING_AUG} augmented shards missing from ${SHARDS_DIR}; keeping ${AUG_DIR}." >&2
     fi
   fi
 fi

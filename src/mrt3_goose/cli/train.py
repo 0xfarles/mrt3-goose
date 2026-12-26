@@ -101,6 +101,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override LoRA alpha.",
     )
     parser.add_argument(
+        "--target-scope",
+        choices=(
+            "temporal_decoder",
+            "temporal_decoder_and_depth",
+            "temporal_decoder_and_encoder",
+            "all_transformers",
+        ),
+        default=None,
+        help="Override LoRA target scope (default: temporal_decoder).",
+    )
+    parser.add_argument(
+        "--dad-alpha",
+        type=float,
+        default=None,
+        help=(
+            "Override DistanceAwareDropout alpha during training/eval "
+            "(e.g. 1.0 matches Hello A2A)."
+        ),
+    )
+    parser.add_argument(
+        "--decoder-token-dropout",
+        type=float,
+        default=None,
+        help="Override past-decoder token corruption prob (decoupled from stochastic dropout).",
+    )
+    parser.add_argument(
+        "--max-shifted-prob",
+        type=float,
+        default=None,
+        help="Cap total sampling mass assigned to pitch-shifted (__p+-N) shards (e.g. 0.5 or 0.0).",
+    )
+    parser.add_argument(
         "--compute-dtype",
         choices=("float32", "bfloat16", "float16"),
         default=None,
@@ -144,9 +176,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         lora = replace(lora, rank=args.rank, alpha=new_alpha)
     elif args.alpha is not None:
         lora = replace(lora, alpha=args.alpha)
+    if args.target_scope is not None:
+        lora = replace(lora, target_scope=args.target_scope)
 
     if args.window_frames is not None:
         data = replace(data, window_frames=args.window_frames)
+    if args.max_shifted_prob is not None:
+        data = replace(data, max_shifted_prob=args.max_shifted_prob)
     if args.lr is not None:
         min_lr = min(optim.min_learning_rate, args.lr)
         optim = replace(optim, learning_rate=args.lr, min_learning_rate=min_lr)
@@ -157,6 +193,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         loop = replace(loop, micro_batch_size=args.micro_batch_size)
     if args.grad_accum_steps is not None:
         loop = replace(loop, grad_accum_steps=args.grad_accum_steps)
+    if args.dad_alpha is not None:
+        loop = replace(loop, dad_alpha=args.dad_alpha)
+    if args.decoder_token_dropout is not None:
+        loop = replace(loop, decoder_token_dropout_prob=args.decoder_token_dropout)
     if args.compute_dtype is not None:
         loop = replace(loop, compute_dtype=args.compute_dtype)
     elif args.micro:
@@ -167,9 +207,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.seed is not None:
         loop = replace(loop, seed=args.seed)
 
-    cfg = replace(cfg, lora=lora, data=data, optim=optim, loop=loop)
     shard_inputs = list(args.shards_dir) if args.shards_dir else [Path(cfg.shards_dir)]
     out_dir = Path(args.out_dir) if args.out_dir is not None else Path(cfg.loop.out_dir)
+    cfg = replace(
+        cfg,
+        shards_dir=",".join(str(p) for p in shard_inputs),
+        lora=lora,
+        data=data,
+        optim=optim,
+        loop=replace(loop, out_dir=str(out_dir)),
+    )
 
     result = run_lora_training(
         cfg,

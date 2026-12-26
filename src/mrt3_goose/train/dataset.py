@@ -74,6 +74,11 @@ class TrainingBatch:
     roles: tuple[str, ...]
 
 
+def is_pitch_shifted_shard(slice_id: str) -> bool:
+    """Return True if `slice_id` carries a pitch-shift suffix (`__p+1`, `__p-2`, etc.)."""
+    return _PITCH_SUFFIX_RE.search(slice_id.strip()) is not None
+
+
 def canonical_track_id(slice_id: str, metadata_track_id: str | None = None) -> str:
     """Resolve canonical song-level `track_id` stripping slice (`__sNNN`) and pitch (`__p±N`) tags.
 
@@ -363,7 +368,23 @@ class ShardBatchSampler:
             raise ValueError("ShardBatchSampler requires at least one LoadedShard.")
         self.shards: tuple[LoadedShard, ...] = tuple(shards)
         self.cfg = cfg
-        self.shard_probs = compute_energy_sampling_weights(self.shards, cfg.energy_weights)
+        probs = compute_energy_sampling_weights(self.shards, cfg.energy_weights)
+        if cfg.max_shifted_prob is not None:
+            shifted_mask = np.array(
+                [is_pitch_shifted_shard(s.slice_id) for s in self.shards], dtype=np.bool_
+            )
+            orig_mask = ~shifted_mask
+            shifted_mass = float(np.sum(probs[shifted_mask]))
+            orig_mass = float(np.sum(probs[orig_mask]))
+            if shifted_mass > cfg.max_shifted_prob and orig_mass > 0.0:
+                target_shifted = float(cfg.max_shifted_prob)
+                target_orig = 1.0 - target_shifted
+                scaled = np.zeros_like(probs)
+                scaled[orig_mask] = probs[orig_mask] * (target_orig / orig_mass)
+                if target_shifted > 0.0 and shifted_mass > 0.0:
+                    scaled[shifted_mask] = probs[shifted_mask] * (target_shifted / shifted_mass)
+                probs = scaled / float(np.sum(scaled))
+        self.shard_probs = probs
         self._role_probs_per_shard: tuple[tuple[tuple[str, ...], np.ndarray], ...] = tuple(
             self._build_role_probs(s.available_roles) for s in self.shards
         )

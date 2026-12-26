@@ -156,6 +156,7 @@ case "$ACTION" in
     fi
     rsync -av --progress ${DRY_RUN_FLAG} \
       -e "${SSH_CMD}" \
+      --exclude='heldout_eval/' \
       --include='*/' \
       --include='*.flac' \
       --include='*.FLAC' \

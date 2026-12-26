@@ -30,7 +30,7 @@ from mrt3_goose.audio import (
     verify_stems_on_disk,
     write_pcm_48k,
 )
-from mrt3_goose.tokenize.alignment import ROLE_NAMES
+from mrt3_goose.tokenize.alignment import FRAME_SAMPLES, ROLE_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -49,17 +49,23 @@ class EvalModelSpec:
 
 @dataclass(frozen=True)
 class EvalRenderSettings:
-    """Inference hyperparameters matching Hello A2A defaults."""
+    """Inference hyperparameters matching Hello A2A defaults (HelloA2aProcessor.h)."""
 
     temperature: float = 1.0
     top_k: int = 30
     cfg_musiccoca: float = 1.4
     cfg_audio: float = 0.6
     cfg_role: float = 3.6
-    style_rvq_levels: int | None = 6
+    dad_alpha: float = 1.0
+    style_rvq_levels: int | None = 4
+    use_style_mapper: bool = False
     style_prompt: str | None = "jam band funk rock live electric guitar groove"
     style_audio_path: Path | None = None
     max_duration_sec: float | None = None
+    # Offline MagentaRTA2AMlxfn.generate leads input waveform by 7 frames (280 ms):
+    # 8 token lead frames - 1 decoder lookahead (step-encoder 1-frame delay is already
+    # dropped by _encode_stream). Delaying accomp by 7 frames aligns guitar + band in time.
+    accomp_delay_frames: int = 7
     guitar_mix_gain: float = 0.85
     accomp_mix_gain: float = 0.85
 
@@ -102,36 +108,44 @@ class MlxfnA2ARenderer:
 
     def __init__(self, *, magenta_home: Path | None = None) -> None:
         self.magenta_home = Path(magenta_home) if magenta_home is not None else None
-        self._cache: dict[str, Any] = {}
-        self._style_cache: dict[tuple[str, str | None, str | None], Any] = {}
+        self._cache: dict[tuple[str, float], Any] = {}
+        self._style_cache: dict[tuple[str, str | None, str | None, bool], Any] = {}
 
     def _get_system(self, model: EvalModelSpec, settings: EvalRenderSettings) -> Any:
-        if model.mlxfn_name not in self._cache:
+        cache_key = (model.mlxfn_name, float(settings.dad_alpha))
+        if cache_key not in self._cache:
             from magenta_rt import MagentaRTA2AMlxfn
             from magenta_rt import paths as mrt_paths
 
             if self.magenta_home is not None:
                 mrt_paths.set_magenta_home(self.magenta_home)
 
-            logger.info("Loading MLX A2A model '%s' (%s)...", model.label, model.mlxfn_name)
-            self._cache[model.mlxfn_name] = MagentaRTA2AMlxfn(
+            logger.info(
+                "Loading MLX A2A model '%s' (%s, dad_alpha=%.2f)...",
+                model.label,
+                model.mlxfn_name,
+                settings.dad_alpha,
+            )
+            self._cache[cache_key] = MagentaRTA2AMlxfn(
                 size="mrt3_base",
                 mlxfn_name=model.mlxfn_name,
                 temperature=settings.temperature,
                 top_k=settings.top_k,
+                dad_alpha=settings.dad_alpha,
                 cfg_scales={
                     "musiccoca": settings.cfg_musiccoca,
                     "audio": settings.cfg_audio,
                     "role": settings.cfg_role,
                 },
             )
-        return self._cache[model.mlxfn_name]
+        return self._cache[cache_key]
 
     def _get_style(self, mrt: Any, model: EvalModelSpec, settings: EvalRenderSettings) -> Any:
         key = (
             model.mlxfn_name,
             settings.style_prompt,
             str(settings.style_audio_path) if settings.style_audio_path else None,
+            bool(settings.use_style_mapper),
         )
         if key not in self._style_cache:
             from magenta_rt import audio as mrt_audio
@@ -140,7 +154,10 @@ class MlxfnA2ARenderer:
                 ref_audio, sr = read_audio_stereo_48k(settings.style_audio_path)
                 style = mrt.embed_style(mrt_audio.Waveform(ref_audio, sr))
             elif settings.style_prompt:
-                style = mrt.embed_style(settings.style_prompt, use_mapper=True)
+                style = mrt.embed_style(
+                    settings.style_prompt,
+                    use_mapper=settings.use_style_mapper,
+                )
             else:
                 style = None
             self._style_cache[key] = style
@@ -185,23 +202,39 @@ def mix_guitar_and_accomp(
     guitar_48k_stereo: np.ndarray,
     accomp_48k_stereo: np.ndarray,
     *,
+    accomp_delay_frames: int = 0,
     guitar_gain: float = 0.85,
     accomp_gain: float = 0.85,
     peak_ceiling: float = 0.98,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Align guitar and generated accompaniment to exact sample parity and render peak-safe mix.
 
-    Handles `MagentaRTA2AMlxfn`'s 1-frame (1920 samples = 40 ms) step-encoder priming
-    shortening cleanly by trimming to `min(len(guitar), len(accomp))` before mixing.
+    When `accomp_delay_frames > 0` (e.g. `7` frames = `280 ms` for offline
+    `MagentaRTA2AMlxfn.generate`, compensating MRT3's lookahead anticipation), pads the
+    front of `accomp` with silence before trimming to `min(len(guitar), len(accomp))` so
+    guitar and accompaniment onsets lock together in time.
     """
     assert guitar_48k_stereo.ndim == 2 and guitar_48k_stereo.shape[1] == TARGET_CHANNELS
     assert accomp_48k_stereo.ndim == 2 and accomp_48k_stereo.shape[1] == TARGET_CHANNELS
+    assert accomp_delay_frames >= 0, (
+        f"accomp_delay_frames must be >= 0, got {accomp_delay_frames}"
+    )
 
-    target_samples = min(int(guitar_48k_stereo.shape[0]), int(accomp_48k_stereo.shape[0]))
+    if accomp_delay_frames > 0:
+        delay_samples = accomp_delay_frames * FRAME_SAMPLES
+        pad = np.zeros((delay_samples, TARGET_CHANNELS), dtype=np.float32)
+        accomp_shifted = np.concatenate(
+            [pad, np.ascontiguousarray(accomp_48k_stereo, dtype=np.float32)],
+            axis=0,
+        )
+    else:
+        accomp_shifted = np.ascontiguousarray(accomp_48k_stereo, dtype=np.float32)
+
+    target_samples = min(int(guitar_48k_stereo.shape[0]), int(accomp_shifted.shape[0]))
     assert target_samples > 0, "Empty guitar or accompaniment audio."
 
     g_trim = np.ascontiguousarray(guitar_48k_stereo[:target_samples], dtype=np.float32)
-    a_trim = np.ascontiguousarray(accomp_48k_stereo[:target_samples], dtype=np.float32)
+    a_trim = np.ascontiguousarray(accomp_shifted[:target_samples], dtype=np.float32)
     aligned = enforce_sample_parity(
         {"guitar": g_trim, "accomp": a_trim},
         target_samples=target_samples,
@@ -695,7 +728,10 @@ def build_ab_eval_html(
             "cfg_musiccoca": settings.cfg_musiccoca,
             "cfg_audio": settings.cfg_audio,
             "cfg_role": settings.cfg_role,
+            "dad_alpha": settings.dad_alpha,
             "style_rvq_levels": settings.style_rvq_levels,
+            "use_style_mapper": settings.use_style_mapper,
+            "accomp_delay_frames": settings.accomp_delay_frames,
             "style_prompt": settings.style_prompt,
             "style_audio_path": (
                 str(settings.style_audio_path) if settings.style_audio_path else None
@@ -854,6 +890,7 @@ def run_batch_eval(
                 g_aligned, a_aligned, mix_audio = mix_guitar_and_accomp(
                     guitar_audio,
                     raw_accomp,
+                    accomp_delay_frames=eff_settings.accomp_delay_frames,
                     guitar_gain=eff_settings.guitar_mix_gain,
                     accomp_gain=eff_settings.accomp_mix_gain,
                 )

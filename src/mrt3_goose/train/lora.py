@@ -32,6 +32,7 @@ import numpy as np
 VALID_TARGET_SCOPES = frozenset(
     {
         "temporal_decoder",
+        "temporal_decoder_and_depth",
         "temporal_decoder_and_encoder",
         "all_transformers",
     }
@@ -143,6 +144,9 @@ def _matches_lora_target(key_path: tuple[str, ...], cfg: LoRAConfig) -> bool:
 
     if cfg.target_scope == "temporal_decoder":
         if not in_temporal_decoder:
+            return False
+    elif cfg.target_scope == "temporal_decoder_and_depth":
+        if not (in_temporal_decoder or in_depth_decoder):
             return False
     elif cfg.target_scope == "temporal_decoder_and_encoder":
         if not (in_temporal_decoder or in_encoder):

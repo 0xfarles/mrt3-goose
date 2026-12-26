@@ -2,10 +2,10 @@
 # Production multi-show Goose LoRA training launcher for Vast.ai / RunPod CUDA GPUs.
 #
 # Uses configs/train_lora_default.yaml (40/30/15/15 energy balancing, track-level val split,
-# live-knob CFG range sampling, k=6/k=12 MusicCoCa suffix masking, decoder_token_dropout=0.15).
+# live-knob CFG range sampling, k=6/k=12 MusicCoCa suffix masking, auto-resume on restart).
 #
 # Usage:
-#   bash scripts/cloud/run_train_multi.sh [--out-dir DIR] [--shards-dir DIR] [--checkpoint PATH] [-- <extra mrt3-train flags>]
+#   bash scripts/cloud/run_train_multi.sh [--out-dir DIR] [--shards-dir DIR] [--checkpoint PATH] [--fresh] [-- <extra mrt3-train flags>]
 
 set -euo pipefail
 
@@ -18,6 +18,7 @@ CKPT="${MRT3_CHECKPOINT:-}"
 SHARDS_DIR="data/shards"
 OUT_DIR="data/checkpoints/goose_lora_r16"
 CONFIG="configs/train_lora_default.yaml"
+FRESH=0
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -26,9 +27,10 @@ while [[ $# -gt 0 ]]; do
     --shards-dir) SHARDS_DIR="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --config) CONFIG="$2"; shift 2 ;;
+    --fresh) FRESH=1; shift ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     -h|--help)
-      echo "Usage: run_train_multi.sh [--config YAML] [--checkpoint PATH] [--shards-dir DIR] [--out-dir DIR] [-- <extra mrt3-train args>]"
+      echo "Usage: run_train_multi.sh [--config YAML] [--checkpoint PATH] [--shards-dir DIR] [--out-dir DIR] [--fresh] [-- <extra mrt3-train args>]"
       exit 0
       ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
@@ -58,6 +60,11 @@ echo "   Config     : ${CONFIG}"
 echo "   Checkpoint : ${CKPT}"
 echo "   Shards     : ${SHARDS_DIR}"
 echo "   Output dir : ${OUT_DIR}"
+RESUME_ARGS=()
+if [[ "$FRESH" -eq 0 && -f "${OUT_DIR}/checkpoints/lora_latest.safetensors" ]]; then
+  echo "   Resume     : auto-resuming from ${OUT_DIR}"
+  RESUME_ARGS=(--resume-from "${OUT_DIR}")
+fi
 echo "================================================================"
 
 uv run mrt3-train \
@@ -65,6 +72,7 @@ uv run mrt3-train \
   --checkpoint "${CKPT}" \
   --shards-dir "${SHARDS_DIR}" \
   --out-dir "${OUT_DIR}" \
+  "${RESUME_ARGS[@]}" \
   "${EXTRA_ARGS[@]}"
 
 echo ""

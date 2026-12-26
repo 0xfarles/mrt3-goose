@@ -233,11 +233,19 @@ def test_batch_eval_renders_48k_mixes_resumes_and_generates_ab_html(tmp_path: Pa
     g2_44k = (0.3 * rng.standard_normal((44_100, 2))).astype(np.float32)
     sf.write(str(clips_in / "dry_strat_riff.wav"), g2_44k, 44_100, subtype="PCM_16")
 
-    # Verify mix_guitar_and_accomp prevents digital clipping even on loud signals
-    loud = np.full((FRAME_SAMPLES * 5, 2), 0.9, dtype=np.float32)
+    # Verify mix_guitar_and_accomp prevents digital clipping and supports exact frame delay
+    loud = np.full((FRAME_SAMPLES * 10, 2), 0.9, dtype=np.float32)
     g_al, a_al, mix_al = mix_guitar_and_accomp(loud, loud[: FRAME_SAMPLES * 4])
     assert g_al.shape == a_al.shape == mix_al.shape == (FRAME_SAMPLES * 4, 2)
     assert float(np.max(np.abs(mix_al))) <= 0.9801
+
+    # With 7-frame (280 ms) lead compensation, first 7*1920 accomp samples are zero-padded
+    g_d, a_d, m_d = mix_guitar_and_accomp(
+        loud, loud[: FRAME_SAMPLES * 9], accomp_delay_frames=7
+    )
+    assert g_d.shape == a_d.shape == m_d.shape == (FRAME_SAMPLES * 10, 2)
+    assert float(np.max(np.abs(a_d[: 7 * FRAME_SAMPLES]))) == 0.0
+    assert float(np.min(np.abs(a_d[7 * FRAME_SAMPLES :]))) > 0.8
 
     models = [
         EvalModelSpec(label="Base", mlxfn_name="mrt3_base"),
@@ -283,7 +291,8 @@ def test_batch_eval_renders_48k_mixes_resumes_and_generates_ab_html(tmp_path: Pa
             expected_sr=TARGET_SAMPLE_RATE,
         )
         assert ok, f"Eval WAV parity failed: {reason}"
-        assert n_frames == rec.num_samples == 24 * FRAME_SAMPLES
+        # With default 7-frame lead compensation, delayed accomp covers the full 25-frame guitar
+        assert n_frames == rec.num_samples == 25 * FRAME_SAMPLES
 
     # Verify zero-dependency self-contained HTML A/B player
     html = html_path.read_text(encoding="utf-8")

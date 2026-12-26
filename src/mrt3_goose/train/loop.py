@@ -416,11 +416,16 @@ def run_lora_training(
     if resume_from is not None:
         adapter_path, state_json, opt_npz = _resolve_resume_source(Path(resume_from))
         lora_params, loaded_lora_cfg = load_lora_safetensors(adapter_path)
-        if loaded_lora_cfg.rank != lora_cfg.rank or loaded_lora_cfg.alpha != lora_cfg.alpha:
+        if (
+            loaded_lora_cfg.rank != lora_cfg.rank
+            or loaded_lora_cfg.alpha != lora_cfg.alpha
+            or loaded_lora_cfg.target_scope != lora_cfg.target_scope
+        ):
             raise ValueError(
                 f"Resume adapter LoRA mismatch: loaded (rank={loaded_lora_cfg.rank}, "
-                f"alpha={loaded_lora_cfg.alpha}) vs config (rank={lora_cfg.rank}, "
-                f"alpha={lora_cfg.alpha})."
+                f"alpha={loaded_lora_cfg.alpha}, scope={loaded_lora_cfg.target_scope}) vs "
+                f"config (rank={lora_cfg.rank}, alpha={lora_cfg.alpha}, "
+                f"scope={lora_cfg.target_scope})."
             )
         # Cast resumed adapter to configured training dtype (e.g. fp32 master weights)
         lora_params = jax.tree.map(lambda x: x.astype(lora_cfg.jnp_dtype), lora_params)
@@ -480,6 +485,7 @@ def run_lora_training(
     corrupt_mode = cfg.loop.decoder_corruption_mode
     mask_invalid_logits = cfg.loop.mask_invalid_codebook_logits
     use_remat = cfg.loop.remat
+    dad_alpha = cfg.loop.dad_alpha
 
     def _micro_loss_fn(
         lp: dict[str, LoRAPair],
@@ -490,14 +496,18 @@ def run_lora_training(
         micro_rng: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         k_drop, k_corrupt = jax.random.split(micro_rng)
-        rngs = {"dropout": k_drop, "corrupt": k_corrupt} if use_dropout else None
+        rngs: dict[str, jax.Array] = {}
+        if use_dropout:
+            rngs["dropout"] = k_drop
+        if corrupt_prob > 0.0:
+            rngs["corrupt"] = k_corrupt
         out = teacher_forced_forward(
             model,
             bp,
             src_b,
             tgt_b,
             training=use_dropout,
-            rngs=rngs,
+            rngs=rngs or None,
             lora_params=lp,
             lora_cfg=lora_cfg,
             valid_mask=mask_b,
@@ -505,6 +515,7 @@ def run_lora_training(
             decoder_corruption_mode=corrupt_mode,
             mask_invalid_codebook_logits=mask_invalid_logits,
             remat=use_remat,
+            dad_alpha=dad_alpha,
         )
         return out.loss, out.per_rvq_loss
 
@@ -576,10 +587,13 @@ def run_lora_training(
             valid_mask=mask_b,
             mask_invalid_codebook_logits=mask_invalid_logits,
             remat=False,
+            dad_alpha=dad_alpha,
         )
         return out.loss, out.per_rvq_loss
 
-    def _run_validation(lp: dict[str, LoRAPair]) -> tuple[float, float, float] | None:
+    def _run_validation(
+        lp: dict[str, LoRAPair],
+    ) -> tuple[float, float, float, list[float]] | None:
         if not eval_batches:
             return None
         losses = []
@@ -599,6 +613,7 @@ def run_lora_training(
             float(np.mean(losses)),
             float(np.mean(mean_rvq[:4])),
             float(np.mean(mean_rvq[4:])),
+            [round(float(x), 5) for x in mean_rvq],
         )
 
     # 5. Main training loop
@@ -667,6 +682,30 @@ def run_lora_training(
             loss_history=(),
         )
 
+    # Step-0 validation anchor (exact frozen mrt3_base baseline on fixed val batches)
+    if start_step == 0 and eval_batches:
+        val0 = _run_validation(lora_params)
+        if val0 is not None:
+            v0_loss, v0_coarse, v0_fine, v0_per_rvq = val0
+            _append_jsonl(
+                metrics_path,
+                {
+                    "step": 0,
+                    "val_loss": round(v0_loss, 5),
+                    "val_coarse_loss": round(v0_coarse, 5),
+                    "val_fine_loss": round(v0_fine, 5),
+                    "val_per_rvq_loss": v0_per_rvq,
+                    "dad_alpha": dad_alpha,
+                },
+            )
+            logger.info(
+                "step    0/%d (base anchor) | val=%.4f (coarse=%.4f fine=%.4f)",
+                cfg.loop.max_steps,
+                v0_loss,
+                v0_coarse,
+                v0_fine,
+            )
+
     for step in range(start_step + 1, cfg.loop.max_steps + 1):
         t_step = time.perf_counter()
         src_np, tgt_np, mask_np = train_sampler.sample_micro_batches(
@@ -687,6 +726,10 @@ def run_lora_training(
         loss_val = float(jax.device_get(step_metrics["loss"]))
         coarse_val = float(jax.device_get(step_metrics["coarse_loss"]))
         fine_val = float(jax.device_get(step_metrics["fine_loss"]))
+        per_rvq_val = [
+            round(float(x), 5)
+            for x in np.asarray(jax.device_get(step_metrics["per_rvq_loss"]), dtype=np.float32)
+        ]
         gnorm_val = float(jax.device_get(step_metrics["grad_norm"]))
         step_sec = time.perf_counter() - t_step
 
@@ -705,6 +748,7 @@ def run_lora_training(
         val_loss_val: float | None = None
         val_coarse_val: float | None = None
         val_fine_val: float | None = None
+        val_per_rvq_val: list[float] | None = None
         is_new_best = False
 
         should_eval = bool(eval_batches) and (
@@ -713,7 +757,7 @@ def run_lora_training(
         if should_eval:
             val_res = _run_validation(lora_params)
             if val_res is not None:
-                val_loss_val, val_coarse_val, val_fine_val = val_res
+                val_loss_val, val_coarse_val, val_fine_val, val_per_rvq_val = val_res
                 if best_val_loss is None or val_loss_val < best_val_loss:
                     best_val_loss = val_loss_val
                     is_new_best = True
@@ -733,6 +777,7 @@ def run_lora_training(
                 "loss": round(loss_val, 5),
                 "coarse_loss": round(coarse_val, 5),
                 "fine_loss": round(fine_val, 5),
+                "per_rvq_loss": per_rvq_val,
                 "grad_norm": round(gnorm_val, 5),
                 "step_sec": round(step_sec, 4),
                 "frames_per_sec": round(fps, 1),
@@ -743,6 +788,8 @@ def run_lora_training(
                 record["val_loss"] = round(val_loss_val, 5)
                 record["val_coarse_loss"] = round(val_coarse_val or 0.0, 5)
                 record["val_fine_loss"] = round(val_fine_val or 0.0, 5)
+                if val_per_rvq_val is not None:
+                    record["val_per_rvq_loss"] = val_per_rvq_val
             _append_jsonl(metrics_path, record)
 
             val_str = f" | val={val_loss_val:.4f}" if val_loss_val is not None else ""

@@ -219,3 +219,74 @@ def test_decoder_past_token_corruption_responsiveness_guard() -> None:
         f"Expected t>=1 temporal outputs to change under corruption, got {later_diff}"
     )
     assert bool(jnp.isfinite(train_corrupt.loss))
+
+    # Decoupled mode: training=False (deterministic DistanceAwareDropout) + explicit 'corrupt' RNG
+    decoupled = teacher_forced_forward(
+        model,
+        params,
+        source_tokens,
+        target_unique,
+        training=False,
+        rngs={"corrupt": jax.random.PRNGKey(701)},
+        decoder_token_dropout_prob=0.5,
+    )
+    dec_t0 = float(
+        jnp.max(jnp.abs(eval_clean.temporal_outputs[:, 0] - decoupled.temporal_outputs[:, 0]))
+    )
+    dec_later = float(
+        jnp.max(jnp.abs(eval_clean.temporal_outputs[:, 1:] - decoupled.temporal_outputs[:, 1:]))
+    )
+    assert dec_t0 < 1e-5
+    assert dec_later > 1e-3
+
+
+def test_gate2_dad_alpha_1_0_and_temporal_plus_depth_lora_parity() -> None:
+    """Verify Gate 2 parity at Hello A2A's dad_alpha=1.0 and temporal_decoder_and_depth scope."""
+    model = build_a2a_encoder_decoder(micro=True, compute_dtype=jnp.float32)
+    params = init_a2a_params(model, jax.random.PRNGKey(800))
+
+    lora_cfg = LoRAConfig(
+        rank=4, alpha=8.0, target_scope="temporal_decoder_and_depth", dtype="float32"
+    )
+    lora_zero = init_lora_params(params, lora_cfg, jax.random.PRNGKey(801))
+    # Confirm depth_body adapters are included while encoder remains frozen
+    assert any("depth_body" in k for k in lora_zero)
+    assert any("temporal_body" in k for k in lora_zero)
+    assert not any(k.startswith("params/encoder/") for k in lora_zero)
+
+    keys = jax.random.split(jax.random.PRNGKey(802), len(lora_zero))
+    lora_nonzero = {
+        k: {
+            "A": pair["A"],
+            "B": jax.random.normal(sk, pair["B"].shape, dtype=jnp.float32) * 0.05,
+        }
+        for (k, pair), sk in zip(lora_zero.items(), keys, strict=True)
+    }
+
+    source_tokens, target_unique = _make_aligned_a2a_clip(65, seed=803, include_masked_frames=False)
+
+    # Confirm dad_alpha=1.0 strictly differs from default dad_alpha=0.9
+    out_09 = teacher_forced_forward(
+        model, params, source_tokens, target_unique, training=False, dad_alpha=0.9
+    )
+    out_10 = teacher_forced_forward(
+        model, params, source_tokens, target_unique, training=False, dad_alpha=1.0
+    )
+    assert float(jnp.max(jnp.abs(out_10.depth_logits - out_09.depth_logits))) > 1e-3
+
+    # Verify streaming vs parallel parity at dad_alpha=1.0 with non-zero temporal+depth LoRA
+    par_10 = teacher_forced_forward(
+        model,
+        params,
+        source_tokens,
+        target_unique,
+        training=False,
+        lora_params=lora_nonzero,
+        lora_cfg=lora_cfg,
+        dad_alpha=1.0,
+    )
+    merged = apply_lora_deltas(params, lora_nonzero, lora_cfg)
+    ref_10 = streaming_teacher_forced_reference(
+        model, merged, source_tokens, target_unique, rng_key=jax.random.PRNGKey(804), dad_alpha=1.0
+    )
+    assert float(jnp.max(jnp.abs(par_10.depth_logits - ref_10.depth_logits))) < 1e-4

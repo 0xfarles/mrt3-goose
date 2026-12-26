@@ -25,7 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import sequence_layers.jax as sl
-from magenta_rt.config import ModelSpec
+from magenta_rt.config import DROPOUT_ALPHA_CONSTANT, ModelSpec
 from magenta_rt.jax import depthformer
 from magenta_rt.jax import model as mrt_model
 
@@ -334,6 +334,7 @@ def _parallel_teacher_forced_method(
     temporal_target_seq: sl.Sequence,
     training: bool,
     use_remat: bool = False,
+    dad_alpha: float | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Parallel teacher-forced forward pass returning `(temporal_outputs, depth_logits)`."""
     # 1. Encoder pass (bypasses upstream EncoderDecoder.encode() bug calling encoder.layer)
@@ -350,6 +351,8 @@ def _parallel_teacher_forced_method(
     constants: dict[str, Any] = {}
     if module.config.conditioning_name is not None:
         constants[module.config.conditioning_name] = encoded
+    if dad_alpha is not None:
+        constants[DROPOUT_ALPHA_CONSTANT] = jnp.asarray(dad_alpha, dtype=jnp.float32)
 
     decoder = module.decoder
     batch_size = target_seq.shape[0]
@@ -442,6 +445,7 @@ def teacher_forced_forward(
     decoder_corruption_mode: str = "random_token",
     mask_invalid_codebook_logits: bool = False,
     remat: bool = False,
+    dad_alpha: float | None = None,
 ) -> ForwardOutputs:
     """Run parallel teacher-forced forward pass with optional functional LoRA.
 
@@ -493,7 +497,14 @@ def teacher_forced_forward(
     target_int = jnp.asarray(target_unique_tokens, dtype=jnp.int32)
     target_seq = sl.Sequence(target_int, mask_bt)
 
-    if training and decoder_token_dropout_prob > 0.0:
+    # Past-decoder token corruption can run either during training=True OR decoupled
+    # during training=False when an explicit 'corrupt' PRNG key is supplied (avoiding
+    # DistanceAwareDropout's stochastic 1/keep_prob variance spikes while keeping the
+    # exposure-bias responsiveness guard active).
+    apply_corruption = decoder_token_dropout_prob > 0.0 and (
+        training or (rngs is not None and "corrupt" in rngs)
+    )
+    if apply_corruption:
         if rngs is None or ("corrupt" not in rngs and "dropout" not in rngs):
             raise ValueError(
                 "rngs with 'corrupt' or 'dropout' key is required when "
@@ -515,7 +526,9 @@ def teacher_forced_forward(
     else:
         temporal_target_seq = target_seq
 
-    apply_rngs = dict(rngs) if rngs is not None else None
+    apply_rngs = {k: v for k, v in rngs.items() if k != "corrupt"} if rngs is not None else None
+    if apply_rngs is not None and not apply_rngs:
+        apply_rngs = None
     temporal_outputs, depth_logits = model.apply(
         eff_params,
         source_seq,
@@ -523,6 +536,7 @@ def teacher_forced_forward(
         temporal_target_seq,
         training,
         remat,
+        dad_alpha,
         rngs=apply_rngs,
         method=_parallel_teacher_forced_method,
     )
@@ -578,6 +592,7 @@ def streaming_teacher_forced_reference(
     rng_key: jax.Array | None = None,
     lora_params: Mapping[str, LoRAPair] | None = None,
     lora_cfg: LoRAConfig | None = None,
+    dad_alpha: float | None = None,
 ) -> StreamingReferenceOutputs:
     """Run upstream `StreamingEncoderDecoderSampler.step()` frame-by-frame with forced targets.
 
@@ -626,6 +641,8 @@ def streaming_teacher_forced_reference(
             "top_k": None,
             depthformer.FORCED_OUTPUT_CONSTANT: forced_vals,
         }
+        if dad_alpha is not None:
+            constants[DROPOUT_ALPHA_CONSTANT] = jnp.asarray(dad_alpha, dtype=jnp.float32)
         (sample_seq, new_state), mutable = model.apply(
             p,
             x_seq,
@@ -696,6 +713,7 @@ def compare_parallel_vs_streaming(
     temporal_rtol: float = 1e-6,
     window_block_size: int = 50,
     rng_key: jax.Array | None = None,
+    dad_alpha: float | None = None,
 ) -> ParityReport:
     """Execute Gate 2 comparison between parallel teacher forcing and streaming reference."""
     par = teacher_forced_forward(
@@ -706,6 +724,7 @@ def compare_parallel_vs_streaming(
         training=False,
         lora_params=lora_params,
         lora_cfg=lora_cfg,
+        dad_alpha=dad_alpha,
     )
     ref = streaming_teacher_forced_reference(
         model,
@@ -713,6 +732,7 @@ def compare_parallel_vs_streaming(
         source_tokens,
         target_unique_tokens,
         rng_key=rng_key,
+        dad_alpha=dad_alpha,
     )
 
     par_t = np.asarray(jax.device_get(par.temporal_outputs), dtype=np.float32)
