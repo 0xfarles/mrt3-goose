@@ -175,6 +175,21 @@ def run_qa_pipeline(
                 write_pcm_48k(s_out / "other.wav", o_seg, subtype="PCM_24")
 
     csv_path, json_path = write_qa_manifests(reports, out_dir=out_dir, cfg=cfg.bleed)
+    if reports:
+        silent_other_cnt = sum(
+            1 for r in reports if r.other_rms_dbfs < cfg.bleed.buckets.min_other_rms_dbfs
+        )
+        if silent_other_cnt > 0:
+            pct = 100.0 * silent_other_cnt / len(reports)
+            log_fn = logger.error if pct >= 25.0 else logger.warning
+            log_fn(
+                "Dead-stem guardrail triggered on %d/%d slices (%.1f%%) with "
+                "other_rms_dbfs < %.1f dBFS (flagged red). Verify demix Stage 2 / dereverb!",
+                silent_other_cnt,
+                len(reports),
+                pct,
+                cfg.bleed.buckets.min_other_rms_dbfs,
+            )
     html_path = build_audit_html(
         reports,
         audit_dir=audit_dir,

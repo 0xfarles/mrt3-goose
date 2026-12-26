@@ -29,3 +29,4 @@ bleed:
     red_min_leakage_dbfs: -30.0
     green_max_reverse_coherence: 0.15  # catches clav/Rhodes/organ leaking into guitar.wav
     red_min_reverse_coherence: 0.35
+    min_other_rms_dbfs: -45.0          # dead-stem guardrail: silent `other` can never pass green

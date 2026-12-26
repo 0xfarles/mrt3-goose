@@ -114,12 +114,16 @@ def test_load_train_configs_default_and_gate3_yamls() -> None:
         "quiet": 0.15,
         "peak": 0.15,
     }
-    assert default_cfg.data.style_range == (-1.0, 4.0)
-    assert default_cfg.data.audio_range == (0.0, 2.0)
-    assert default_cfg.data.role_range == (-1.0, 4.0)
+    assert default_cfg.data.style_range == (0.6, 2.6)
+    assert default_cfg.data.audio_range == (0.3, 1.4)
+    assert default_cfg.data.role_range == (2.0, 4.0)
+    assert default_cfg.data.style_mask_prob == 0.0
+    assert default_cfg.data.guitar_mask_prob == 0.0
+    assert default_cfg.data.role_mask_prob == 0.0
     assert default_cfg.data.style_suffix_prob_k6 == pytest.approx(0.50)
     assert default_cfg.loop.remat is True
-    assert default_cfg.loop.decoder_token_dropout_prob == pytest.approx(0.15)
+    assert default_cfg.loop.dropout_enabled is False
+    assert default_cfg.loop.decoder_token_dropout_prob == 0.0
 
     gate3_cfg = load_train_config(DEFAULT_GATE3_CONFIG_PATH)
     assert gate3_cfg.data.val_fraction == 0.0
@@ -543,3 +547,31 @@ def test_micro_gate3_overfit_resume_and_merged_safetensors_parity(tmp_path: Path
     )
     assert res_bf16.final_step == 2
     assert res_bf16.final_loss is not None and np.isfinite(res_bf16.final_loss)
+
+
+def test_sampler_avoids_silent_single_role_windows(tmp_path: Path) -> None:
+    """Sampling `role=other` on a silent `other` shard falls back instead of training silence."""
+    shards_dir = tmp_path / "shards"
+    p = _write_synthetic_shard(
+        shards_dir / "t_sil__s001.npz",
+        slice_id="t_sil__s001",
+        track_id="t_sil",
+        energy_state="groove",
+        num_frames=80,
+        seed=55,
+    )
+    # Overwrite role_other with 100% digital silence token (q0 == 681)
+    with np.load(p, allow_pickle=False) as d:
+        arrays = {k: d[k] for k in d.files}
+    arrays["role_other"] = np.full_like(arrays["role_other"], 681)
+    np.savez_compressed(p, **arrays)
+
+    loaded = load_shards([shards_dir])
+    cfg = TrainDataConfig(
+        window_frames=32,
+        roles=("other", "bass+drums+other"),
+        role_weights={"other": 0.99, "bass+drums+other": 0.01},
+    )
+    sampler = ShardBatchSampler(loaded, cfg)
+    batch = sampler.sample_batch(np.random.default_rng(1), batch_size=8)
+    assert all(r == "bass+drums+other" for r in batch.roles)

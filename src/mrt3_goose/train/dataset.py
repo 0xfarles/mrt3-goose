@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 
 _PITCH_SUFFIX_RE = re.compile(r"__p[+-]\d+(?:d\d+)?$")
 _SLICE_SUFFIX_RE = re.compile(r"__s\d+$")
+# SpectroStream q0 codebook index for silence (magenta_rt/config.py:SILENT_SPECTROSTREAM_TOKENS)
+SILENT_SPECTROSTREAM_Q0_TOKEN: int = 681
+_SINGLE_INSTRUMENT_ROLES: frozenset[str] = frozenset({"bass", "drums", "other"})
 
 
 @dataclass(frozen=True)
@@ -421,6 +424,47 @@ class ShardBatchSampler:
                 trim_edge_frames=self.cfg.trim_edge_frames,
                 start_frame=start_frame,
             )
+
+            # Guard against training single-instrument roles (especially `other`/keys when
+            # Peter switches to guitar mid-jam) on mostly-silent windows (q0 == 681).
+            if role in _SINGLE_INSTRUMENT_ROLES:
+                valid_count = int(np.sum(valid))
+                if valid_count > 0:
+                    sil_frac = float(
+                        np.mean(t_win[:valid_count, 0] == SILENT_SPECTROSTREAM_Q0_TOKEN)
+                    )
+                    if sil_frac > 0.65 and max_start > 0:
+                        for _ in range(4):
+                            cand_start = int(rng.integers(0, max_start + 1))
+                            cg, ct, cs, cv = _crop_and_pad_window(
+                                loaded,
+                                role=role,
+                                window_frames=w,
+                                trim_edge_frames=self.cfg.trim_edge_frames,
+                                start_frame=cand_start,
+                            )
+                            c_sil = float(
+                                np.mean(ct[: int(np.sum(cv)), 0] == SILENT_SPECTROSTREAM_Q0_TOKEN)
+                            )
+                            if c_sil < sil_frac:
+                                g_win, t_win, s_win, valid = cg, ct, cs, cv
+                                sil_frac = c_sil
+                                if sil_frac <= 0.65:
+                                    break
+                    if sil_frac > 0.65:
+                        fallback = next(
+                            (r for r in ("bass+drums+other", "bass+drums") if r in roles),
+                            None,
+                        )
+                        if fallback is not None:
+                            role = fallback
+                            g_win, t_win, s_win, valid = _crop_and_pad_window(
+                                loaded,
+                                role=role,
+                                window_frames=w,
+                                trim_edge_frames=self.cfg.trim_edge_frames,
+                                start_frame=start_frame,
+                            )
 
             # Apply MusicCoCa suffix masking (k=6 Hello A2A default / k=12 / random k)
             s_win_masked, _ = apply_style_suffix_mask(

@@ -73,3 +73,22 @@ def test_classify_energy_state_distinguishes_four_states() -> None:
     assert classify_energy_state(peak) == "peak"
     assert classify_energy_state(groove) == "groove"
     assert classify_energy_state(build) == "build"
+
+
+def test_track_relative_energy_tagging_handles_loud_live_soundboards() -> None:
+    """Loud live soundboards (~-13.5 dBFS ref) must still populate quiet, groove, build, peak."""
+    sr = TARGET_SAMPLE_RATE
+    dur = 12.0
+    ref_db = -13.5
+    # make_harmonic_stereo with 2 freqs has RMS ~ 20*log10(amp) - 7.8 dB
+    quiet_sbd = make_harmonic_stereo(dur, [220.0, 440.0], amp=0.36)  # ~-16.7 dBFS (rel -3.2 dB)
+    groove_sbd = make_harmonic_stereo(dur, [220.0, 440.0], amp=0.52)  # ~-13.5 dBFS (rel 0.0 dB)
+    peak_sbd = make_harmonic_stereo(dur, [220.0, 440.0], amp=0.68)  # ~-11.2 dBFS (rel +2.3 dB)
+    base = make_harmonic_stereo(dur, [220.0, 440.0], amp=1.0)
+    ramp = np.linspace(0.36, 0.68, int(dur * sr), dtype=np.float32)[:, None]
+    build_sbd = base * ramp
+
+    assert classify_energy_state(quiet_sbd, reference_db=ref_db) == "quiet"
+    assert classify_energy_state(groove_sbd, reference_db=ref_db) == "groove"
+    assert classify_energy_state(peak_sbd, reference_db=ref_db) == "peak"
+    assert classify_energy_state(build_sbd, reference_db=ref_db) == "build"

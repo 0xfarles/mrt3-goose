@@ -44,8 +44,12 @@ profiles:
       other_strategy: min_fft   # per-bin min magnitude across neural models
       stft_n_fft: 4096
       stft_hop_length: 1024
+    # NOTE: Keep dereverb_other disabled unless an instrumental-trained dereverb checkpoint
+    # is explicitly validated. `dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt`
+    # is vocal-only and routes instrumental keys (`other`) into `reverb`, erasing `noreverb` to
+    # -78..-111 dBFS silence.
     dereverb_other:
-      enabled: true
+      enabled: false
       model: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt
 
   # Two-model neural consensus (min_fft) on BOTH guitar and other stems.
@@ -66,5 +70,5 @@ profiles:
       stft_n_fft: 4096
       stft_hop_length: 1024
     dereverb_other:
-      enabled: true
+      enabled: false
       model: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt

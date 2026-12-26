@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import stft
 
-from mrt3_goose.audio import TARGET_CHANNELS, TARGET_SAMPLE_RATE, frame_rms_dbfs
+from mrt3_goose.audio import TARGET_CHANNELS, TARGET_SAMPLE_RATE, frame_rms_dbfs, rms_dbfs
 from mrt3_goose.config import BleedBucketsConfig, BleedConfig
 from mrt3_goose.qa.slicer import SliceSegment
 
@@ -43,7 +43,9 @@ class BleedReport:
     reverse_stft_coherence: float
     reverse_silent_leakage_dbfs: float
     other_active_ratio: float
-    bleed_direction: str  # "guitar->other" | "other->guitar"
+    other_rms_dbfs: float
+    guitar_rms_dbfs: float
+    bleed_direction: str  # "guitar->other" | "other->guitar" | "silent_other"
     worst_5s_start_sec: float
     worst_5s_end_sec: float
     worst_5s_coherence: float
@@ -129,14 +131,19 @@ def classify_bucket(
     buckets: BleedBucketsConfig,
     *,
     reverse_stft_coherence: float = 0.0,
+    other_rms_dbfs: float | None = None,
 ) -> str:
     """Bucket slice into green (auto-keep), yellow (review), or red (auto-drop).
 
-    Checks BOTH guitar->other bleed and reverse other->guitar bleed (keys/clav/organ
-    leaking into the guitar input stem). High silent_leakage_dbfs alone (with low
-    spectral coherence) often means continuous organ/synth chords without rests during
-    a peak, so it routes to `yellow` (ear-check) rather than auto-dropping as `red`.
+    Checks BOTH guitar->other bleed, reverse other->guitar bleed (keys/clav/organ
+    leaking into the guitar input stem), and a dead-stem guardrail preventing silent
+    `other.wav` stems (< `min_other_rms_dbfs`) from falsely passing as `green`.
+    High silent_leakage_dbfs alone (with low spectral coherence) often means continuous
+    organ/synth chords without rests during a peak, so it routes to `yellow` (ear-check)
+    rather than auto-dropping as `red`.
     """
+    if other_rms_dbfs is not None and other_rms_dbfs < buckets.min_other_rms_dbfs:
+        return "red"
     if (
         stft_coherence >= buckets.red_min_coherence
         or (
@@ -319,14 +326,19 @@ def score_slice_bleed(
                 )
                 best_end_sec = min(best_start_sec + cfg.worst_window_sec, slice_dur_sec)
 
+    other_rms = rms_dbfs(other_slice)
+    guitar_rms = rms_dbfs(guitar_slice)
     composite, bleed_direction = _composite_bleed_score(
         coherence, silent_leak_db, cfg.buckets, reverse_coherence=rev_coherence
     )
+    if other_rms < cfg.buckets.min_other_rms_dbfs:
+        bleed_direction = "silent_other"
     bucket = classify_bucket(
         coherence,
         silent_leak_db,
         cfg.buckets,
         reverse_stft_coherence=rev_coherence,
+        other_rms_dbfs=other_rms,
     )
 
     return BleedReport(
@@ -348,6 +360,8 @@ def score_slice_bleed(
         reverse_stft_coherence=round(rev_coherence, 4),
         reverse_silent_leakage_dbfs=round(rev_silent_leak_db, 2),
         other_active_ratio=round(other_active_ratio, 4),
+        other_rms_dbfs=round(other_rms, 2),
+        guitar_rms_dbfs=round(guitar_rms, 2),
         bleed_direction=bleed_direction,
         worst_5s_start_sec=round(best_start_sec, 3),
         worst_5s_end_sec=round(best_end_sec, 3),

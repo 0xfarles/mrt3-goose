@@ -183,6 +183,7 @@ class BleedBucketsConfig:
     red_min_leakage_dbfs: float = -30.0
     green_max_reverse_coherence: float = 0.15
     red_min_reverse_coherence: float = 0.35
+    min_other_rms_dbfs: float = -45.0
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.green_max_coherence < self.red_min_coherence <= 1.0):

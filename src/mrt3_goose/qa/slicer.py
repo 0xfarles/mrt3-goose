@@ -86,8 +86,16 @@ def _contiguous_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
 def classify_energy_state(
     accompaniment: np.ndarray,
     sample_rate: int = TARGET_SAMPLE_RATE,
+    *,
+    reference_db: float | None = None,
 ) -> str:
-    """Tag a slice into one of AGENTS.md's four energy states: quiet, peak, build, groove."""
+    """Tag a slice into one of AGENTS.md's four energy states: quiet, peak, build, groove.
+
+    When `reference_db` (the parent track's median active instrumental RMS) is provided,
+    `quiet` and `peak` are classified relative to that recording's mastering level so
+    loud live soundboard FLACs (~-13.5 dBFS) still populate spacious `quiet` pockets and
+    dynamic `build` arcs instead of collapsing into peak/groove only.
+    """
     frame_samples = int(round(0.5 * sample_rate))
     hop_samples = int(round(0.25 * sample_rate))
     f_db = frame_rms_dbfs(accompaniment, frame_samples=frame_samples, hop_samples=hop_samples)
@@ -105,6 +113,16 @@ def classify_energy_state(
         slope_db = float(np.polyfit(x, f_db.astype(np.float64), 1)[0])
     else:
         slope_db = 0.0
+
+    if reference_db is not None:
+        rel_db = mean_db - float(reference_db)
+        if mean_db <= -26.0 or rel_db <= -1.8:
+            return "quiet"
+        if slope_db >= 2.5 or (spread_db >= 6.5 and slope_db >= 1.2):
+            return "build"
+        if rel_db >= 1.4 and spread_db < 6.5:
+            return "peak"
+        return "groove"
 
     if mean_db <= -26.0:
         return "quiet"
@@ -165,6 +183,10 @@ def slice_vocal_free_segments(
     valid_mask = (~vocal_masked) & music_bridged
     raw_runs = _contiguous_true_runs(valid_mask)
 
+    # Track-level active instrumental median for mastering-invariant quiet/peak energy tagging
+    active_music_db = music_db[music_active]
+    track_ref_db = float(np.median(active_music_db)) if active_music_db.size > 0 else None
+
     min_samples = int(round(cfg.min_duration_sec * sample_rate))
     max_samples = int(round(cfg.max_duration_sec * sample_rate))
 
@@ -205,7 +227,11 @@ def slice_vocal_free_segments(
             dur_sec = (b - a) / float(sample_rate)
             v_rms = rms_dbfs(vocals[a:b])
             m_rms = rms_dbfs(accompaniment[a:b])
-            state = classify_energy_state(accompaniment[a:b], sample_rate=sample_rate)
+            state = classify_energy_state(
+                accompaniment[a:b],
+                sample_rate=sample_rate,
+                reference_db=track_ref_db,
+            )
             slices.append(
                 SliceSegment(
                     slice_id=f"{track_id}__s{slice_idx:03d}",

@@ -80,10 +80,10 @@ def test_default_demix_config_and_rule36_guard() -> None:
     clean_g = cfg.get_profile("strict_clean_guitar")
     assert "BS-Roformer-SW.ckpt" in std.all_checkpoints()
     assert "htdemucs_6s.yaml" in strict.all_checkpoints()
-    assert strict.dereverb_other.enabled is True
+    assert strict.dereverb_other.enabled is False
     assert clean_g.stage2_guitar_keys.guitar_strategy == "min_fft"
     assert clean_g.stage2_guitar_keys.other_strategy == "min_fft"
-    assert clean_g.dereverb_other.enabled is True
+    assert clean_g.dereverb_other.enabled is False
 
     # Rule 3.6: custom spectral subtractors must be rejected at config validation time
     with pytest.raises(ValueError, match="Rule 3.6"):
@@ -189,7 +189,7 @@ def test_demix_pipeline_dry_run_parity_and_resumable_skip(tmp_path: Path) -> Non
     assert len(res_skip) == 1 and res_skip[0].status == "skipped"
     assert len(backend.calls) == calls_before
 
-    # 4) Switching to `strict` profile invalidates skip and runs 2-model Stage 2 + dereverb
+    # 4) Switching to `strict` profile invalidates skip and runs 2-model Stage 2 (no vocal dereverb)
     res_strict = demix_single_track(
         src_flac,
         out_dir=out_dir,
@@ -200,4 +200,4 @@ def test_demix_pipeline_dry_run_parity_and_resumable_skip(tmp_path: Path) -> Non
         skip_registry_check=True,
     )
     assert res_strict.status == "processed"
-    assert len(backend.calls) - calls_before == 5  # 1a + 1b + 2x Stage2 + dereverb
+    assert len(backend.calls) - calls_before == 4  # 1a + 1b + 2x Stage2 (dereverb disabled)

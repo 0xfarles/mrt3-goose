@@ -176,3 +176,16 @@ def test_reverse_bleed_catches_keys_leaking_into_guitar_stem() -> None:
     assert abs(burst_rep.worst_5s_start_sec - 15.0) <= 1.0, (
         f"Expected reverse burst near 15.0s, got {burst_rep.worst_5s_start_sec}s"
     )
+
+
+def test_dead_silent_other_stem_never_passes_as_green() -> None:
+    """Dead/erased `other.wav` (< -45 dBFS) must trigger the red guardrail, never green."""
+    cfg = load_qa_config().bleed
+    dur = 12.0
+    guitar = make_harmonic_stereo(dur, [587.33, 880.0, 1760.0], amp=0.35)
+    dead_other = make_harmonic_stereo(dur, [329.63, 493.88], amp=1e-4)  # ~-85 dBFS digital silence
+    rep = score_slice_bleed(_dummy_segment("dead_other_test", dur), guitar, dead_other, cfg)
+
+    assert rep.other_rms_dbfs < cfg.buckets.min_other_rms_dbfs
+    assert rep.bleed_direction == "silent_other"
+    assert rep.bucket == "red"
