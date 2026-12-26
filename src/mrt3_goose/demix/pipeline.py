@@ -192,12 +192,15 @@ def demix_single_track(
     target_samples = int(mix_48k.shape[0])
     duration_sec = target_samples / float(TARGET_SAMPLE_RATE)
 
-    work_dir = (
-        track_dir / "_intermediates"
-        if cfg.runtime.keep_intermediates
-        else Path(tempfile.mkdtemp(prefix=f"mrt3_demix_{track_id}_"))
-    )
-    work_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.runtime.keep_intermediates:
+        work_dir = track_dir / "_intermediates"
+        work_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        # Place temp intermediates on the same filesystem as out_dir (avoids small /tmp tmpfs
+        # ENOSPC failures on Vast.ai / RunPod Docker containers during long 20-35 min jams).
+        tmp_root = Path(out_dir) / "_tmp"
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix=f"mrt3_demix_{track_id}_", dir=tmp_root))
 
     try:
         canonical_mix_path = work_dir / "00_canonical_mix_48k.wav"
@@ -257,6 +260,8 @@ def demix_single_track(
             other_candidates.append(
                 sum_keys_stems(aligned_parts.get("piano"), aligned_parts.get("other"))
             )
+            if not cfg.runtime.keep_intermediates:
+                shutil.rmtree(s2_dir, ignore_errors=True)
 
         guitar_48k = combine_stems(
             guitar_candidates,
