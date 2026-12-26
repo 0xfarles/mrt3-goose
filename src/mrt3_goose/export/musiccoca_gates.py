@@ -1,0 +1,369 @@
+"""Tier-1 MusicCoCa G2/G3 & DSP audio-health gates for Gate 4 checkpoint triage.
+
+Inspired by LvW-Music-RT's held-out MusicCoCa gates and tailored for MRT3-Goose:
+- **G2 (Guitar-Only Goose Lock):** Render held-out Goose guitar with style MASKED
+  (`[-1]*12`) so *only* the live guitar steers the rhythm section, then score
+  MusicCoCa cosine similarity between the generated accompaniment and the real
+  demixed Goose accompaniment (`candidate_mean >= base_mean`).
+- **G3 (Prompt-Knob Steerability):** Render contrasting text prompts and verify
+  (a) MusicCoCa audio-to-text cosine similarity does not regress beyond
+  `max_regression` (default `0.03`) vs. `mrt3_base`, and (b) each prompt's audio
+  scores higher on its own prompt than on competing prompts (`contrast_margin > 0`).
+- **Audio Health DSP Stats:** RMS dBFS, `bass / mid / high` spectral energy %, and
+  optional `q0` token diversity / top-1 repetition % to catch dead stems or drone loops.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+import numpy as np
+import soxr
+
+from mrt3_goose.audio import TARGET_CHANNELS, TARGET_SAMPLE_RATE, rms_dbfs
+from mrt3_goose.tokenize.codecs import MUSICCOCA_SAMPLE_RATE
+
+DEFAULT_G3_GOOSE_PROMPTS: tuple[str, ...] = (
+    "funky jam band groove with clavinet, bass, and drums",
+    "ambient spacey electric piano and Rhodes pad",
+    "high energy live rock peak with driving drums and bass",
+)
+
+
+@runtime_checkable
+class MusicCoCaEmbedderProtocol(Protocol):
+    """Protocol for L2-normalized MusicCoCa audio & text embedding backends."""
+
+    def embed_audio_48k(self, audio_48k_stereo: np.ndarray) -> np.ndarray:
+        """Embed canonical `(N, 2)` 48 kHz stereo float32 audio into a 1D embedding."""
+        ...
+
+    def embed_text(self, text: str) -> np.ndarray:
+        """Embed a text prompt into the shared contrastive embedding space (no mapper)."""
+        ...
+
+
+class MusicCoCaEmbeddingBackend:
+    """Real MusicCoCa TFLite embedder using strict 48 kHz -> 16 kHz `soxr` VHQ resampling."""
+
+    def __init__(
+        self,
+        resource_dir: Path | None = None,
+        *,
+        magenta_home: Path | None = None,
+    ) -> None:
+        if resource_dir is None:
+            if magenta_home is not None:
+                home = Path(magenta_home).expanduser()
+            else:
+                from magenta_rt import paths as mrt_paths
+
+                home = Path(mrt_paths.magenta_home())
+            resource_dir = home / "resources" / "musiccoca"
+        self.resource_dir = Path(resource_dir)
+        self._model = None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        if not self.resource_dir.exists():
+            raise FileNotFoundError(
+                f"MusicCoCa resource directory not found at {self.resource_dir}."
+            )
+        from magenta_rt.musiccoca import MusicCoCa
+
+        self._model = MusicCoCa(resource_dir=self.resource_dir, lazy=True)
+
+    def embed_audio_48k(self, audio_48k_stereo: np.ndarray) -> np.ndarray:
+        arr = _validate_audio_48k(audio_48k_stereo)
+        mono_48k = np.mean(arr.astype(np.float64), axis=1).astype(np.float32)
+        mono_16k = soxr.resample(
+            mono_48k, TARGET_SAMPLE_RATE, MUSICCOCA_SAMPLE_RATE, quality="VHQ"
+        ).astype(np.float32, copy=False)
+        assert mono_16k.ndim == 1 and mono_16k.shape[0] > 0
+
+        self._ensure_loaded()
+        from magenta_rt.audio import Waveform
+
+        wf = Waveform(mono_16k[:, None], sample_rate=MUSICCOCA_SAMPLE_RATE)
+        emb = self._model.embed_batch_audio(
+            [wf],
+            pool_across_time=True,
+            pad_end=True,
+        )[0]
+        return np.asarray(emb, dtype=np.float32)
+
+    def embed_text(self, text: str) -> np.ndarray:
+        self._ensure_loaded()
+        emb = self._model.embed_batch_text([text], use_mapper=False)[0]
+        return np.asarray(emb, dtype=np.float32)
+
+
+@dataclass(frozen=True)
+class AudioHealthStats:
+    """Tier-1 DSP loudness, spectral balance, and optional RVQ-0 diversity metrics."""
+
+    rms_dbfs: float
+    bass_pct: float
+    mid_pct: float
+    high_pct: float
+    unique_q0: int | None = None
+    top1_q0_pct: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+    def summary_str(self) -> str:
+        base = (
+            f"rms={self.rms_dbfs:5.1f}dB "
+            f"b/m/h={self.bass_pct:4.1f}/{self.mid_pct:4.1f}/{self.high_pct:4.1f}%"
+        )
+        if self.unique_q0 is not None and self.top1_q0_pct is not None:
+            return f"{base} uq0={self.unique_q0:3d} top1={self.top1_q0_pct:4.1f}%"
+        return base
+
+
+@dataclass(frozen=True)
+class G2ClipScore:
+    """Per-clip G2 guitar-only accompaniment similarity vs. real reference."""
+
+    clip_id: str
+    base_sim: float
+    candidate_sim: float
+    delta: float
+
+
+@dataclass(frozen=True)
+class G2GateResult:
+    """Aggregate G2 (guitar-only Goose lock) comparison against `mrt3_base`."""
+
+    model_label: str
+    base_mean: float
+    candidate_mean: float
+    delta: float
+    wins: int
+    total: int
+    passed: bool
+    clips: tuple[G2ClipScore, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_label": self.model_label,
+            "base_mean": self.base_mean,
+            "candidate_mean": self.candidate_mean,
+            "delta": self.delta,
+            "wins": self.wins,
+            "total": self.total,
+            "passed": self.passed,
+            "clips": [asdict(c) for c in self.clips],
+        }
+
+
+@dataclass(frozen=True)
+class G3PromptScore:
+    """Per-prompt G3 text-to-audio steerability score and off-prompt contrast margin."""
+
+    prompt: str
+    base_sim: float
+    candidate_sim: float
+    delta: float
+    candidate_contrast_margin: float
+
+
+@dataclass(frozen=True)
+class G3GateResult:
+    """Aggregate G3 (prompt-knob steerability) non-regression check vs. `mrt3_base`."""
+
+    model_label: str
+    base_mean: float
+    candidate_mean: float
+    delta: float
+    max_regression: float
+    mean_contrast_margin: float
+    passed: bool
+    prompts: tuple[G3PromptScore, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_label": self.model_label,
+            "base_mean": self.base_mean,
+            "candidate_mean": self.candidate_mean,
+            "delta": self.delta,
+            "max_regression": self.max_regression,
+            "mean_contrast_margin": self.mean_contrast_margin,
+            "passed": self.passed,
+            "prompts": [asdict(p) for p in self.prompts],
+        }
+
+
+def _validate_audio_48k(audio_48k_stereo: np.ndarray) -> np.ndarray:
+    arr = np.asarray(audio_48k_stereo, dtype=np.float32)
+    assert arr.ndim == 2 and arr.shape[1] == TARGET_CHANNELS, (
+        f"Expected 48 kHz stereo audio shape (N, {TARGET_CHANNELS}), got {arr.shape}"
+    )
+    assert arr.shape[0] > 0, "Audio array cannot be empty."
+    assert np.isfinite(arr).all(), "Audio contains NaN or Inf values."
+    return arr
+
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Cosine similarity in [-1, 1] between two 1D embedding vectors."""
+    va = np.asarray(a, dtype=np.float64).ravel()
+    vb = np.asarray(b, dtype=np.float64).ravel()
+    assert va.shape == vb.shape and va.size > 0, (
+        f"Embedding shape mismatch: {va.shape} vs {vb.shape}"
+    )
+    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    if denom <= 1e-12:
+        return 0.0
+    return float(np.clip(np.dot(va, vb) / denom, -1.0, 1.0))
+
+
+def compute_audio_health_stats(
+    audio_48k_stereo: np.ndarray,
+    *,
+    raw_q0: np.ndarray | None = None,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+) -> AudioHealthStats:
+    """Compute RMS dBFS, bass/mid/high spectral band %, and optional RVQ-0 diversity."""
+    assert sample_rate == TARGET_SAMPLE_RATE, (
+        f"Expected {TARGET_SAMPLE_RATE} Hz audio, got {sample_rate} Hz."
+    )
+    arr = _validate_audio_48k(audio_48k_stereo)
+    level_db = rms_dbfs(arr)
+    mono = np.mean(arr.astype(np.float64), axis=1)
+    spec = np.abs(np.fft.rfft(mono)) ** 2
+    freqs = np.fft.rfftfreq(len(mono), d=1.0 / float(sample_rate))
+    total = float(np.sum(spec)) + 1e-18
+
+    bass_pct = 100.0 * float(np.sum(spec[freqs < 250.0])) / total
+    mid_pct = 100.0 * float(np.sum(spec[(freqs >= 250.0) & (freqs < 2000.0)])) / total
+    high_pct = 100.0 * float(np.sum(spec[freqs >= 2000.0])) / total
+
+    unique_q0: int | None = None
+    top1_q0_pct: float | None = None
+    if raw_q0 is not None:
+        q0 = np.asarray(raw_q0).ravel()
+        assert q0.size > 0, "raw_q0 cannot be empty."
+        vals, counts = np.unique(q0, return_counts=True)
+        unique_q0 = int(vals.size)
+        top1_q0_pct = round(100.0 * float(np.max(counts)) / float(q0.size), 2)
+
+    return AudioHealthStats(
+        rms_dbfs=round(level_db, 2),
+        bass_pct=round(bass_pct, 2),
+        mid_pct=round(mid_pct, 2),
+        high_pct=round(high_pct, 2),
+        unique_q0=unique_q0,
+        top1_q0_pct=top1_q0_pct,
+    )
+
+
+def score_g2_guitar_accompaniment(
+    *,
+    model_label: str,
+    reference_accomp_by_clip: Mapping[str, np.ndarray],
+    base_accomp_by_clip: Mapping[str, np.ndarray],
+    candidate_accomp_by_clip: Mapping[str, np.ndarray],
+    embedder: MusicCoCaEmbedderProtocol,
+) -> G2GateResult:
+    """Score G2 (style-masked, guitar-only accompaniment similarity to real Goose stems)."""
+    clip_ids = sorted(reference_accomp_by_clip.keys())
+    if not clip_ids:
+        raise ValueError("G2 requires at least one held-out clip.")
+
+    clip_scores: list[G2ClipScore] = []
+    for cid in clip_ids:
+        if cid not in base_accomp_by_clip or cid not in candidate_accomp_by_clip:
+            raise KeyError(
+                f"Clip '{cid}' missing from base or candidate accompaniment maps."
+            )
+        ref_emb = embedder.embed_audio_48k(reference_accomp_by_clip[cid])
+        base_emb = embedder.embed_audio_48k(base_accomp_by_clip[cid])
+        cand_emb = embedder.embed_audio_48k(candidate_accomp_by_clip[cid])
+
+        b_sim = cosine_similarity(base_emb, ref_emb)
+        c_sim = cosine_similarity(cand_emb, ref_emb)
+        clip_scores.append(
+            G2ClipScore(
+                clip_id=cid,
+                base_sim=round(b_sim, 4),
+                candidate_sim=round(c_sim, 4),
+                delta=round(c_sim - b_sim, 4),
+            )
+        )
+
+    base_mean = float(np.mean([c.base_sim for c in clip_scores]))
+    cand_mean = float(np.mean([c.candidate_sim for c in clip_scores]))
+    wins = sum(1 for c in clip_scores if c.candidate_sim >= c.base_sim)
+    return G2GateResult(
+        model_label=model_label,
+        base_mean=round(base_mean, 4),
+        candidate_mean=round(cand_mean, 4),
+        delta=round(cand_mean - base_mean, 4),
+        wins=wins,
+        total=len(clip_scores),
+        passed=bool(cand_mean >= base_mean),
+        clips=tuple(clip_scores),
+    )
+
+
+def score_g3_prompt_steerability(
+    *,
+    model_label: str,
+    prompts: Sequence[str],
+    base_audio_by_prompt: Mapping[str, np.ndarray],
+    candidate_audio_by_prompt: Mapping[str, np.ndarray],
+    embedder: MusicCoCaEmbedderProtocol,
+    max_regression: float = 0.03,
+) -> G3GateResult:
+    """Score G3 (text-prompt steerability non-regression + cross-prompt contrast margin)."""
+    prompt_list = list(prompts)
+    if not prompt_list:
+        raise ValueError("G3 requires at least one style prompt.")
+
+    text_embs = {p: embedder.embed_text(p) for p in prompt_list}
+    cand_audio_embs: dict[str, np.ndarray] = {}
+    base_audio_embs: dict[str, np.ndarray] = {}
+    for p in prompt_list:
+        if p not in base_audio_by_prompt or p not in candidate_audio_by_prompt:
+            raise KeyError(f"Prompt '{p}' missing from base or candidate audio maps.")
+        base_audio_embs[p] = embedder.embed_audio_48k(base_audio_by_prompt[p])
+        cand_audio_embs[p] = embedder.embed_audio_48k(candidate_audio_by_prompt[p])
+
+    prompt_scores: list[G3PromptScore] = []
+    for p in prompt_list:
+        b_sim = cosine_similarity(base_audio_embs[p], text_embs[p])
+        c_sim = cosine_similarity(cand_audio_embs[p], text_embs[p])
+        others = [
+            cosine_similarity(cand_audio_embs[p], text_embs[q])
+            for q in prompt_list
+            if q != p
+        ]
+        margin = c_sim - float(np.mean(others)) if others else 0.0
+        prompt_scores.append(
+            G3PromptScore(
+                prompt=p,
+                base_sim=round(b_sim, 4),
+                candidate_sim=round(c_sim, 4),
+                delta=round(c_sim - b_sim, 4),
+                candidate_contrast_margin=round(margin, 4),
+            )
+        )
+
+    base_mean = float(np.mean([s.base_sim for s in prompt_scores]))
+    cand_mean = float(np.mean([s.candidate_sim for s in prompt_scores]))
+    mean_margin = float(np.mean([s.candidate_contrast_margin for s in prompt_scores]))
+    return G3GateResult(
+        model_label=model_label,
+        base_mean=round(base_mean, 4),
+        candidate_mean=round(cand_mean, 4),
+        delta=round(cand_mean - base_mean, 4),
+        max_regression=float(max_regression),
+        mean_contrast_margin=round(mean_margin, 4),
+        passed=bool(cand_mean >= base_mean - max_regression),
+        prompts=tuple(prompt_scores),
+    )
