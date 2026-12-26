@@ -33,6 +33,8 @@ SKIP_DEMIX=0
 SKIP_QA=0
 SKIP_AUGMENT=0
 SKIP_TOKENIZE=0
+CLEANUP_STEMS=0
+CLEANUP_AUG=0
 AUG_WORKERS="$(nproc 2>/dev/null || echo 8)"
 if [[ "$AUG_WORKERS" -gt 16 ]]; then
   AUG_WORKERS=16
@@ -54,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --skip-qa) SKIP_QA=1; shift ;;
     --skip-augment) SKIP_AUGMENT=1; shift ;;
     --skip-tokenize) SKIP_TOKENIZE=1; shift ;;
+    --cleanup-stems-after-qa) CLEANUP_STEMS=1; shift ;;
+    --cleanup-aug-after-tokenize) CLEANUP_AUG=1; shift ;;
     --workers) AUG_WORKERS="$2"; shift 2 ;;
     --dry-run) DRY_RUN_FLAG="--dry-run"; shift ;;
     -h|--help)
@@ -87,8 +91,22 @@ if [[ "$SKIP_DEMIX" -eq 0 ]]; then
 fi
 
 if [[ "$SKIP_QA" -eq 0 ]]; then
-  echo "==> [2/4] Running vocal slicing + bidirectional bleed QA..."
-  uv run mrt3-qa "${STEMS_DIR}" --out-dir "${QA_DIR}" ${DRY_RUN_FLAG}
+  echo "==> [2/4] Running vocal slicing + bidirectional bleed QA (--write-slices)..."
+  if [[ -n "$DRY_RUN_FLAG" ]]; then
+    echo "    [DRY-RUN] Skipping mrt3-qa execution."
+  else
+    uv run mrt3-qa "${STEMS_DIR}" --out-dir "${QA_DIR}" --write-slices
+    SLICE_COUNT="$(find "${QA_DIR}/slices" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+    if [[ ! -f "${QA_DIR}/qa_manifest.json" || "$SLICE_COUNT" -eq 0 ]]; then
+      echo "Error: mrt3-qa did not produce qa_manifest.json and non-empty ${QA_DIR}/slices!" >&2
+      exit 1
+    fi
+    echo "    Verified ${SLICE_COUNT} curated 48 kHz slices in ${QA_DIR}/slices."
+    if [[ "$CLEANUP_STEMS" -eq 1 ]]; then
+      echo "    Cleaning up ${STEMS_DIR} to reclaim disk space (--cleanup-stems-after-qa)..."
+      rm -rf "${STEMS_DIR}"
+    fi
+  fi
 fi
 
 if [[ "$STOP_AFTER_QA" -eq 1 ]]; then
@@ -130,6 +148,14 @@ if [[ "$SKIP_TOKENIZE" -eq 0 ]]; then
       --checkpoint "${MAGENTA_HOME_ARG}/checkpoints/mrt3_base.safetensors" \
       --out-dir "${SHARDS_DIR}" \
       ${DRY_RUN_FLAG}
+  fi
+
+  if [[ -z "$DRY_RUN_FLAG" && "$CLEANUP_AUG" -eq 1 ]]; then
+    SHARD_COUNT="$(find "${SHARDS_DIR}" -maxdepth 1 -name '*.npz' 2>/dev/null | wc -l | tr -d ' ')"
+    if [[ "$SHARD_COUNT" -gt 0 ]]; then
+      echo "    Verified ${SHARD_COUNT} .npz shards; cleaning up ${AUG_DIR} (--cleanup-aug-after-tokenize)..."
+      rm -rf "${AUG_DIR}"
+    fi
   fi
 fi
 
