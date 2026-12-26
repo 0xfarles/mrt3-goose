@@ -162,6 +162,22 @@ def test_shift_slice_stems_locked_parity_dry_run_resume_and_manifest_propagation
     assert len(candidates) == 2
     assert all(c.track_id == "show1_trackA" and c.energy_state == "groove" for c in candidates)
 
+    # Dropping parent slice in audit_decisions.json must also exclude its __p+-N shifted copies
+    drop_dec = tmp_path / "drop_parent.json"
+    drop_dec.write_text(
+        json.dumps({"decisions": [{"slice_id": "show1_trackA__s001", "decision": "drop"}]}),
+        encoding="utf-8",
+    )
+    kept_after_drop, excl_after_drop = select_slice_candidates(
+        [out_dir],
+        TokenizeConfig(),
+        qa_manifest_path=manifest_path,
+        audit_decisions_path=drop_dec,
+    )
+    assert kept_after_drop == []
+    assert len(excl_after_drop) == 2
+    assert all(reason == "audit_decision=drop" for _, reason in excl_after_drop)
+
     # 3. Resumable re-run skips all verified outputs with ZERO shifter calls
     shifter2 = _MockPitchShifter()
     resumed, _ = augment_slices(

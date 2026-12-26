@@ -133,6 +133,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cap total sampling mass assigned to pitch-shifted (__p+-N) shards (e.g. 0.5 or 0.0).",
     )
     parser.add_argument(
+        "--cfg-plain",
+        action="store_true",
+        help="Train at plain-conditional CFG point (0, 0, 0) to test distilled guidance retention.",
+    )
+    parser.add_argument(
+        "--dropout",
+        dest="dropout_override",
+        action="store_true",
+        default=None,
+        help="Force dropout_enabled=True (pairs cleanly with --dad-alpha 1.0 for 0.1 dropout).",
+    )
+    parser.add_argument(
+        "--no-dropout",
+        dest="dropout_override",
+        action="store_false",
+        help="Force dropout_enabled=False.",
+    )
+    parser.add_argument(
         "--compute-dtype",
         choices=("float32", "bfloat16", "float16"),
         default=None,
@@ -183,6 +201,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         data = replace(data, window_frames=args.window_frames)
     if args.max_shifted_prob is not None:
         data = replace(data, max_shifted_prob=args.max_shifted_prob)
+    if args.cfg_plain:
+        data = replace(
+            data,
+            style_range=(0.0, 0.0),
+            audio_range=(0.0, 0.0),
+            role_range=(0.0, 0.0),
+        )
     if args.lr is not None:
         min_lr = min(optim.min_learning_rate, args.lr)
         optim = replace(optim, learning_rate=args.lr, min_learning_rate=min_lr)
@@ -195,6 +220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         loop = replace(loop, grad_accum_steps=args.grad_accum_steps)
     if args.dad_alpha is not None:
         loop = replace(loop, dad_alpha=args.dad_alpha)
+    if args.dropout_override is not None:
+        loop = replace(loop, dropout_enabled=args.dropout_override)
     if args.decoder_token_dropout is not None:
         loop = replace(loop, decoder_token_dropout_prob=args.decoder_token_dropout)
     if args.compute_dtype is not None:

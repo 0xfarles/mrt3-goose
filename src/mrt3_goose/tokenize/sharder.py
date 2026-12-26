@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -43,6 +44,7 @@ from mrt3_goose.tokenize.codecs import (
 logger = logging.getLogger(__name__)
 
 REQUIRED_SLICE_STEMS: tuple[str, ...] = ("drums", "bass", "guitar", "other")
+_PITCH_SUFFIX_RE = re.compile(r"__p[+-]\d+(?:d\d+)?$")
 
 
 @dataclass(frozen=True)
@@ -165,7 +167,10 @@ def select_slice_candidates(
         slice_id = sdir.name
         qa_info = qa_map.get(slice_id, {})
         bucket = str(qa_info.get("bucket", "unscored"))
+        parent_slice_id = _PITCH_SUFFIX_RE.sub("", slice_id)
         decision = dec_map.get(slice_id)
+        if decision is None and parent_slice_id != slice_id:
+            decision = dec_map.get(parent_slice_id)
 
         if decision is not None:
             if decision not in cfg.include_audit_decisions:

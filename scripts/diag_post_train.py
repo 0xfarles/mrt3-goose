@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Fast post-train diagnostic suite addressing REVIEW.md Findings #1, #2, and #6.
 
-Runs forward-only checks (~1-2 GPU minutes on A100) against `mrt3_base` and candidate LoRAs:
+Runs forward-only checks in **float32** (~1-2 GPU minutes on 80 GB A100, zero bf16 logit
+quantization noise) against `mrt3_base` and candidate LoRAs:
 1. Finding #1 (Guidance Knob Sensitivity KL): Computes mean token-level KL divergence
-   between teacher-forced logits at plain `(0,0,0)` vs guided `(1.4,0.6,3.6)`, plus
-   single-knob sweeps (`audio 0->2`, `role 0->3.6`, `style 0->2.6`), checking whether
-   fine-tuning preserved or flattened distilled guidance.
-2. Finding #6 (Original vs Rubber Band ±1/±2 Pitch-Shift Base Loss): Measures frozen
-   `mrt3_base` CE loss split by pitch variant (`orig`, `±1`, `±2`) across `drums`,
-   `bass+drums+other`, `bass`, and `other`.
+   between teacher-forced logits across BOTH in-range trained sweeps (`role 2.0 vs 4.0`,
+   `audio 0.3 vs 1.4`, `style 0.6 vs 2.6`) AND plain-vs-guided sweeps (`(0,0,0) vs
+   (1.4,0.6,3.6)`, `audio 0 vs 2`), plus an adjacent-bin sanity control (`audio 0.6 vs 0.7`).
+2. Finding #6 (PAIRED Original vs Rubber Band ±1/±2 Pitch-Shift Base Loss): Groups val
+   shards strictly by parent `slice_id` so `orig`, `±1`, and `±2` are evaluated on the
+   exact same parent slices across `bass+drums+other`, `drums`, `bass`, and `other`.
 3. Finding #2 (`dad_alpha` Sensitivity): Compares val loss (overall, coarse, fine) at
    `dad_alpha=1.0` (Hello A2A default) vs `dad_alpha=0.9` (training eval default).
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import jax
@@ -41,6 +43,8 @@ from mrt3_goose.train.forward import (
     teacher_forced_forward,
 )
 from mrt3_goose.train.lora import apply_lora_deltas, load_lora_safetensors
+
+_PITCH_SUFFIX_RE = re.compile(r"__p[+-]\d+(?:d\d+)?$")
 
 
 def _kl_logits(logits_p: jax.Array, logits_q: jax.Array) -> float:
@@ -82,20 +86,26 @@ def _pitch_bucket(slice_id: str) -> str:
     return "other_shift"
 
 
+def _parent_slice_id(slice_id: str) -> str:
+    return _PITCH_SUFFIX_RE.sub("", slice_id.strip())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Post-train REVIEW.md Findings #1, #2, #6 diagnostics."
+        description="Post-train REVIEW.md Findings #1, #2, #6 diagnostics (fp32, paired)."
     )
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--shards-dir", type=Path, required=True)
     ap.add_argument("--adapters", nargs="*", default=[], help="label=path/to/lora.safetensors")
     ap.add_argument("--window-frames", type=int, default=250, help="Frames per probe window (10s)")
     ap.add_argument("--max-val-windows", type=int, default=8)
+    ap.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
-    bp = load_depthformer_params_from_checkpoint(args.checkpoint, param_dtype=jnp.bfloat16)
-    model = build_a2a_encoder_decoder(compute_dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    dtype = jnp.float32 if args.dtype == "float32" else jnp.bfloat16
+    bp = load_depthformer_params_from_checkpoint(args.checkpoint, param_dtype=dtype)
+    model = build_a2a_encoder_decoder(compute_dtype=dtype, param_dtype=dtype)
 
     @jax.jit
     def fwd_logits(params, src, tgt, dad_alpha_val):
@@ -116,21 +126,27 @@ def main() -> int:
         models.append((label.strip(), apply_lora_deltas(bp, lp, lcfg)))
 
     results: dict[str, object] = {
+        "dtype": args.dtype,
         "finding1_knob_kl": {},
         "finding2_dad_alpha": {},
-        "finding6_pitch_shift": {},
+        "finding6_pitch_shift_paired": {},
     }
 
-    # --- Finding #1: Distilled CFG Knob Sensitivity KL ---
+    # --- Finding #1: Distilled CFG Knob Sensitivity KL (in-range + plain-vs-guided + control) ---
     print(
-        "=== [FINDING #1] DISTILLED CFG KNOB SENSITIVITY KL (nats, higher = stronger knobs) ===",
+        f"=== [FINDING #1] DISTILLED CFG KNOB SENSITIVITY KL ({args.dtype}, nats) ===",
         flush=True,
     )
     sweeps = {
-        "all_0_vs_default": ((0.0, 0.0, 0.0), (1.4, 0.6, 3.6)),
+        # In-range trained sweeps (tests flattening directly inside the trained manifold)
+        "in_role_2.0_4.0": ((1.4, 0.6, 2.0), (1.4, 0.6, 4.0)),
+        "in_audio_0.3_1.4": ((1.4, 0.3, 3.6), (1.4, 1.4, 3.6)),
+        "in_style_0.6_2.6": ((0.6, 0.6, 3.6), (2.6, 0.6, 3.6)),
+        # Plain conditional vs guided defaults
+        "all_0_vs_def": ((0.0, 0.0, 0.0), (1.4, 0.6, 3.6)),
         "audio_0_vs_2": ((1.4, 0.0, 3.6), (1.4, 2.0, 3.6)),
-        "role_0_vs_3.6": ((1.4, 0.6, 0.0), (1.4, 0.6, 3.6)),
-        "style_0_vs_2.6": ((0.0, 0.6, 3.6), (2.6, 0.6, 3.6)),
+        # Adjacent-bin noise-floor control
+        "ctrl_audio_adj": ((1.4, 0.6, 3.6), (1.4, 0.7, 3.6)),
     }
     for label, params in models:
         kl_res: dict[str, float] = {}
@@ -145,10 +161,10 @@ def main() -> int:
             kl_res[sname] = round(float(np.mean(kls)), 5)
         results["finding1_knob_kl"][label] = kl_res
         print(
-            f"  {label:12s} | all(0->def)={kl_res['all_0_vs_default']:.4f} "
-            f"| audio(0->2)={kl_res['audio_0_vs_2']:.4f} "
-            f"| role(0->3.6)={kl_res['role_0_vs_3.6']:.4f} "
-            f"| style(0->2.6)={kl_res['style_0_vs_2.6']:.4f}",
+            f"  {label:12s} | IN-RANGE role={kl_res['in_role_2.0_4.0']:.4f} "
+            f"aud={kl_res['in_audio_0.3_1.4']:.4f} sty={kl_res['in_style_0.6_2.6']:.4f} "
+            f"| 0->def={kl_res['all_0_vs_def']:.4f} aud0->2={kl_res['audio_0_vs_2']:.4f} "
+            f"| ctrl={kl_res['ctrl_audio_adj']:.5f}",
             flush=True,
         )
 
@@ -179,33 +195,48 @@ def main() -> int:
             flush=True,
         )
 
-    # --- Finding #6: Frozen mrt3_base Loss Split by Original vs ±1 / ±2 Pitch Shift ---
-    print("\n=== [FINDING #6] FROZEN BASE LOSS BY PITCH VARIANT (orig vs ±1 vs ±2) ===", flush=True)
-    by_bucket: dict[str, list] = {"orig": [], "pm1": [], "pm2": []}
+    # --- Finding #6: PAIRED Frozen mrt3_base Loss by Pitch Variant (same parent slices!) ---
+    print(
+        "\n=== [FINDING #6] PAIRED BASE LOSS BY PITCH VARIANT (same parent slices) ===",
+        flush=True,
+    )
+    grouped: dict[str, dict[str, list]] = {}
     for s in val_shards:
+        pid = _parent_slice_id(s.slice_id)
         b = _pitch_bucket(s.slice_id)
-        if b in by_bucket and len(by_bucket[b]) < 8:
-            by_bucket[b].append(s)
+        if b in ("orig", "pm1", "pm2"):
+            grouped.setdefault(pid, {}).setdefault(b, []).append(s)
+
+    paired_parents = [
+        pid
+        for pid, bmap in sorted(grouped.items())
+        if all(k in bmap for k in ("orig", "pm1", "pm2"))
+    ][: args.max_val_windows]
+    print(f"  Paired validation parent slices: {len(paired_parents)}", flush=True)
+
     for role in ("bass+drums+other", "drums", "bass", "other"):
         row: dict[str, float] = {}
         parts = []
         for b in ("orig", "pm1", "pm2"):
-            if not by_bucket[b]:
+            if not paired_parents:
                 continue
-            ls = []
-            for sh in by_bucket[b]:
-                src, tgt = _make_window(sh, role, args.window_frames, (0.0, 0.0, 0.0))
-                l_val, _, _ = fwd_logits(bp, src, tgt, 1.0)
-                ls.append(float(l_val))
-            row[b] = round(float(np.mean(ls)), 4)
-            parts.append(f"{b}={row[b]:.4f}(n={len(ls)})")
-        results["finding6_pitch_shift"][role] = row
-        delta_pm2 = (
-            f" | pm2-orig={row['pm2'] - row['orig']:+.4f}"
-            if "orig" in row and "pm2" in row
-            else ""
-        )
-        print(f"  {role:16s} | " + "  ".join(parts) + delta_pm2, flush=True)
+            parent_means = []
+            for pid in paired_parents:
+                ls = []
+                for sh in grouped[pid][b]:
+                    src, tgt = _make_window(sh, role, args.window_frames, (0.0, 0.0, 0.0))
+                    l_val, _, _ = fwd_logits(bp, src, tgt, 1.0)
+                    ls.append(float(l_val))
+                parent_means.append(float(np.mean(ls)))
+            row[b] = round(float(np.mean(parent_means)), 4)
+            parts.append(f"{b}={row[b]:.4f}")
+        results["finding6_pitch_shift_paired"][role] = row
+        deltas = ""
+        if "orig" in row and "pm1" in row and "pm2" in row:
+            d1 = row["pm1"] - row["orig"]
+            d2 = row["pm2"] - row["orig"]
+            deltas = f" | pm1-orig={d1:+.4f} pm2-orig={d2:+.4f}"
+        print(f"  {role:16s} | " + "  ".join(parts) + deltas, flush=True)
 
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
