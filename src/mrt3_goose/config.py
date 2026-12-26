@@ -1,0 +1,261 @@
+"""YAML configuration schemas and validation for Milestone 1 (demix & QA)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from mrt3_goose.audio import TARGET_SAMPLE_RATE
+
+VALID_DEVICES = frozenset({"auto", "mps", "cuda", "cpu"})
+VALID_COMBINE_STRATEGIES = frozenset({"direct", "avg_fft", "min_fft"})
+
+DEFAULT_CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"
+DEFAULT_DEMIX_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "demix_default.yaml"
+DEFAULT_QA_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "qa_default.yaml"
+
+
+@dataclass(frozen=True)
+class DemixRuntimeConfig:
+    device: str = "auto"
+    use_native_fp16: bool = True
+    use_soundfile: bool = True
+    separator_sample_rate: int = 44_100
+    normalization_threshold: float = 1.0
+    amplification_threshold: float = 0.0
+    chunk_duration: float | None = None
+    model_file_dir: str = "models/audio-separator"
+    keep_intermediates: bool = False
+
+    def __post_init__(self) -> None:
+        if self.device not in VALID_DEVICES:
+            raise ValueError(
+                f"Invalid device '{self.device}'. Expected one of {sorted(VALID_DEVICES)}."
+            )
+        if self.separator_sample_rate <= 0:
+            raise ValueError("separator_sample_rate must be positive.")
+        if self.chunk_duration is not None and self.chunk_duration <= 0:
+            raise ValueError("chunk_duration must be positive when set.")
+
+
+@dataclass(frozen=True)
+class SingleModelStageConfig:
+    model: str
+
+    def __post_init__(self) -> None:
+        if not self.model or not self.model.strip():
+            raise ValueError("Stage model filename cannot be empty.")
+
+
+@dataclass(frozen=True)
+class Stage2Config:
+    models: tuple[str, ...]
+    weights: tuple[float, ...] | None = None
+    guitar_strategy: str = "direct"
+    other_strategy: str = "direct"
+    stft_n_fft: int = 4096
+    stft_hop_length: int = 1024
+
+    def __post_init__(self) -> None:
+        if not self.models:
+            raise ValueError("Stage 2 requires at least one model checkpoint.")
+        if self.guitar_strategy not in VALID_COMBINE_STRATEGIES:
+            raise ValueError(
+                f"Invalid guitar_strategy '{self.guitar_strategy}'. "
+                f"Allowed: {sorted(VALID_COMBINE_STRATEGIES)} (Rule 3.6 bans custom subtractors)."
+            )
+        if self.other_strategy not in VALID_COMBINE_STRATEGIES:
+            raise ValueError(
+                f"Invalid other_strategy '{self.other_strategy}'. "
+                f"Allowed: {sorted(VALID_COMBINE_STRATEGIES)} (Rule 3.6 bans custom subtractors)."
+            )
+        if self.weights is not None:
+            if len(self.weights) != len(self.models):
+                raise ValueError(
+                    f"Stage 2 weights length ({len(self.weights)}) must match models "
+                    f"length ({len(self.models)})."
+                )
+            if any(w <= 0 for w in self.weights):
+                raise ValueError("All Stage 2 weights must be > 0.")
+        if self.stft_n_fft <= 0 or self.stft_hop_length <= 0:
+            raise ValueError("STFT n_fft and hop_length must be positive.")
+
+
+@dataclass(frozen=True)
+class DereverbConfig:
+    enabled: bool = False
+    model: str = "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
+
+
+@dataclass(frozen=True)
+class DemixProfileConfig:
+    name: str
+    stage1_vocals: SingleModelStageConfig
+    stage1_rhythm: SingleModelStageConfig
+    stage2_guitar_keys: Stage2Config
+    dereverb_other: DereverbConfig = field(default_factory=DereverbConfig)
+
+    def all_checkpoints(self) -> list[str]:
+        """Return ordered unique checkpoint filenames used by this profile."""
+        ordered: list[str] = [
+            self.stage1_vocals.model,
+            self.stage1_rhythm.model,
+            *self.stage2_guitar_keys.models,
+        ]
+        if self.dereverb_other.enabled:
+            ordered.append(self.dereverb_other.model)
+        return list(dict.fromkeys(ordered))
+
+
+@dataclass(frozen=True)
+class DemixConfig:
+    target_sample_rate: int = TARGET_SAMPLE_RATE
+    output_subtype: str = "PCM_24"
+    max_parity_delta_samples: int = 4_800
+    runtime: DemixRuntimeConfig = field(default_factory=DemixRuntimeConfig)
+    profiles: dict[str, DemixProfileConfig] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        assert self.target_sample_rate == TARGET_SAMPLE_RATE, (
+            f"target_sample_rate must be {TARGET_SAMPLE_RATE} Hz per AGENTS.md."
+        )
+        if not self.profiles:
+            raise ValueError("DemixConfig must define at least one profile.")
+
+    def get_profile(self, name: str) -> DemixProfileConfig:
+        if name not in self.profiles:
+            raise KeyError(
+                f"Unknown demix profile '{name}'. Available: {sorted(self.profiles.keys())}"
+            )
+        return self.profiles[name]
+
+
+@dataclass(frozen=True)
+class SlicerConfig:
+    frame_ms: float = 100.0
+    hop_ms: float = 50.0
+    vocal_threshold_dbfs: float = -30.0
+    min_music_dbfs: float = -45.0
+    pad_before_vocal_sec: float = 1.5
+    pad_after_vocal_sec: float = 2.0
+    bridge_vocal_gap_sec: float = 3.0
+    min_duration_sec: float = 60.0
+    max_duration_sec: float = 240.0
+
+    def __post_init__(self) -> None:
+        if self.frame_ms <= 0 or self.hop_ms <= 0:
+            raise ValueError("frame_ms and hop_ms must be > 0.")
+        if self.min_duration_sec <= 0:
+            raise ValueError("min_duration_sec must be > 0.")
+        if self.max_duration_sec < self.min_duration_sec:
+            raise ValueError("max_duration_sec must be >= min_duration_sec.")
+        if self.pad_before_vocal_sec < 0 or self.pad_after_vocal_sec < 0:
+            raise ValueError("Vocal padding values must be >= 0.")
+
+
+@dataclass(frozen=True)
+class BleedBucketsConfig:
+    green_max_coherence: float = 0.25
+    green_max_leakage_dbfs: float = -42.0
+    red_min_coherence: float = 0.48
+    red_min_leakage_dbfs: float = -30.0
+
+    def __post_init__(self) -> None:
+        if not (0.0 <= self.green_max_coherence < self.red_min_coherence <= 1.0):
+            raise ValueError(
+                "Expected 0 <= green_max_coherence < red_min_coherence <= 1.0."
+            )
+        if self.green_max_leakage_dbfs >= self.red_min_leakage_dbfs:
+            raise ValueError("Expected green_max_leakage_dbfs < red_min_leakage_dbfs.")
+
+
+@dataclass(frozen=True)
+class BleedConfig:
+    n_fft: int = 4096
+    hop_length: int = 1024
+    freq_min_hz: float = 300.0
+    freq_max_hz: float = 4000.0
+    guitar_active_dbfs: float = -20.0
+    silent_region_quantile: float = 0.15
+    noise_floor_dbfs: float = -75.0
+    worst_window_sec: float = 5.0
+    worst_window_hop_sec: float = 0.5
+    buckets: BleedBucketsConfig = field(default_factory=BleedBucketsConfig)
+
+    def __post_init__(self) -> None:
+        if self.n_fft <= 0 or self.hop_length <= 0:
+            raise ValueError("n_fft and hop_length must be > 0.")
+        if not (0.0 < self.freq_min_hz < self.freq_max_hz <= TARGET_SAMPLE_RATE / 2):
+            raise ValueError("Invalid collision frequency band.")
+        if not (0.0 < self.silent_region_quantile < 1.0):
+            raise ValueError("silent_region_quantile must be in (0, 1).")
+        if self.worst_window_sec <= 0 or self.worst_window_hop_sec <= 0:
+            raise ValueError("worst_window_sec and worst_window_hop_sec must be > 0.")
+
+
+@dataclass(frozen=True)
+class QAConfig:
+    sample_rate: int = TARGET_SAMPLE_RATE
+    slicer: SlicerConfig = field(default_factory=SlicerConfig)
+    bleed: BleedConfig = field(default_factory=BleedConfig)
+
+    def __post_init__(self) -> None:
+        assert self.sample_rate == TARGET_SAMPLE_RATE, (
+            f"QA sample_rate must be {TARGET_SAMPLE_RATE} Hz per AGENTS.md."
+        )
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    with Path(path).open("r", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping at {path}, got {type(raw).__name__}.")
+    return raw
+
+
+def load_demix_config(path: Path | None = None) -> DemixConfig:
+    """Load and validate a demix YAML configuration file."""
+    cfg_path = Path(path) if path is not None else DEFAULT_DEMIX_CONFIG_PATH
+    raw = _read_yaml(cfg_path)
+    runtime_raw = raw.get("runtime", {})
+    runtime = DemixRuntimeConfig(**runtime_raw)
+
+    profiles: dict[str, DemixProfileConfig] = {}
+    for prof_name, prof_raw in raw.get("profiles", {}).items():
+        s2_raw = dict(prof_raw["stage2_guitar_keys"])
+        s2_raw["models"] = tuple(s2_raw["models"])
+        if s2_raw.get("weights") is not None:
+            s2_raw["weights"] = tuple(float(w) for w in s2_raw["weights"])
+        profiles[prof_name] = DemixProfileConfig(
+            name=prof_name,
+            stage1_vocals=SingleModelStageConfig(**prof_raw["stage1_vocals"]),
+            stage1_rhythm=SingleModelStageConfig(**prof_raw["stage1_rhythm"]),
+            stage2_guitar_keys=Stage2Config(**s2_raw),
+            dereverb_other=DereverbConfig(**prof_raw.get("dereverb_other", {})),
+        )
+
+    return DemixConfig(
+        target_sample_rate=int(raw.get("target_sample_rate", TARGET_SAMPLE_RATE)),
+        output_subtype=str(raw.get("output_subtype", "PCM_24")),
+        max_parity_delta_samples=int(raw.get("max_parity_delta_samples", 4_800)),
+        runtime=runtime,
+        profiles=profiles,
+    )
+
+
+def load_qa_config(path: Path | None = None) -> QAConfig:
+    """Load and validate a QA YAML configuration file."""
+    cfg_path = Path(path) if path is not None else DEFAULT_QA_CONFIG_PATH
+    raw = _read_yaml(cfg_path)
+    slicer = SlicerConfig(**raw.get("slicer", {}))
+    bleed_raw = dict(raw.get("bleed", {}))
+    buckets = BleedBucketsConfig(**bleed_raw.pop("buckets", {}))
+    bleed = BleedConfig(**bleed_raw, buckets=buckets)
+    return QAConfig(
+        sample_rate=int(raw.get("sample_rate", TARGET_SAMPLE_RATE)),
+        slicer=slicer,
+        bleed=bleed,
+    )

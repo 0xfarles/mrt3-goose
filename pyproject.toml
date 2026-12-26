@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mrt3-goose"
+version = "0.1.0"
+description = "Demixing, bleed QA, and fine-tuning pipeline for Magenta RealTime 3 on live Goose soundboards"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0.0",
+    "scipy>=1.13.0,<2.0.0",
+    "soundfile>=0.12.1",
+    "soxr>=0.5.0",
+    "pyyaml>=6.0.1",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+demix-mps = [
+    "audio-separator[cpu]>=0.49.1",
+]
+demix-cuda = [
+    "audio-separator[gpu]>=0.49.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+mrt3-inspect-flac = "mrt3_goose.cli.inspect_flac:main"
+mrt3-demix = "mrt3_goose.cli.demix:main"
+mrt3-qa = "mrt3_goose.cli.qa:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mrt3_goose"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/mrt3_goose/qa/audit_html.py" = ["E501"]

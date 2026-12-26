@@ -1,0 +1,49 @@
+target_sample_rate: 48000
+output_subtype: PCM_24
+max_parity_delta_samples: 4800
+
+runtime:
+  device: auto                  # auto | mps | cuda | cpu
+  use_native_fp16: true
+  use_soundfile: true
+  separator_sample_rate: 44100  # native training SR for RoFormer & Demucs v4
+  normalization_threshold: 1.0
+  amplification_threshold: 0.0
+  chunk_duration: null          # optional seconds for very long tracks on low VRAM
+  model_file_dir: models/audio-separator
+  keep_intermediates: false
+
+profiles:
+  standard:
+    stage1_vocals:
+      model: model_bs_roformer_ep_317_sdr_12.9755.ckpt
+    stage1_rhythm:
+      model: htdemucs_ft.yaml
+    stage2_guitar_keys:
+      models:
+        - BS-Roformer-SW.ckpt
+      guitar_strategy: direct   # natural 6-stem BS-RoFormer guitar stem
+      other_strategy: direct    # exact linear sum (piano + other); no post-DSP scrubbing
+      stft_n_fft: 4096
+      stft_hop_length: 1024
+    dereverb_other:
+      enabled: false
+      model: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt
+
+  strict:
+    stage1_vocals:
+      model: model_bs_roformer_ep_317_sdr_12.9755.ckpt
+    stage1_rhythm:
+      model: htdemucs_ft.yaml
+    stage2_guitar_keys:
+      models:
+        - BS-Roformer-SW.ckpt
+        - htdemucs_6s.yaml
+      weights: [0.7, 0.3]
+      guitar_strategy: avg_fft  # weighted STFT average for natural guitar tone
+      other_strategy: min_fft   # per-bin min magnitude across neural models
+      stft_n_fft: 4096
+      stft_hop_length: 1024
+    dereverb_other:
+      enabled: true
+      model: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt

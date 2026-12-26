@@ -1,0 +1,28 @@
+sample_rate: 48000
+
+slicer:
+  frame_ms: 100.0
+  hop_ms: 50.0
+  vocal_threshold_dbfs: -30.0
+  min_music_dbfs: -45.0
+  pad_before_vocal_sec: 1.5
+  pad_after_vocal_sec: 2.0
+  bridge_vocal_gap_sec: 3.0
+  min_duration_sec: 60.0        # hard floor configurable down to 45.0s
+  max_duration_sec: 240.0       # 4 minutes max continuous slice
+
+bleed:
+  n_fft: 4096                   # ~11.7 Hz fine bins at 48 kHz
+  hop_length: 1024              # ~21.3 ms frame step
+  freq_min_hz: 300.0
+  freq_max_hz: 4000.0
+  guitar_active_dbfs: -20.0
+  silent_region_quantile: 0.15  # lower-tail other RMS while guitar > -20 dBFS
+  noise_floor_dbfs: -75.0
+  worst_window_sec: 5.0
+  worst_window_hop_sec: 0.5
+  buckets:
+    green_max_coherence: 0.25
+    green_max_leakage_dbfs: -42.0
+    red_min_coherence: 0.48
+    red_min_leakage_dbfs: -30.0

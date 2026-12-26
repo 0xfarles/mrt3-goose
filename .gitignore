@@ -1,0 +1,47 @@
+# Media, datasets, models, and generated audit assets (STRICTLY GITIGNORED)
+audio/
+data/
+third_party/
+models/
+audit/
+**/audit_clips/
+*_audit_report/
+
+*.flac
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.aiff
+*.safetensors
+*.mlxfn
+*.ckpt
+*.pth
+*.onnx
+*.th
+*.tar
+*.tar.gz
+*.zip
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS & editor
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+.vscode/
+.idea/
