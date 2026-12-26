@@ -6,12 +6,50 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 
 | Batch | Era / Year | Directory | Tracks | Total Duration | Size | Hi-Res (48k/96k) | Purpose |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Batch 2018** | 2018 | `audio/batch_2018/` | 28 | 353.3 min (5.89 hrs) | 2.38 GB | 16 / 28 | Early 4-piece club era (Peter on keys behind Rick's lone guitar + classic funk/disco jams) |
 | **Batch 1** | 2023 | `audio/batch1/` | 17 | 383.9 min (6.40 hrs) | 2.75 GB | 13 / 17 | 2023 Jam of the Year / top-tier heaters (`goose_batch1_r16`) |
 | **Batch 2** | 2023 | `audio/batch2/` | 21 | 369.0 min (6.15 hrs) | 2.68 GB | 17 / 21 | 2023 user favorites + melodic/chordal/quiet-to-build dynamics (0 overlap with Batch 1) |
-| **Batch 2024** | 2024 | `audio/batch_2024/` | 21 | 455.7 min (7.59 hrs) | 3.46 GB | 8 / 21 | 2024 Cotter-era debut tour & Summer Tour heaters (standalone or combined with 2023) |
+| **Batch 2024** | 2024 | `audio/batch_2024/` | 21 | 455.7 min (7.59 hrs) | 3.46 GB | 8 / 21 | 2024 Cotter-era debut tour & Summer Tour heaters (standalone or combined) |
 | **Heldout Eval** | 2023 | `audio/heldout_eval/` | 3 | 69.5 min (1.16 hrs) | 0.50 GB | 1 / 3 | Unseen 2023 recordings reserved strictly for Gate 4 A/B ear evaluation |
 | **Total 2023 Train (B1+B2)** | **2023** | — | **38** | **752.9 min (12.55 hrs)** | **5.43 GB** | **30 / 38** | Full 38-song 2023 Ben-era corpus (0.0000% clipping) |
-| **Total Multi-Year (2023+2024)** | **2023–2024** | — | **59** | **1,208.6 min (20.14 hrs)** | **8.89 GB** | **38 / 59** | Combined 2023 + 2024 multi-era corpus (0.0000% clipping) |
+| **Total All Curated Train** | **2018, 2023–2024** | — | **87** | **1,561.9 min (26.03 hrs)** | **11.27 GB** | **54 / 87** | Combined multi-era corpus across 2018, 2023, and 2024 |
+
+---
+
+## Batch 2018 (`audio/batch_2018/`)
+
+28 unique 2018 early 4-piece club-era tracks (Peter on Clav/Nord/organ behind Rick's lone guitar, no percussionist yet) blending core 2018 originals with signature funk/disco cover jams (16/28 native 48 kHz, virtually 0% clipping).
+
+| # | Song | Date | Venue | Duration | Format | Filename |
+| ---: | --- | --- | --- | ---: | --- | --- |
+| 1 | Crosseyed & Painless | 2018-02-02 | The Octave, Covington, KY | 13:09 | 44.1 kHz / 16-bit | `2018-02-02__Goose - 2018-02-02 Covington, KY - 07 Crosseyed & Painless.flac` |
+| 2 | So Ready | 2018-02-15 | The Octave, Covington, KY | 12:49 | 44.1 kHz / 16-bit | `2018-02-15__Goose - 2018-02-15 Covington, KY - 10 So Ready.flac` |
+| 3 | Let's Dance | 2018-02-15 | The Octave, Covington, KY | 14:22 | 44.1 kHz / 16-bit | `2018-02-15__Goose - 2018-02-15 Covington, KY - 12 Let's Dance.flac` |
+| 4 | A Western Sun | 2018-03-30 | Saratoga Springs, NY | 07:19 | 44.1 kHz / 16-bit | `2018-03-30__Goose - 2018-03-30 Saratoga Springs, NY - 05 A Western Sun.flac` |
+| 5 | Madhuvan | 2018-04-21 | Cattivo, Pittsburgh, PA | 15:57 | 48 kHz / 16-bit | `2018-04-21__Goose - 2018-04-21 Pittsburgh, PA - 01 Madhuvan.flac` |
+| 6 | All I Need | 2018-04-21 | Cattivo, Pittsburgh, PA | 20:23 | 48 kHz / 16-bit | `2018-04-21__Goose - 2018-04-21 Pittsburgh, PA - 06 All I Need.flac` |
+| 7 | Lead the Way | 2018-04-21 | Cattivo, Pittsburgh, PA | 09:15 | 48 kHz / 16-bit | `2018-04-21__Goose - 2018-04-21 Pittsburgh, PA - 07 Lead the Way.flac` |
+| 8 | Dark Horse | 2018-04-21 | Cattivo, Pittsburgh, PA | 08:58 | 48 kHz / 16-bit | `2018-04-21__Goose - 2018-04-21 Pittsburgh, PA - 14 Dark Horse.flac` |
+| 9 | Turned Clouds | 2018-04-21 | Cattivo, Pittsburgh, PA | 07:46 | 48 kHz / 16-bit | `2018-04-21__Goose - 2018-04-21 Pittsburgh, PA - 16 Turned Clouds.flac` |
+| 10 | Into The Myst | 2018-06-01 | The Octave, Covington, KY | 11:51 | 44.1 kHz / 16-bit | `2018-06-01__Goose - 2018-06-01 Covington, KY - 14 Into The Myst.flac` |
+| 11 | Elizabeth | 2018-06-02 | The Octave, Covington, KY | 10:00 | 44.1 kHz / 16-bit | `2018-06-02__Goose - 2018-06-02 Covington, KY - 04 Elizabeth.flac` |
+| 12 | Sco-Mule | 2018-06-02 | The Octave, Covington, KY | 07:44 | 44.1 kHz / 16-bit | `2018-06-02__Goose - 2018-06-02 Covington, KY - 07 Sco-Mule.flac` |
+| 13 | Elmeg The Wise | 2018-06-02 | The Octave, Covington, KY | 10:36 | 44.1 kHz / 16-bit | `2018-06-02__Goose - 2018-06-02 Covington, KY - 09 Elmeg The Wise.flac` |
+| 14 | Flodown | 2018-06-02 | The Octave, Covington, KY | 10:23 | 44.1 kHz / 16-bit | `2018-06-02__Goose - 2018-06-02 Covington, KY - 10 Flodown.flac` |
+| 15 | Boogie On Reggae Woman | 2018-06-02 | The Octave, Covington, KY | 14:17 | 44.1 kHz / 16-bit | `2018-06-02__Goose - 2018-06-02 Covington, KY - 11 Boogie On Reggae Woman.flac` |
+| 16 | Factory Fiction | 2018-06-02 | The Octave, Covington, KY | 13:54 | 44.1 kHz / 16-bit | `2018-06-02__Goose - 2018-06-02 Covington, KY - 15 Factory Fiction.flac` |
+| 17 | No Rain | 2018-09-21 | Resonance Music Festival, Thornville, OH | 13:53 | 48 kHz / 16-bit | `2018-09-21__Goose - 2018-09-21 Resonance Music Festival, Thornville, OH - 01 No Rain.flac` |
+| 18 | Jive Lee | 2018-09-21 | Resonance Music Festival, Thornville, OH | 13:22 | 48 kHz / 16-bit | `2018-09-21__Goose - 2018-09-21 Resonance Music Festival, Thornville, OH - 03 Jive Lee.flac` |
+| 19 | Butter Rum | 2018-10-26 | BRYAC (Netflox & Chill), Bridgeport, CT | 08:28 | 48 kHz / 16-bit | `2018-10-26__Goose - 2018-10-26 BRYAC, Bridgeport, CT - 04 Butter Rum.flac` |
+| 20 | Jive II | 2018-10-26 | BRYAC (Netflox & Chill), Bridgeport, CT | 09:49 | 48 kHz / 16-bit | `2018-10-26__Goose - 2018-10-26 BRYAC, Bridgeport, CT - 05 Jive II.flac` |
+| 21 | Indian River | 2018-10-26 | BRYAC (Netflox & Chill), Bridgeport, CT | 11:11 | 48 kHz / 16-bit | `2018-10-26__Goose - 2018-10-26 BRYAC, Bridgeport, CT - 08 Indian River.flac` |
+| 22 | Wysteria Lane | 2018-10-26 | BRYAC (Netflox & Chill), Bridgeport, CT | 21:32 | 48 kHz / 16-bit | `2018-10-26__Goose - 2018-10-26 BRYAC, Bridgeport, CT - 11 Wysteria Lane.flac` |
+| 23 | Disco Inferno | 2018-10-26 | BRYAC (Netflox & Chill), Bridgeport, CT | 12:41 | 48 kHz / 16-bit | `2018-10-26__Goose - 2018-10-26 BRYAC, Bridgeport, CT - 12 Disco Inferno.flac` |
+| 24 | Arcadia | 2018-10-27 | BRYAC (Netflox & Chill), Bridgeport, CT | 17:37 | 48 kHz / 16-bit | `2018-10-27__Goose - 2018-10-27 BRYAC, Bridgeport, CT - 05 Arcadia.flac` |
+| 25 | Hot Tea | 2018-10-27 | BRYAC (Netflox & Chill), Bridgeport, CT | 13:36 | 48 kHz / 16-bit | `2018-10-27__Goose - 2018-10-27 BRYAC, Bridgeport, CT - 07 Hot Tea.flac` |
+| 26 | Doc Brown | 2018-10-27 | BRYAC (Netflox & Chill), Bridgeport, CT | 12:36 | 48 kHz / 16-bit | `2018-10-27__Goose - 2018-10-27 BRYAC, Bridgeport, CT - 10 Doc Brown.flac` |
+| 27 | Creatures | 2018-10-27 | BRYAC (Netflox & Chill), Bridgeport, CT | 17:13 | 48 kHz / 16-bit | `2018-10-27__Goose - 2018-10-27 BRYAC, Bridgeport, CT - 11 Creatures.flac` |
+| 28 | Yeti | 2018-12-14 | Madison Live, Covington, KY | 12:38 | 44.1 kHz / 16-bit | `2018-12-14__Goose - 2018-12-14 Madison Live, Covington, KY - 04 Yeti.flac` |
 
 ---
 
