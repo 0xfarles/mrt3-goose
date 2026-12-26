@@ -1,0 +1,43 @@
+# Default offline pre-tokenization config for Magenta RealTime 3 (A2A)
+# Enforces 48 kHz stereo PCM, 25 Hz (40 ms / 1920 samples) SpectroStream framing,
+# and mandatory 8-frame (320 ms) look-ahead alignment.
+
+sample_rate: 48000
+frame_rate_hz: 25
+frame_samples: 1920
+
+input_rvq_levels: 8
+target_rvq_levels: 12
+style_rvq_levels: 12
+codebook_size: 1024
+
+lookahead_frames: 8
+trim_edge_frames: 0
+
+# Target roles to linearly sum from 48 kHz stereo stems and tokenize per slice.
+# Matches magenta_rt.config.ROLE_NAMES in canonical checkpoint order.
+roles:
+  - bass
+  - drums
+  - other
+  - bass+drums
+  - bass+other
+  - drums+other
+  - bass+drums+other
+
+# MusicCoCa sliding window over full accompaniment (bass+drums+other)
+style_clip_sec: 10.0
+style_hop_sec: 5.0
+style_sample_rate: 16000
+
+# Backend selection: auto (mlx on Apple Silicon arm64, jax elsewhere), mlx, or jax
+backend: auto
+
+# QA filtering when qa_manifest.json / audit_decisions.json are provided
+include_buckets:
+  - green
+include_audit_decisions:
+  - keep
+
+# Default output directory for compact .npz token shards (gitignored under data/)
+out_dir: data/shards

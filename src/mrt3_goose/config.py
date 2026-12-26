@@ -12,10 +12,12 @@ from mrt3_goose.audio import TARGET_SAMPLE_RATE
 
 VALID_DEVICES = frozenset({"auto", "mps", "cuda", "cpu"})
 VALID_COMBINE_STRATEGIES = frozenset({"direct", "avg_fft", "min_fft"})
+VALID_CODEC_BACKENDS = frozenset({"auto", "mlx", "jax"})
 
 DEFAULT_CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"
 DEFAULT_DEMIX_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "demix_default.yaml"
 DEFAULT_QA_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "qa_default.yaml"
+DEFAULT_TOKENIZE_CONFIG_PATH = DEFAULT_CONFIGS_DIR / "tokenize_default.yaml"
 
 
 @dataclass(frozen=True)
@@ -208,6 +210,77 @@ class QAConfig:
         )
 
 
+@dataclass(frozen=True)
+class TokenizeConfig:
+    sample_rate: int = TARGET_SAMPLE_RATE
+    frame_rate_hz: int = 25
+    frame_samples: int = 1920
+    input_rvq_levels: int = 8
+    target_rvq_levels: int = 12
+    style_rvq_levels: int = 12
+    codebook_size: int = 1024
+    lookahead_frames: int = 8
+    trim_edge_frames: int = 0
+    roles: tuple[str, ...] = (
+        "bass",
+        "drums",
+        "other",
+        "bass+drums",
+        "bass+other",
+        "drums+other",
+        "bass+drums+other",
+    )
+    style_clip_sec: float = 10.0
+    style_hop_sec: float = 5.0
+    style_sample_rate: int = 16_000
+    backend: str = "auto"
+    include_buckets: tuple[str, ...] = ("green",)
+    include_audit_decisions: tuple[str, ...] = ("keep",)
+    out_dir: str = "data/shards"
+
+    def __post_init__(self) -> None:
+        assert self.sample_rate == TARGET_SAMPLE_RATE, (
+            f"Tokenize sample_rate must be {TARGET_SAMPLE_RATE} Hz per AGENTS.md."
+        )
+        assert self.frame_rate_hz == 25, f"MRT3 requires 25 Hz framing, got {self.frame_rate_hz}"
+        assert self.frame_samples == self.sample_rate // self.frame_rate_hz == 1920
+        assert self.input_rvq_levels == 8, (
+            f"Expected 8 input RVQ levels, got {self.input_rvq_levels}"
+        )
+        assert self.target_rvq_levels == 12, (
+            f"Expected 12 target RVQ levels, got {self.target_rvq_levels}"
+        )
+        assert self.style_rvq_levels == 12, (
+            f"Expected 12 style RVQ levels, got {self.style_rvq_levels}"
+        )
+        assert self.codebook_size == 1024, f"Expected codebook_size=1024, got {self.codebook_size}"
+        if self.lookahead_frames < 0 or self.trim_edge_frames < 0:
+            raise ValueError("lookahead_frames and trim_edge_frames must be >= 0.")
+        if not self.roles:
+            raise ValueError("TokenizeConfig.roles must contain at least one role.")
+        valid_roles = {
+            "bass",
+            "drums",
+            "other",
+            "bass+drums",
+            "bass+other",
+            "drums+other",
+            "bass+drums+other",
+        }
+        unknown = [r for r in self.roles if r not in valid_roles]
+        if unknown:
+            raise ValueError(f"Unknown roles in TokenizeConfig: {unknown}")
+        if self.backend not in VALID_CODEC_BACKENDS:
+            raise ValueError(
+                f"Invalid codec backend '{self.backend}'. "
+                f"Expected one of {sorted(VALID_CODEC_BACKENDS)}."
+            )
+        if self.style_clip_sec <= 0 or self.style_hop_sec <= 0:
+            raise ValueError("style_clip_sec and style_hop_sec must be > 0.")
+        if self.style_sample_rate != 16_000:
+            raise ValueError(f"MusicCoCa requires 16000 Hz audio, got {self.style_sample_rate}.")
+
+
 def _read_yaml(path: Path) -> dict[str, Any]:
     with Path(path).open("r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
@@ -259,3 +332,16 @@ def load_qa_config(path: Path | None = None) -> QAConfig:
         slicer=slicer,
         bleed=bleed,
     )
+
+
+def load_tokenize_config(path: Path | None = None) -> TokenizeConfig:
+    """Load and validate a pre-tokenization YAML configuration file."""
+    cfg_path = Path(path) if path is not None else DEFAULT_TOKENIZE_CONFIG_PATH
+    raw = dict(_read_yaml(cfg_path))
+    if "roles" in raw and raw["roles"] is not None:
+        raw["roles"] = tuple(str(r) for r in raw["roles"])
+    if "include_buckets" in raw and raw["include_buckets"] is not None:
+        raw["include_buckets"] = tuple(str(b) for b in raw["include_buckets"])
+    if "include_audit_decisions" in raw and raw["include_audit_decisions"] is not None:
+        raw["include_audit_decisions"] = tuple(str(d) for d in raw["include_audit_decisions"])
+    return TokenizeConfig(**raw)

@@ -23,6 +23,50 @@ demix-mps = [
 demix-cuda = [
     "audio-separator[gpu]>=0.49.1",
 ]
+mrt-mlx = [
+    "magenta-rt[jax,mlx]",
+    "jax",
+    "flax",
+    "optax",
+    "jaxtyping",
+    "safetensors",
+    "mlx==0.32.1",
+    "sequence-layers[mlx]>=0.3",
+    "ai-edge-litert",
+    "sentencepiece",
+    "huggingface-hub",
+    "click",
+    "einops",
+]
+mrt-cuda = [
+    "magenta-rt[jax]",
+    "jax[cuda12]; sys_platform == 'linux'",
+    "flax",
+    "optax",
+    "jaxtyping",
+    "safetensors",
+    "sequence-layers>=0.3",
+    "ai-edge-litert",
+    "sentencepiece",
+    "huggingface-hub",
+    "click",
+    "einops",
+]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "demix-mps" },
+        { extra = "demix-cuda" },
+    ],
+    [
+        { extra = "mrt-mlx" },
+        { extra = "mrt-cuda" },
+    ],
+]
+
+[tool.uv.sources]
+magenta-rt = { path = "third_party/magenta-realtime", editable = true }
 
 [dependency-groups]
 dev = [
@@ -34,6 +78,8 @@ dev = [
 mrt3-inspect-flac = "mrt3_goose.cli.inspect_flac:main"
 mrt3-demix = "mrt3_goose.cli.demix:main"
 mrt3-qa = "mrt3_goose.cli.qa:main"
+mrt3-tokenize = "mrt3_goose.cli.tokenize:main"
+mrt3-verify-parity = "mrt3_goose.cli.verify_parity:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mrt3_goose"]
