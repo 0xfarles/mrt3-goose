@@ -1,0 +1,166 @@
+# mrt3-goose
+
+**LoRA fine-tuning pipeline for [Magenta RealTime 3 (MRT3)](https://github.com/magenta/magenta-realtime) to jam live with a real-time AI Goose rhythm section on Apple Silicon.**
+
+`mrt3-goose` takes raw, lossless live soundboard recordings (FLAC), cleanly isolates electric guitar from bass, drums, keys/synths, and vocals, filters out bleed and stage chatter, pre-tokenizes everything into 25 Hz codec shards, fine-tunes a lightweight **~44 MB LoRA adapter** on MRT3's 2.3B-parameter Audio-to-Audio (A2A) temporal decoder, and merges + exports a quantized **MLX (`.mlxfn`)** model that drops straight into **Hello A2A** for low-latency live jamming on a Mac.
+
+---
+
+## What It's Good For
+
+- **Live jam-band accompaniment on your Mac:** Plug your electric guitar into Hello A2A and play with a responsive AI rhythm section (`bass`, `drums`, `other`/keys, or any subset of the three) that reacts to your phrasing, chord changes, tension/release builds, and tempo feel in real time.
+- **Role-flexible practice & songwriting:** Solo just `drums` to lock in pocket, `bass+drums` to comp chords, or `bass+drums+other` for a full-band Type II jam—while keeping Hello A2A's live `style`, `input_audio`, and `role` guidance knobs responsive.
+- **Swappable era/band adapters:** Each trained LoRA is only ~44 MB (rank 16) to ~88 MB (rank 32), so you can maintain separate adapters for different tours/eras—or adapt the exact same pipeline to *any* live band's lossless soundboards (Grateful Dead, Phish, Khruangbin, Billy Strings, etc.).
+
+---
+
+## How the Pipeline Works
+
+```text
+Raw 48 kHz / 44.1 kHz Live Soundboard FLACs
+  │
+  ▼  1. mrt3-demix        Two-stage RoFormer + Demucs cascade + dereverb (48 kHz stereo PCM)
+  ▼  2. mrt3-qa           Vocal-free 1-4 min slicing, bidirectional bleed QA, worst-5s HTML audit
+  ▼  3. mrt3-augment      Locked multi-stem Rubber Band pitch shifts (±1, ±2 semitones, 5x data)
+  ▼  4. mrt3-tokenize     Frozen 25 Hz SpectroStream + MusicCoCa -> compact .npz shards (7 roles)
+  ▼  5. mrt3-train        Functional JAX/Flax LoRA SFT (8-frame lookahead, remat, live-knob CFG)
+  ▼  6. mrt3-export/eval  Merge LoRA -> 8-bit/4-bit .mlxfn for Hello A2A + HTML A/B ear-eval player
+```
+
+### Why the Extra Audio & ML Engineering Matters
+
+Live jam-band soundboards break naive fine-tuning pipelines in subtle ways. `mrt3-goose` enforces strict audio and architecture invariants end-to-end:
+
+1. **Two-stage separation instead of single-pass Demucs (`mrt3-demix`):** Single-pass `htdemucs_6s` leaks electric guitar and clav/Rhodes/synth across the 300 Hz–4 kHz midrange. Stage 1 strips vocals, drums, and bass; Stage 2 splits the guitar+keys residual with a multi-model `min_fft` ensemble (`strict_clean_guitar` profile) plus lightweight dereverb to remove stage wash—without destructive post-DSP spectral scrubbing that SpectroStream would memorize as metallic artifacts.
+2. **Bidirectional bleed QA + human-in-the-loop audit (`mrt3-qa`):** Extracts continuous 1–4 minute vocal-free instrumental stretches (minimum 45–60 s so MRT3's 40 s window gets unpadded context), tags energy states (`groove`, `build`, `quiet`, `peak`), and scores **both** `guitar→other` and `other→guitar` midrange STFT magnitude coherence plus silent-region leakage RMS. Buckets slices into `green` / `yellow` / `red` and generates a fast local HTML review UI showing only the single worst 5-second bleed window per slice.
+3. **Strict 48 kHz stereo PCM & exact sample-count parity:** Never uses default `librosa.load()` (which silently downmixes and resamples). Every stem, slice, and Rubber Band pitch-shifted variant is verified on disk for 48,000 Hz stereo and exact sample-count parity across all four stems.
+4. **Offline pre-tokenization (`mrt3-tokenize`):** Runs frozen **SpectroStream** (25 Hz, 40 ms/frame) and **MusicCoCa** once, storing compact `uint16` `.npz` shards across all 7 A2A role combinations (`bass`, `drums`, `other`, `bass+drums`, `bass+other`, `drums+other`, `bass+drums+other`). On CUDA, causal shape-bucketing runs SpectroStream at **~1,500× real-time** with bit-exact token parity.
+5. **Logit-parity verified training (`mrt3-verify-parity`, `mrt3-train`):** Before spending cloud GPU budget, Gate 2 verifies that our parallel teacher-forced training forward pass with zeroed LoRA weights matches official MRT3 streaming inference across 50-frame sliding-window blocks (`< 6.1e-5` max logit error in fp32 on the real 2.3B `mrt3_base.safetensors`). Training enforces exact **8-frame (320 ms) look-ahead alignment**, deterministic track-level train/val splits (preventing slice or pitch-shift leakage), energy-balanced sampling, live-knob CFG range randomization, `k=6`/`k=12` MusicCoCa suffix masking, and past-decoder token dropout (`0.15`) so the model listens to live guitar rather than auto-looping memorized grooves.
+6. **Ear-first checkpoint evaluation (`mrt3-export`, `mrt3-eval`):** Merges LoRA adapters cleanly back into `mrt3_base.safetensors` (`W_base + (B @ A) * alpha / rank`), exports 8-bit (M5 Pro / 24 GB+) or 4-bit (base Apple Silicon) `.mlxfn` models for Hello A2A, and renders side-by-side A/B/C comparison mixes across held-out unseen songs and dry guitar clips in a local HTML player.
+
+---
+
+## Compute Split
+
+| Environment | Role | Typical Specs & Cost |
+| --- | --- | --- |
+| **Local Mac (Apple Silicon)** | Code dev, unit tests, bleed QA ear-auditing, `mrt3-export` to `.mlxfn`, Gate 4 A/B eval, live Hello A2A playback | MacBook Pro M5 / M-series (24 GB+ unified memory recommended for 8-bit) |
+| **Cloud CUDA GPU** | Multi-show demixing, 16-worker Rubber Band augmentation, JAX CUDA pre-tokenization, LoRA SFT training | Single Vast.ai / RunPod **A100 80 GB** or **L40S 48 GB** (~3 hrs / ~$3–4 for a 6+ hr curated batch) |
+
+---
+
+## Quickstart
+
+### Prerequisites
+
+- Python `3.12` and [`uv`](https://docs.astral.sh/uv/)
+- [`rubberband`](https://breakfastquay.com/rubberband/) CLI (`brew install rubberband` on macOS, `apt-get install rubberband-cli` on Ubuntu)
+- Official `magenta-realtime` checked out at `third_party/magenta-realtime` and base weights downloaded via `mrt models init --a2a`
+- Your own legally owned lossless soundboard FLACs placed under `audio/` (gitignored)
+
+### 1. Local macOS Setup & Tests
+
+```bash
+uv sync --extra demix-mps --extra mrt-mlx
+```
+
+Run the fast local unit test suite (Gate 1 audio parity, bleed QA ranking, pitch-shift alignment, tokenizer alignment, micro-model parity & training loop, export/eval):
+
+```bash
+uv run pytest && uv run ruff check src tests
+```
+
+### 2. Cloud GPU Setup (Vast.ai / RunPod)
+
+Bootstrap CUDA dependencies, `rubberband-cli`, and MRT3 assets on a Linux GPU box:
+
+```bash
+bash scripts/cloud/bootstrap_cuda.sh
+```
+
+Verify Gate 2 logit parity against the real 2.3B `mrt3_base.safetensors` checkpoint before training:
+
+```bash
+uv run mrt3-verify-parity --checkpoint /workspace/magenta-rt-v3/checkpoints/mrt3_base.safetensors --shard data/shards/<sample_shard>.npz --frames 60
+```
+
+Run the full resumable cloud data-prep pipeline (demix → QA with `--write-slices` → `±1, ±2` Rubber Band augmentation → JAX CUDA pre-tokenization):
+
+```bash
+bash scripts/cloud/run_cloud_prep.sh --profile strict_clean_guitar --raw-dir data/raw_flac --shards-dir data/shards_batch1 --cleanup-stems-after-qa --cleanup-aug-after-tokenize
+```
+
+Launch multi-show LoRA training (rank 16, `bfloat16`, gradient checkpointing, track-level val holdout, checkpoints every 200 steps + `lora_best.safetensors`):
+
+```bash
+bash scripts/cloud/run_train_multi.sh --shards-dir data/shards_batch1 --out-dir data/checkpoints/goose_batch1_r16
+```
+
+To train across multiple prepared shard batches simultaneously, pass multiple directories to `mrt3-train --shards-dir`:
+
+```bash
+uv run mrt3-train --config configs/train_lora_default.yaml --checkpoint /workspace/magenta-rt-v3/checkpoints/mrt3_base.safetensors --shards-dir data/shards_batch1 data/shards_batch2 --out-dir data/checkpoints/goose_2023_b1b2_r16
+```
+
+### 3. Merge, Export to Hello A2A, and Ear-Eval on Mac
+
+Pull the compact (~44 MB) LoRA adapters back to your Mac with `scripts/cloud/vast_sync.sh`, then merge and export an 8-bit MLX model directly into `~/Documents/Magenta/magenta-rt-v3/models/`:
+
+```bash
+uv run mrt3-export --lora data/checkpoints/goose_batch1_r16/checkpoints/lora_best.safetensors --output-name mrt3_goose_batch1 --bits 8
+```
+
+Run offline Gate 4 A/B ear evaluation against held-out guitar stems or dry guitar recordings and open the interactive HTML player:
+
+```bash
+uv run mrt3-eval data/qa/slices/<heldout_slice>/guitar.wav --models Base=mrt3_base Goose=mrt3_goose_batch1 --roles bass+drums+other --max-duration-sec 30 --out-dir data/eval/batch1_ab
+```
+
+Then select `mrt3_goose_batch1` in **Hello A2A**, plug in your guitar, and jam.
+
+---
+
+## CLI Reference
+
+| Command | Purpose |
+| --- | --- |
+| `mrt3-inspect-flac` | Audit raw FLAC sample rates, bit depths, peak headroom, clipping, and duration |
+| `mrt3-demix` | Two-stage vocal/stem/guitar+keys separation cascade (`standard`, `strict`, `strict_clean_guitar`) |
+| `mrt3-qa` | Vocal-free jam slicing, energy tagging, bidirectional bleed scoring, and worst-5s HTML audit UI |
+| `mrt3-augment` | Parallel multi-core Rubber Band locked multi-stem pitch-shift augmentation (`±1, ±2` semitones) |
+| `mrt3-tokenize` | Offline frozen SpectroStream (MLX/JAX) + MusicCoCa pre-tokenization into `.npz` shards |
+| `mrt3-verify-parity` | Gate 2 logit-parity check: parallel teacher-forced forward pass vs. official MRT3 streaming inference |
+| `mrt3-train` | Functional JAX/Flax temporal-decoder LoRA SFT loop with `remat`, grad accumulation, and val tracking |
+| `mrt3-export` | Merge LoRA adapter into `mrt3_base.safetensors` and run `mrt mlx export` for Apple Silicon |
+| `mrt3-eval` | Batch offline A2A rendering across candidate checkpoints + side-by-side HTML ear-eval player |
+
+---
+
+## Repository Layout
+
+```text
+mrt3-goose/
+├── AGENTS.md                   # Engineering invariants, DSP rules, and mandatory verification gates
+├── README.md
+├── pyproject.toml              # uv-managed dependencies & CLI entrypoints
+├── audio/
+│   └── BATCHES.md              # Text manifest of curated batches (all audio files are gitignored)
+├── configs/                    # YAML configs for demix profiles, QA thresholds, augment, tokenize, LoRA
+├── scripts/cloud/              # Vast.ai / RunPod bootstrap, sync, prep, Gate 3 overfit, and train scripts
+├── src/mrt3_goose/
+│   ├── audio.py                # Strict 48 kHz stereo PCM I/O, soxr VHQ resampling, parity assertions
+│   ├── cli/                    # 9 mrt3-* CLI entrypoints
+│   ├── demix/                  # Two-stage audio-separator cascade + ensembling + dereverb
+│   ├── qa/                     # Vocal-free slicing, bidirectional bleed scoring, HTML worst-5s audit UI
+│   ├── augment/                # Locked multi-stem Rubber Band pitch shifter
+│   ├── tokenize/               # 8-frame lookahead alignment, MLX/JAX SpectroStream, MusicCoCa sharder
+│   ├── train/                  # Functional LoRA, teacher-forced forward pass, parity checker, SFT loop
+│   └── export/                 # Safe LoRA merge, mrt mlx export wrapper, batch A/B HTML eval
+└── tests/                      # Fast local pytest suite (synthetic 48 kHz fixtures & micro-model tests)
+```
+
+---
+
+## Audio & Weights Disclaimer
+
+This repository contains **code, configs, and text manifests only**—no copyrighted audio, soundboard recordings, pre-tokenized shards, or model weights are included or committed. Users supply their own legally owned audio and obtain Magenta RealTime 3 weights under upstream terms via `magenta-realtime`.
