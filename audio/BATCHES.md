@@ -8,12 +8,13 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Batch 2018** | 2018 | `audio/batch_2018/` | 28 | 353.3 min (5.89 hrs) | 2.38 GB | 16 / 28 | Early 4-piece club era (Peter on keys behind Rick's lone guitar + classic funk/disco jams) |
 | **Batch 2019** | 2019 | `audio/batch_2019/` | 24 | 415.9 min (6.93 hrs) | 2.91 GB | 24 / 24 | Breakout 4-piece era (*Peach Fest*, *Buffalo* LP, *Mousetrap*, *Goosemas VI*, 100% native 48 kHz) |
+| **Batch 2022** | 2022 | `audio/batch_2022/` | 23 | 503.1 min (8.38 hrs) | 3.63 GB | 16 / 23 | *Dripfield* era — all 4 2022 JOTY Final Four jams + Cleveland/Fillmore/Legend Valley/Chrysalis/Red Rocks/NYE |
 | **Batch 1** | 2023 | `audio/batch1/` | 17 | 383.9 min (6.40 hrs) | 2.75 GB | 13 / 17 | 2023 Jam of the Year / top-tier heaters (`goose_batch1_r16`) |
 | **Batch 2** | 2023 | `audio/batch2/` | 21 | 369.0 min (6.15 hrs) | 2.68 GB | 17 / 21 | 2023 user favorites + melodic/chordal/quiet-to-build dynamics (0 overlap with Batch 1) |
 | **Batch 2024** | 2024 | `audio/batch_2024/` | 21 | 455.7 min (7.59 hrs) | 3.46 GB | 8 / 21 | 2024 Cotter-era debut tour & Summer Tour heaters (standalone or combined) |
 | **Heldout Eval** | 2023 | `audio/heldout_eval/` | 3 | 69.5 min (1.16 hrs) | 0.50 GB | 1 / 3 | Unseen 2023 recordings reserved strictly for Gate 4 A/B ear evaluation |
 | **Total 2023 Train (B1+B2)** | **2023** | — | **38** | **752.9 min (12.55 hrs)** | **5.43 GB** | **30 / 38** | Full 38-song 2023 Ben-era corpus (0.0000% clipping) |
-| **Total All Curated Train** | **2018–2019, 2023–2024** | — | **111** | **1,977.8 min (32.96 hrs)** | **14.18 GB** | **78 / 111** | Combined multi-era corpus across 2018, 2019, 2023, and 2024 |
+| **Total All Curated Train** | **2018–2019, 2022–2024** | — | **134** | **2,480.9 min (41.35 hrs)** | **17.81 GB** | **94 / 134** | Complete 5-year multi-era corpus (stand-alone per year or combined mega-LoRA) |
 
 ---
 
@@ -84,6 +85,38 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 | 22 | White Lights | 2019-12-14 | The Mousetrap, Indianapolis, IN | 13:05 | 48 kHz / 16-bit | `2019-12-14__Goose - 2019-12-14 The Mousetrap, Indianapolis, IN - 16 White Lights.flac` |
 | 23 | Tumble | 2019-12-21 | Wall Street Theater (Goosemas VI), Norwalk, CT | 17:25 | 48 kHz / 16-bit | `2019-12-21__03. Tumble.flac` |
 | 24 | Arrow | 2019-12-21 | Wall Street Theater (Goosemas VI), Norwalk, CT | 14:48 | 48 kHz / 16-bit | `2019-12-21__13. Arrow.flac` |
+
+---
+
+## Batch 2022 (`audio/batch_2022/`)
+
+23 curated 2022 *Dripfield*-era tracks featuring all four 2022 Jam of the Year Final Four jams (`6/15 Madhuvan`, `1/30 Wysteria Lane`, `6/10 All I Need`, `2/12 Red Bird`) alongside landmark shows from Cleveland, Philadelphia, Legend Valley, Chrysalis, Red Rocks, Goosemas IX, and Cincinnati NYE (16/23 native 48 kHz, ultra-wide stereo mixes, virtually 0% clipping; excludes Nov TAB sit-ins).
+
+| # | Song | Date | Venue | Duration | Format | Filename |
+| ---: | --- | --- | --- | ---: | --- | --- |
+| 1 | Wysteria Lane | 2022-01-30 | Regency Ballroom, San Francisco, CA | 18:52 | 44.1 kHz / 16-bit | `2022-01-30__goo220130d1_04_Wysteria_Lane.flac` |
+| 2 | Red Bird | 2022-02-12 | Stage AE, Pittsburgh, PA | 23:26 | 44.1 kHz / 16-bit | `2022-02-12__goo220212d1_04_Red_Bird.flac` |
+| 3 | Tumble | 2022-03-10 | Agora Theatre, Cleveland, OH | 29:25 | 48 kHz / 16-bit | `2022-03-10__Goose - 2022-03-10 Agora Theatre, Cleveland, OH - 01 Tumble.flac` |
+| 4 | Rockdale | 2022-03-10 | Agora Theatre, Cleveland, OH | 25:11 | 48 kHz / 16-bit | `2022-03-10__Goose - 2022-03-10 Agora Theatre, Cleveland, OH - 05 Rockdale.flac` |
+| 5 | Dripfield | 2022-03-10 | Agora Theatre, Cleveland, OH | 28:32 | 48 kHz / 16-bit | `2022-03-10__Goose - 2022-03-10 Agora Theatre, Cleveland, OH - 10 Dripfield.flac` |
+| 6 | This Old Sea | 2022-03-12 | The Fillmore, Philadelphia, PA | 17:33 | 44.1 kHz / 16-bit | `2022-03-12__09 - This Old Sea.flac` |
+| 7 | Factory Fiction | 2022-03-12 | The Fillmore, Philadelphia, PA | 26:48 | 44.1 kHz / 16-bit | `2022-03-12__10 - Factory Fiction.flac` |
+| 8 | Creatures | 2022-06-10 | Legend Valley, Thornville, OH | 24:50 | 48 kHz / 16-bit | `2022-06-10__Goose - 2022-06-10 Legend Valley, Thornville, OH - 05 Creatures.flac` |
+| 9 | All I Need | 2022-06-10 | Legend Valley, Thornville, OH | 35:28 | 48 kHz / 16-bit | `2022-06-10__Goose - 2022-06-10 Legend Valley, Thornville, OH - 07 All I Need.flac` |
+| 10 | Arrow | 2022-06-11 | Legend Valley, Thornville, OH | 23:55 | 48 kHz / 16-bit | `2022-06-11__Goose - 2022-06-11 Legend Valley, Thornville, OH - 06 Arrow.flac` |
+| 11 | Animal | 2022-06-11 | Legend Valley, Thornville, OH | 22:47 | 48 kHz / 16-bit | `2022-06-11__Goose - 2022-06-11 Legend Valley, Thornville, OH - 07 Animal.flac` |
+| 12 | Madhuvan | 2022-06-15 | Red Hat Amphitheater, Raleigh, NC | 28:41 | 48 kHz / 16-bit | `2022-06-15__06 Madhuvan.flac` |
+| 13 | Earthling or Alien? | 2022-08-13 | Chrysalis, Columbia, MD | 25:04 | 44.1 kHz / 16-bit | `2022-08-13__07 - Earthling or Alien_.flac` |
+| 14 | Silver Rising | 2022-08-18 | Red Rocks Amphitheatre, Morrison, CO | 09:08 | 44.1 kHz / 16-bit | `2022-08-18__Goose - 2022-08-18 Red Rocks Amphitheater, Morrison, CO - 02 Silver Rising.flac` |
+| 15 | Elmeg The Wise | 2022-08-18 | Red Rocks Amphitheatre, Morrison, CO | 17:44 | 44.1 kHz / 16-bit | `2022-08-18__Goose - 2022-08-18 Red Rocks Amphitheater, Morrison, CO - 15 Elmeg The Wise.flac` |
+| 16 | 726 | 2022-10-01 | Pullman Yards, Atlanta, GA | 08:57 | 48 kHz / 16-bit | `2022-10-01__12 - 726.flac` |
+| 17 | Drive | 2022-12-16 | 1STBANK Center (Goosemas IX), Broomfield, CO | 17:15 | 48 kHz / 16-bit | `2022-12-16__05 - Drive.flac` |
+| 18 | Pancakes | 2022-12-16 | 1STBANK Center (Goosemas IX), Broomfield, CO | 19:11 | 48 kHz / 16-bit | `2022-12-16__08 - Pancakes.flac` |
+| 19 | Echo of a Rose | 2022-12-30 | Andrew J. Brady Center, Cincinnati, OH | 23:35 | 48 kHz / 16-bit | `2022-12-30__06 - Echo of a Rose.flac` |
+| 20 | Arcadia | 2022-12-30 | Andrew J. Brady Center, Cincinnati, OH | 23:06 | 48 kHz / 16-bit | `2022-12-30__09 - Arcadia.flac` |
+| 21 | Slow Ready | 2022-12-30 | Andrew J. Brady Center, Cincinnati, OH | 15:20 | 48 kHz / 16-bit | `2022-12-30__10 - Slow Ready.flac` |
+| 22 | Hungersite | 2022-12-31 | Andrew J. Brady Center, Cincinnati, OH | 16:30 | 48 kHz / 16-bit | `2022-12-31__03 - Hungersite.flac` |
+| 23 | The Empress of Organos | 2022-12-31 | Andrew J. Brady Center, Cincinnati, OH | 21:46 | 48 kHz / 16-bit | `2022-12-31__13 - The Empress of Organos.flac` |
 
 ---
 
