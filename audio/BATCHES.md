@@ -4,12 +4,14 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 
 ## Summary
 
-| Batch | Directory | Tracks | Total Duration | Size | Native 48 kHz | Purpose |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Batch 1** | `audio/batch1/` | 17 | 383.9 min (6.40 hrs) | 2.75 GB | 13 / 17 | 2023 Jam of the Year / top-tier heaters (`goose_batch1_r16`) |
-| **Batch 2** | `audio/batch2/` | 21 | 369.0 min (6.15 hrs) | 2.68 GB | 17 / 21 | User favorites + melodic/chordal/quiet-to-build dynamics (0 overlap with Batch 1) |
-| **Heldout Eval** | `audio/heldout_eval/` | 3 | 69.5 min (1.16 hrs) | 0.50 GB | 1 / 3 | Unseen 2023 songs reserved strictly for Gate 4 A/B ear evaluation |
-| **Combined Train (B1+B2)** | — | **38** | **752.9 min (12.55 hrs)** | **5.43 GB** | **30 / 38** | Full 38-song 2023 training corpus (0.0000% clipping across all tracks) |
+| Batch | Era / Year | Directory | Tracks | Total Duration | Size | Hi-Res (48k/96k) | Purpose |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Batch 1** | 2023 | `audio/batch1/` | 17 | 383.9 min (6.40 hrs) | 2.75 GB | 13 / 17 | 2023 Jam of the Year / top-tier heaters (`goose_batch1_r16`) |
+| **Batch 2** | 2023 | `audio/batch2/` | 21 | 369.0 min (6.15 hrs) | 2.68 GB | 17 / 21 | 2023 user favorites + melodic/chordal/quiet-to-build dynamics (0 overlap with Batch 1) |
+| **Batch 2024** | 2024 | `audio/batch_2024/` | 21 | 455.7 min (7.59 hrs) | 3.46 GB | 8 / 21 | 2024 Cotter-era debut tour & Summer Tour heaters (standalone or combined with 2023) |
+| **Heldout Eval** | 2023 | `audio/heldout_eval/` | 3 | 69.5 min (1.16 hrs) | 0.50 GB | 1 / 3 | Unseen 2023 recordings reserved strictly for Gate 4 A/B ear evaluation |
+| **Total 2023 Train (B1+B2)** | **2023** | — | **38** | **752.9 min (12.55 hrs)** | **5.43 GB** | **30 / 38** | Full 38-song 2023 Ben-era corpus (0.0000% clipping) |
+| **Total Multi-Year (2023+2024)** | **2023–2024** | — | **59** | **1,208.6 min (20.14 hrs)** | **8.89 GB** | **38 / 59** | Combined 2023 + 2024 multi-era corpus (0.0000% clipping) |
 
 ---
 
@@ -66,6 +68,36 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 | 19 | Pancakes | 2023-11-15 | BAaD, Glasgow, UK | 24:21 | 48 kHz / 16-bit | `2023-11-15__08 Pancakes.flac` |
 | 20 | Creatures | 2023-12-08 | Hampton Coliseum (Goosemas X), Hampton, VA | 21:52 | 48 kHz / 16-bit | `2023-12-08__Goose - 2023-12-08 Goosemas X, Hampton Coliseum, Hampton, VA - 07 Creatures.flac` |
 | 21 | (dawn) | 2023-12-08 | Hampton Coliseum (Goosemas X), Hampton, VA | 10:27 | 48 kHz / 16-bit | `2023-12-08__Goose - 2023-12-08 Goosemas X, Hampton Coliseum, Hampton, VA - 08 (dawn).flac` |
+
+---
+
+## Batch 2024 (`audio/batch_2024/`)
+
+21 curated 2024 Cotter-era jams from the Spring Capitol Theatre debut run and Summer 2024 tour (0.0000% clipping across all tracks; kept in a separate year folder/shard set for standalone 2024 or combined 2023+2024 training).
+
+| # | Song | Date | Venue | Duration | Format | Filename |
+| ---: | --- | --- | --- | ---: | --- | --- |
+| 1 | Eminence Front | 2024-04-07 | The Capitol Theatre, Port Chester, NY | 10:26 | 44.1 kHz / 16-bit | `2024-04-07__goo240407d2_01_Eminence_Front.flac` |
+| 2 | Into the Myst | 2024-04-08 | The Capitol Theatre, Port Chester, NY | 27:15 | 44.1 kHz / 16-bit | `2024-04-08__03. Into the Myst.flac` |
+| 3 | Rosewood Heart | 2024-04-08 | The Capitol Theatre, Port Chester, NY | 25:10 | 44.1 kHz / 16-bit | `2024-04-08__10. Rosewood Heart.flac` |
+| 4 | It Burns Within | 2024-04-09 | The Capitol Theatre, Port Chester, NY | 07:36 | 44.1 kHz / 16-bit | `2024-04-09__04. It Burns Within.flac` |
+| 5 | Borne | 2024-06-04 | The Factory, St. Louis, MO | 31:04 | 44.1 kHz / 16-bit | `2024-06-04__Goose - 2024-06-04 The Factory, St. Louis, MO - 06 Borne.flac` |
+| 6 | Madhuvan | 2024-06-08 | Fiddler's Green, Greenwood Village, CO | 34:16 | 44.1 kHz / 16-bit | `2024-06-08__Goose - 2024-06-08 Fiddler's Green, Greenwood Village, CO - 07 Madhuvan.flac` |
+| 7 | Arcadia | 2024-06-10 | Steelhouse, Omaha, NE | 22:06 | 44.1 kHz / 16-bit | `2024-06-10__Goose - 2024-06-10 Steelhouse, Omaha, NE - 13 Arcadia.flac` |
+| 8 | Fish In The Sea | 2024-06-15 | CMAC, Canandaigua, NY | 14:17 | 48 kHz / 16-bit | `2024-06-15__08 - Fish In The Sea.flac` |
+| 9 | Arrow | 2024-06-16 | Jacobs Pavilion, Cleveland, OH | 28:09 | 48 kHz / 16-bit | `2024-06-16__Goose - 2024-06-16 Jacobs Pavilion, Cleveland, OH - 09 Arrow.flac` |
+| 10 | Slow Ready | 2024-06-16 | Jacobs Pavilion, Cleveland, OH | 12:52 | 96 kHz / 16-bit | `2024-06-16__Goose - 2024-06-16 Jacobs Pavilion, Cleveland, OH - 15 Slow Ready.flac` |
+| 11 | Indian River | 2024-06-18 | Red Hat Amphitheater, Raleigh, NC | 10:25 | 44.1 kHz / 16-bit | `2024-06-18__Goose - 2024-06-18 Red Hat Amphitheater, Raleigh, NC - 05 Indian River.flac` |
+| 12 | Pancakes | 2024-06-18 | Red Hat Amphitheater, Raleigh, NC | 25:53 | 44.1 kHz / 16-bit | `2024-06-18__Goose - 2024-06-18 Red Hat Amphitheater, Raleigh, NC - 08 Pancakes.flac` |
+| 13 | Drive | 2024-06-21 | Fox Theatre, Atlanta, GA | 22:26 | 96 kHz / 16-bit | `2024-06-21__Goose - 2024-06-21 Fox Theatre, Atlanta, GA - 05 Drive.flac` |
+| 14 | Hungersite | 2024-06-21 | Fox Theatre, Atlanta, GA | 23:22 | 96 kHz / 16-bit | `2024-06-21__Goose - 2024-06-21 Fox Theatre, Atlanta, GA - 08 Hungersite.flac` |
+| 15 | Give It Time | 2024-06-21 | Fox Theatre, Atlanta, GA | 08:13 | 96 kHz / 16-bit | `2024-06-21__Goose - 2024-06-21 Fox Theatre, Atlanta, GA - 09 Give It Time.flac` |
+| 16 | Tumble | 2024-06-22 | Fox Theatre, Atlanta, GA | 28:46 | 48 kHz / 16-bit | `2024-06-22__07 - Tumble.flac` |
+| 17 | Red Bird | 2024-06-22 | Fox Theatre, Atlanta, GA | 25:45 | 48 kHz / 16-bit | `2024-06-22__09 - Red Bird.flac` |
+| 18 | Echo of a Rose | 2024-06-23 | Skyla Amphitheatre, Charlotte, NC | 27:59 | 44.1 kHz / 16-bit | `2024-06-23__Goose - 2024-06-23 Skyla Amphitheatre, Charlotte, NC - 08 Echo of a Rose.flac` |
+| 19 | Wysteria Lane | 2024-06-26 | Thompson's Point, Portland, ME | 23:53 | 44.1 kHz / 16-bit | `2024-06-26__Goose - 2024-06-26 Thompsons Point, Portland, ME - 09 Wysteria Lane.flac` |
+| 20 | In Your Eyes | 2024-06-28 | The Mann, Philadelphia, PA | 25:04 | 44.1 kHz / 16-bit | `2024-06-28__Goose - 2024-06-28 The Mann, Philadelphia, PA - 10 In Your Eyes.flac` |
+| 21 | Elmeg The Wise | 2024-06-29 | Forest Hills, Queens, NY | 20:42 | 44.1 kHz / 16-bit | `2024-06-29__Goose - 2024-06-29 Forest Hills, Queens, NY - 09 Elmeg The Wise.flac` |
 
 ---
 

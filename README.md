@@ -136,16 +136,17 @@ Then select `mrt3_goose_batch1` in **Hello A2A**, plug in your guitar, and jam.
 
 ---
 
-## Current Training Batches (2023 Goose Tour)
+## Current Training Batches (2023 & 2024 Goose Tours)
 
-All current training and evaluation batches are curated from lossless **2023** live soundboards with zero clipping and zero song overlap across splits. Full per-track tables (song, date, venue, duration, sample rate) live in [`audio/BATCHES.md`](audio/BATCHES.md):
+All current training and evaluation batches are curated from lossless live soundboards with zero clipping and kept distinct by tour year so you can train standalone era models (**2023** or **2024**) or combine shard directories for a multi-year model without re-demixing. Full per-track tables (song, date, venue, duration, sample rate) live in [`audio/BATCHES.md`](audio/BATCHES.md):
 
 | Batch | Era / Year | Tracks | Raw Duration | Focus | Full Tracklist |
 | --- | --- | ---: | ---: | --- | --- |
 | **Batch 1** | 2023 | 17 | 6.40 hrs | Top-tier / Jam of the Year bracket heaters (`strict_clean_guitar` QA: 86 slices / 173.6 min, 84 green, 2 yellow, 0 red) | [Batch 1 table](audio/BATCHES.md#batch-1-audiobatch1) |
-| **Batch 2** | 2023 | 21 | 6.15 hrs | Melodic, chordal, and quiet-to-build dynamics + core fan-favorite jam vehicles | [Batch 2 table](audio/BATCHES.md#batch-2-audiobatch2) |
-| **Heldout Eval** | 2023 | 3 | 1.16 hrs | Unseen songs (`Tumble`, `Red Bird`, `Dripfield`) strictly excluded from training for Gate 4 ear eval | [Heldout Eval table](audio/BATCHES.md#heldout-eval-audioheldout_eval) |
-| **Combined Train (B1 + B2)** | **2023** | **38** | **12.55 hrs** | **~5.5–6 hrs clean vocal-free slices → ~28–30 hrs pitch-augmented across 7 A2A roles** | [Summary](audio/BATCHES.md#summary) |
+| **Batch 2** | 2023 | 21 | 6.15 hrs | Melodic, chordal, and quiet-to-build dynamics + core fan-favorite jam vehicles (0 overlap with Batch 1) | [Batch 2 table](audio/BATCHES.md#batch-2-audiobatch2) |
+| **Batch 2024** | 2024 | 21 | 7.59 hrs | Spring Capitol Theatre debut & Summer 2024 Cotter-era jams (`Tumble`, `Red Bird`, `Madhuvan`, `Borne`, `Elmeg`, `Give It Time`, etc.) | [Batch 2024 table](audio/BATCHES.md#batch-2024-audiobatch_2024) |
+| **Heldout Eval** | 2023 | 3 | 1.16 hrs | Unseen 2023 recordings (`Tumble`, `Red Bird`, `Dripfield`) strictly excluded from training for Gate 4 ear eval | [Heldout Eval table](audio/BATCHES.md#heldout-eval-audioheldout_eval) |
+| **Combined Train (2023 + 2024)** | **2023–2024** | **59** | **20.14 hrs** | **~9+ hrs clean vocal-free slices → ~45+ hrs pitch-augmented across 7 A2A roles** | [Summary](audio/BATCHES.md#summary) |
 
 ---
 
