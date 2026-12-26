@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -91,6 +92,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path or name of rubberband CLI executable (default: rubberband).",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, os.cpu_count() or 1),
+        help=(
+            "Parallel Rubber Band subprocess workers per slice "
+            "(default: min(8, cpu_count); up to 16 saturates all 4 shifts x 4 stems)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate 48 kHz parity and print planned augmentations without running Rubber Band.",
@@ -132,6 +142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg=cfg,
         qa_manifest_path=args.qa_manifest,
         audit_decisions_path=args.audit_decisions,
+        workers=args.workers,
         dry_run=args.dry_run,
         overwrite=args.overwrite,
     )

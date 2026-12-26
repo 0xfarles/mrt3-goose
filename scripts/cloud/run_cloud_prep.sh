@@ -31,6 +31,10 @@ SKIP_DEMIX=0
 SKIP_QA=0
 SKIP_AUGMENT=0
 SKIP_TOKENIZE=0
+AUG_WORKERS="$(nproc 2>/dev/null || echo 8)"
+if [[ "$AUG_WORKERS" -gt 16 ]]; then
+  AUG_WORKERS=16
+fi
 DRY_RUN_FLAG=""
 
 while [[ $# -gt 0 ]]; do
@@ -48,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --skip-qa) SKIP_QA=1; shift ;;
     --skip-augment) SKIP_AUGMENT=1; shift ;;
     --skip-tokenize) SKIP_TOKENIZE=1; shift ;;
+    --workers) AUG_WORKERS="$2"; shift 2 ;;
     --dry-run) DRY_RUN_FLAG="--dry-run"; shift ;;
     -h|--help)
       echo "Usage: run_cloud_prep.sh [--profile standard|strict|strict_clean_guitar] [--stop-after-qa] [--skip-demix] [--skip-qa] [--skip-augment] [--skip-tokenize] [--audit-decisions FILE] [--dry-run]"
@@ -94,10 +99,11 @@ if [[ "$STOP_AFTER_QA" -eq 1 ]]; then
 fi
 
 if [[ "$SKIP_AUGMENT" -eq 0 ]]; then
-  echo "==> [3/4] Running locked ±1, ±2 semitone Rubber Band pitch augmentation..."
+  echo "==> [3/4] Running locked ±1, ±2 semitone Rubber Band pitch augmentation (workers=${AUG_WORKERS})..."
   uv run mrt3-augment "${QA_DIR}/slices" \
     --qa-manifest "${QA_DIR}/qa_manifest.json" \
     "${DEC_ARGS[@]}" \
+    --workers "${AUG_WORKERS}" \
     --out-dir "${AUG_DIR}" \
     ${DRY_RUN_FLAG}
 fi

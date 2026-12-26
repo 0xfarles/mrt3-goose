@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -176,6 +177,7 @@ def shift_slice_stems(
     shift_drums: bool = True,
     max_parity_delta_samples: int = 256,
     output_subtype: str = "PCM_24",
+    workers: int = 1,
     dry_run: bool = False,
     overwrite: bool = False,
     slice_id: str | None = None,
@@ -202,11 +204,14 @@ def shift_slice_stems(
             f"Input slice '{resolved_slice_id}' failed 48 kHz stereo parity check: {reason}"
         )
 
-    duration_sec = orig_samples / float(TARGET_SAMPLE_RATE)
-    records: list[AugmentRecord] = []
-    loaded_stems: dict[str, np.ndarray] | None = None
+    if workers <= 0:
+        raise ValueError(f"workers must be >= 1, got {workers}.")
 
-    for raw_st in semitones:
+    duration_sec = orig_samples / float(TARGET_SAMPLE_RATE)
+    records_by_idx: dict[int, AugmentRecord] = {}
+    pending_shifts: list[tuple[int, float, str, Path, dict[str, Path]]] = []
+
+    for idx, raw_st in enumerate(semitones):
         st = float(raw_st)
         tag = format_semitone_tag(st)
         aug_slice_id = f"{resolved_slice_id}__{tag}"
@@ -224,22 +229,20 @@ def shift_slice_stems(
                     duration_sec,
                     orig_samples,
                 )
-                records.append(
-                    AugmentRecord(
-                        slice_id=aug_slice_id,
-                        parent_slice_id=resolved_slice_id,
-                        track_id=resolved_track_id,
-                        pitch_shift_semitones=st,
-                        out_dir=str(aug_dir),
-                        status="skipped",
-                        energy_state=energy_state,
-                        bucket=bucket,
-                        audit_decision=audit_decision,
-                        num_samples=orig_samples,
-                        duration_sec=round(duration_sec, 3),
-                        max_raw_delta_samples=0,
-                        elapsed_sec=0.0,
-                    )
+                records_by_idx[idx] = AugmentRecord(
+                    slice_id=aug_slice_id,
+                    parent_slice_id=resolved_slice_id,
+                    track_id=resolved_track_id,
+                    pitch_shift_semitones=st,
+                    out_dir=str(aug_dir),
+                    status="skipped",
+                    energy_state=energy_state,
+                    bucket=bucket,
+                    audit_decision=audit_decision,
+                    num_samples=orig_samples,
+                    duration_sec=round(duration_sec, 3),
+                    max_raw_delta_samples=0,
+                    elapsed_sec=0.0,
                 )
                 continue
 
@@ -252,92 +255,109 @@ def shift_slice_stems(
                 duration_sec,
                 aug_dir,
             )
-            records.append(
-                AugmentRecord(
-                    slice_id=aug_slice_id,
-                    parent_slice_id=resolved_slice_id,
-                    track_id=resolved_track_id,
-                    pitch_shift_semitones=st,
-                    out_dir=str(aug_dir),
-                    status="dry_run",
-                    energy_state=energy_state,
-                    bucket=bucket,
-                    audit_decision=audit_decision,
-                    num_samples=orig_samples,
-                    duration_sec=round(duration_sec, 3),
-                    max_raw_delta_samples=0,
-                    elapsed_sec=0.0,
-                )
+            records_by_idx[idx] = AugmentRecord(
+                slice_id=aug_slice_id,
+                parent_slice_id=resolved_slice_id,
+                track_id=resolved_track_id,
+                pitch_shift_semitones=st,
+                out_dir=str(aug_dir),
+                status="dry_run",
+                energy_state=energy_state,
+                bucket=bucket,
+                audit_decision=audit_decision,
+                num_samples=orig_samples,
+                duration_sec=round(duration_sec, 3),
+                max_raw_delta_samples=0,
+                elapsed_sec=0.0,
             )
             continue
 
+        pending_shifts.append((idx, st, aug_slice_id, aug_dir, aug_stem_paths))
+
+    if pending_shifts:
         if shifter is None:
             raise ValueError("A PitchShifterProtocol backend is required when dry_run=False.")
 
-        if loaded_stems is None:
-            loaded_stems = {name: read_strict_48k_stereo(p) for name, p in stem_paths.items()}
-            for name, arr in loaded_stems.items():
-                assert arr.shape == (orig_samples, TARGET_CHANNELS), (
-                    f"Slice '{resolved_slice_id}' stem '{name}' shape mismatch: "
-                    f"{arr.shape} != ({orig_samples}, {TARGET_CHANNELS})"
-                )
-
-        t0 = time.perf_counter()
-        shifted_raw: dict[str, np.ndarray] = {}
-        max_raw_delta = 0
-        for name in REQUIRED_SLICE_STEMS:
-            if name == "drums" and not shift_drums:
-                out_arr = loaded_stems[name].copy()
-            else:
-                out_arr = shifter.shift(
-                    loaded_stems[name],
-                    semitones=st,
-                    sample_rate=TARGET_SAMPLE_RATE,
-                )
-            assert out_arr.ndim == 2 and out_arr.shape[1] == TARGET_CHANNELS, (
-                f"Shifted stem '{name}' is not 2-channel stereo: {out_arr.shape}"
+        loaded_stems = {name: read_strict_48k_stereo(p) for name, p in stem_paths.items()}
+        for name, arr in loaded_stems.items():
+            assert arr.shape == (orig_samples, TARGET_CHANNELS), (
+                f"Slice '{resolved_slice_id}' stem '{name}' shape mismatch: "
+                f"{arr.shape} != ({orig_samples}, {TARGET_CHANNELS})"
             )
-            delta = abs(int(out_arr.shape[0]) - orig_samples)
-            if delta > max_raw_delta:
-                max_raw_delta = delta
-            shifted_raw[name] = out_arr
 
-        # Strict sample-count parity across all 4 stems locked to orig_samples
-        aligned = enforce_sample_parity(
-            shifted_raw,
-            target_samples=orig_samples,
-            max_delta_samples=max_parity_delta_samples,
-        )
-
-        aug_dir.mkdir(parents=True, exist_ok=True)
-        for name, arr in aligned.items():
-            write_pcm_48k(
-                aug_stem_paths[name],
-                arr,
+        def _shift_one_stem(stem_name: str, semitone_val: float) -> np.ndarray:
+            if stem_name == "drums" and not shift_drums:
+                return loaded_stems[stem_name].copy()
+            out_arr = shifter.shift(
+                loaded_stems[stem_name],
+                semitones=semitone_val,
                 sample_rate=TARGET_SAMPLE_RATE,
-                subtype=output_subtype,
+            )
+            assert out_arr.ndim == 2 and out_arr.shape[1] == TARGET_CHANNELS, (
+                f"Shifted stem '{stem_name}' is not 2-channel stereo: {out_arr.shape}"
+            )
+            return out_arr
+
+        # Run all pending (semitone, stem) Rubber Band subprocesses in parallel when workers > 1
+        # while holding only one slice in RAM at a time.
+        t_batch_start = time.perf_counter()
+        raw_results: dict[tuple[int, str], np.ndarray] = {}
+        if workers == 1:
+            for idx, st, _, _, _ in pending_shifts:
+                for name in REQUIRED_SLICE_STEMS:
+                    raw_results[(idx, name)] = _shift_one_stem(name, st)
+        else:
+            max_w = min(workers, len(pending_shifts) * len(REQUIRED_SLICE_STEMS))
+            with ThreadPoolExecutor(max_workers=max_w) as pool:
+                future_map = {
+                    pool.submit(_shift_one_stem, name, st): (idx, name)
+                    for idx, st, _, _, _ in pending_shifts
+                    for name in REQUIRED_SLICE_STEMS
+                }
+                for fut, key in future_map.items():
+                    raw_results[key] = fut.result()
+
+        batch_elapsed = time.perf_counter() - t_batch_start
+        per_shift_elapsed = batch_elapsed / max(len(pending_shifts), 1)
+
+        for idx, st, aug_slice_id, aug_dir, aug_stem_paths in pending_shifts:
+            shifted_raw = {name: raw_results[(idx, name)] for name in REQUIRED_SLICE_STEMS}
+            max_raw_delta = max(
+                abs(int(arr.shape[0]) - orig_samples) for arr in shifted_raw.values()
+            )
+            aligned = enforce_sample_parity(
+                shifted_raw,
+                target_samples=orig_samples,
+                max_delta_samples=max_parity_delta_samples,
             )
 
-        # Post-write disk parity assertion
-        post_ok, post_frames, post_reason = verify_stems_on_disk(
-            aug_stem_paths, expected_sr=TARGET_SAMPLE_RATE
-        )
-        assert post_ok and post_frames == orig_samples, (
-            f"Post-write parity failure for {aug_slice_id}: {post_reason} "
-            f"(frames={post_frames}, expected={orig_samples})"
-        )
+            aug_dir.mkdir(parents=True, exist_ok=True)
+            for name, arr in aligned.items():
+                write_pcm_48k(
+                    aug_stem_paths[name],
+                    arr,
+                    sample_rate=TARGET_SAMPLE_RATE,
+                    subtype=output_subtype,
+                )
 
-        elapsed = time.perf_counter() - t0
-        logger.info(
-            "AUGMENTED %s (%+g st, %.1fs, max_raw_delta=%d samples) in %.2fs",
-            aug_slice_id,
-            st,
-            duration_sec,
-            max_raw_delta,
-            elapsed,
-        )
-        records.append(
-            AugmentRecord(
+            post_ok, post_frames, post_reason = verify_stems_on_disk(
+                aug_stem_paths, expected_sr=TARGET_SAMPLE_RATE
+            )
+            assert post_ok and post_frames == orig_samples, (
+                f"Post-write parity failure for {aug_slice_id}: {post_reason} "
+                f"(frames={post_frames}, expected={orig_samples})"
+            )
+
+            logger.info(
+                "AUGMENTED %s (%+g st, %.1fs, max_raw_delta=%d samples, workers=%d) in %.2fs",
+                aug_slice_id,
+                st,
+                duration_sec,
+                max_raw_delta,
+                workers,
+                per_shift_elapsed,
+            )
+            records_by_idx[idx] = AugmentRecord(
                 slice_id=aug_slice_id,
                 parent_slice_id=resolved_slice_id,
                 track_id=resolved_track_id,
@@ -350,11 +370,10 @@ def shift_slice_stems(
                 num_samples=orig_samples,
                 duration_sec=round(duration_sec, 3),
                 max_raw_delta_samples=max_raw_delta,
-                elapsed_sec=round(elapsed, 3),
+                elapsed_sec=round(per_shift_elapsed, 3),
             )
-        )
 
-    return records
+    return [records_by_idx[i] for i in range(len(semitones))]
 
 
 def augment_slices(
@@ -365,6 +384,7 @@ def augment_slices(
     shifter: PitchShifterProtocol | None = None,
     qa_manifest_path: Path | None = None,
     audit_decisions_path: Path | None = None,
+    workers: int = 1,
     dry_run: bool = False,
     overwrite: bool = False,
 ) -> tuple[list[AugmentRecord], Path | None]:
@@ -415,6 +435,7 @@ def augment_slices(
             shift_drums=cfg.shift_drums,
             max_parity_delta_samples=cfg.max_parity_delta_samples,
             output_subtype=cfg.output_subtype,
+            workers=workers,
             dry_run=dry_run,
             overwrite=overwrite,
             slice_id=cand.slice_id,

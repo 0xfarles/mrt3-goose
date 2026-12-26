@@ -213,3 +213,29 @@ def test_rubberband_shifter_command_locks_time_ratio_and_reports_missing_binary(
         "in.wav",
         "out.wav",
     ]
+
+
+def test_parallel_workers_preserves_order_and_exact_sample_parity(tmp_path: Path) -> None:
+    """Multi-threaded workers=8 matches sequential parity and deterministic record order."""
+    slice_dir = tmp_path / "show2_trackZ__s001"
+    orig_samples = TARGET_SAMPLE_RATE
+    _write_slice(slice_dir, orig_samples, seed=99)
+
+    shifter = _MockPitchShifter(delta_cycle=(0, 4, -3, 6))
+    recs = shift_slice_stems(
+        slice_dir,
+        tmp_path / "out_parallel",
+        semitones=(-2.0, -1.0, 1.0, 2.0),
+        shifter=shifter,
+        workers=8,
+    )
+    assert [r.pitch_shift_semitones for r in recs] == [-2.0, -1.0, 1.0, 2.0]
+    assert len(shifter.calls) == 16
+    for rec in recs:
+        aug_dir = Path(rec.out_dir)
+        ok, n_frames, reason = verify_stems_on_disk(
+            {s: aug_dir / f"{s}.wav" for s in REQUIRED_SLICE_STEMS},
+            expected_sr=TARGET_SAMPLE_RATE,
+        )
+        assert ok, f"Parallel parity failed: {reason}"
+        assert n_frames == orig_samples
