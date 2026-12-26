@@ -84,3 +84,5 @@ def test_qa_end_to_end_extracts_exact_5s_clips_and_self_contained_html(tmp_path:
     embedded = json.loads(match.group(1))
     assert embedded["slices"][0]["slice_id"] == rep.slice_id
     assert embedded["slices"][0]["other_clip"] == f"clips/{rep.slice_id}_other.wav"
+    assert "reverse_stft_coherence" in embedded["slices"][0]
+    assert embedded["slices"][0]["bleed_direction"] in ("guitar->other", "other->guitar")

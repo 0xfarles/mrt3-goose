@@ -693,6 +693,7 @@ def compare_parallel_vs_streaming(
     lora_params: Mapping[str, LoRAPair] | None = None,
     lora_cfg: LoRAConfig | None = None,
     atol: float = 1e-4,
+    temporal_rtol: float = 1e-6,
     window_block_size: int = 50,
     rng_key: jax.Array | None = None,
 ) -> ParityReport:
@@ -714,10 +715,9 @@ def compare_parallel_vs_streaming(
         rng_key=rng_key,
     )
 
-    t_diff = np.abs(
-        np.asarray(jax.device_get(par.temporal_outputs), dtype=np.float32)
-        - np.asarray(jax.device_get(ref.temporal_outputs), dtype=np.float32)
-    )
+    par_t = np.asarray(jax.device_get(par.temporal_outputs), dtype=np.float32)
+    ref_t = np.asarray(jax.device_get(ref.temporal_outputs), dtype=np.float32)
+    t_diff = np.abs(par_t - ref_t)
     l_diff = np.abs(
         np.asarray(jax.device_get(par.depth_logits), dtype=np.float32)
         - np.asarray(jax.device_get(ref.depth_logits), dtype=np.float32)
@@ -735,10 +735,14 @@ def compare_parallel_vs_streaming(
         end = min(num_frames, start + window_block_size)
         block_maxes.append(float(np.max(l_diff[:, start:end, :, :])))
 
+    # Unnormalized 2.3B residual stream activations can reach ~10^3 where 1 fp32 ULP is ~1.2e-4,
+    # so temporal_outputs uses combined (atol + temporal_rtol * |ref|) while depth_logits stays
+    # strictly bounded by absolute `atol`.
+    temporal_ok = bool(np.all(t_diff <= (atol + temporal_rtol * np.abs(ref_t))))
     passed = (
         np.isfinite(t_max)
         and np.isfinite(l_max)
-        and t_max <= atol
+        and temporal_ok
         and l_max <= atol
     )
     return ParityReport(

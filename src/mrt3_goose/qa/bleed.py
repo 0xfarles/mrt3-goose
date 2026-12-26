@@ -40,6 +40,10 @@ class BleedReport:
     guitar_median_active_dbfs: float
     leakage_to_guitar_db: float
     guitar_active_ratio: float
+    reverse_stft_coherence: float
+    reverse_silent_leakage_dbfs: float
+    other_active_ratio: float
+    bleed_direction: str  # "guitar->other" | "other->guitar"
     worst_5s_start_sec: float
     worst_5s_end_sec: float
     worst_5s_coherence: float
@@ -123,21 +127,29 @@ def classify_bucket(
     stft_coherence: float,
     silent_leakage_dbfs: float,
     buckets: BleedBucketsConfig,
+    *,
+    reverse_stft_coherence: float = 0.0,
 ) -> str:
     """Bucket slice into green (auto-keep), yellow (review), or red (auto-drop).
 
-    High silent_leakage_dbfs alone (with low spectral coherence) often means continuous
-    organ/synth chords without rests during a peak, so it routes to `yellow` (ear-check)
-    rather than auto-dropping as `red`.
+    Checks BOTH guitar->other bleed and reverse other->guitar bleed (keys/clav/organ
+    leaking into the guitar input stem). High silent_leakage_dbfs alone (with low
+    spectral coherence) often means continuous organ/synth chords without rests during
+    a peak, so it routes to `yellow` (ear-check) rather than auto-dropping as `red`.
     """
-    if stft_coherence >= buckets.red_min_coherence or (
-        silent_leakage_dbfs >= buckets.red_min_leakage_dbfs
-        and stft_coherence >= buckets.green_max_coherence
+    if (
+        stft_coherence >= buckets.red_min_coherence
+        or (
+            silent_leakage_dbfs >= buckets.red_min_leakage_dbfs
+            and stft_coherence >= buckets.green_max_coherence
+        )
+        or reverse_stft_coherence >= buckets.red_min_reverse_coherence
     ):
         return "red"
     if (
         stft_coherence <= buckets.green_max_coherence
         and silent_leakage_dbfs <= buckets.green_max_leakage_dbfs
+        and reverse_stft_coherence <= buckets.green_max_reverse_coherence
     ):
         return "green"
     return "yellow"
@@ -147,12 +159,18 @@ def _composite_bleed_score(
     coherence: float,
     leakage_dbfs: float,
     buckets: BleedBucketsConfig,
-) -> float:
-    """Normalized composite score used for worst-first sorting and worst-5s localization."""
+    *,
+    reverse_coherence: float = 0.0,
+) -> tuple[float, str]:
+    """Bidirectional composite bleed score and dominant direction for ranking/worst-5s."""
     coh_norm = max(0.0, coherence / max(buckets.red_min_coherence, 1e-6))
     leak_span = max(buckets.red_min_leakage_dbfs - buckets.green_max_leakage_dbfs, 1.0)
     leak_norm = max(0.0, (leakage_dbfs - buckets.green_max_leakage_dbfs) / leak_span)
-    return float(0.60 * coh_norm + 0.40 * leak_norm)
+    fwd_score = float(0.60 * coh_norm + 0.40 * leak_norm)
+    rev_score = float(max(0.0, reverse_coherence / max(buckets.red_min_reverse_coherence, 1e-6)))
+    if rev_score > fwd_score:
+        return rev_score, "other->guitar"
+    return fwd_score, "guitar->other"
 
 
 def score_slice_bleed(
@@ -229,8 +247,15 @@ def score_slice_bleed(
         guitar_active_dbfs=cfg.guitar_active_dbfs,
         quantile=cfg.silent_region_quantile,
     )
+    rev_coherence = _compute_band_coherence(o_band, g_band, eps=eps)
+    rev_silent_leak_db, _, _, other_active_ratio = _compute_silent_leakage(
+        o_db,
+        g_db,
+        guitar_active_dbfs=cfg.other_active_dbfs,
+        quantile=cfg.silent_region_quantile,
+    )
 
-    # Locate the single worst 5-second bleed window inside this slice
+    # Locate the single worst 5-second bleed window across BOTH directions inside this slice
     hop_sec = cfg.hop_length / float(sample_rate)
     win_frames = max(1, int(round(cfg.worst_window_sec / hop_sec)))
     step_frames = max(1, int(round(cfg.worst_window_hop_sec / hop_sec)))
@@ -238,12 +263,14 @@ def score_slice_bleed(
 
     best_start_sec = 0.0
     best_end_sec = min(cfg.worst_window_sec, slice_dur_sec)
-    best_coh = coherence
+    best_coh = max(coherence, rev_coherence)
     best_leak_db = silent_leak_db
     best_score = -1.0
 
     if n_frames <= win_frames:
-        best_score = _composite_bleed_score(coherence, silent_leak_db, cfg.buckets)
+        best_score, _ = _composite_bleed_score(
+            coherence, silent_leak_db, cfg.buckets, reverse_coherence=rev_coherence
+        )
     else:
         max_start_frame = n_frames - win_frames
         candidates = list(range(0, max_start_frame + 1, step_frames))
@@ -257,28 +284,50 @@ def score_slice_bleed(
                 o_band[:, :, f0:f1],
                 eps=eps,
             )
+            w_rev_coh = _compute_band_coherence(
+                o_band[:, :, f0:f1],
+                g_band[:, :, f0:f1],
+                eps=eps,
+            )
             w_leak, _, _, w_active = _compute_silent_leakage(
                 g_db[f0:f1],
                 o_db[f0:f1],
                 guitar_active_dbfs=cfg.guitar_active_dbfs,
                 quantile=cfg.silent_region_quantile,
             )
-            w_score = _composite_bleed_score(w_coh, w_leak, cfg.buckets)
-            # Slightly prefer windows where guitar is actually active
-            if w_active == 0.0:
+            w_rev_leak, _, _, w_other_active = _compute_silent_leakage(
+                o_db[f0:f1],
+                g_db[f0:f1],
+                guitar_active_dbfs=cfg.other_active_dbfs,
+                quantile=cfg.silent_region_quantile,
+            )
+            w_score, w_dir = _composite_bleed_score(
+                w_coh, w_leak, cfg.buckets, reverse_coherence=w_rev_coh
+            )
+            # Slightly prefer windows where the source stem is actually active
+            if w_dir == "guitar->other" and w_active == 0.0:
                 w_score *= 0.25
+            elif w_dir == "other->guitar" and w_other_active == 0.0:
+                w_score *= 0.5
             if w_score > best_score:
                 best_score = w_score
-                best_coh = w_coh
-                best_leak_db = w_leak
+                best_coh = w_rev_coh if w_dir == "other->guitar" else w_coh
+                best_leak_db = w_rev_leak if w_dir == "other->guitar" else w_leak
                 best_start_sec = min(
                     f0 * hop_sec,
                     max(0.0, slice_dur_sec - cfg.worst_window_sec),
                 )
                 best_end_sec = min(best_start_sec + cfg.worst_window_sec, slice_dur_sec)
 
-    composite = _composite_bleed_score(coherence, silent_leak_db, cfg.buckets)
-    bucket = classify_bucket(coherence, silent_leak_db, cfg.buckets)
+    composite, bleed_direction = _composite_bleed_score(
+        coherence, silent_leak_db, cfg.buckets, reverse_coherence=rev_coherence
+    )
+    bucket = classify_bucket(
+        coherence,
+        silent_leak_db,
+        cfg.buckets,
+        reverse_stft_coherence=rev_coherence,
+    )
 
     return BleedReport(
         slice_id=segment.slice_id,
@@ -296,6 +345,10 @@ def score_slice_bleed(
         guitar_median_active_dbfs=round(g_med_db, 2),
         leakage_to_guitar_db=round(leak_to_g_db, 2),
         guitar_active_ratio=round(active_ratio, 4),
+        reverse_stft_coherence=round(rev_coherence, 4),
+        reverse_silent_leakage_dbfs=round(rev_silent_leak_db, 2),
+        other_active_ratio=round(other_active_ratio, 4),
+        bleed_direction=bleed_direction,
         worst_5s_start_sec=round(best_start_sec, 3),
         worst_5s_end_sec=round(best_end_sec, 3),
         worst_5s_coherence=round(best_coh, 4),

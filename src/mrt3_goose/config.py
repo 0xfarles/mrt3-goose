@@ -181,11 +181,19 @@ class BleedBucketsConfig:
     green_max_leakage_dbfs: float = -42.0
     red_min_coherence: float = 0.48
     red_min_leakage_dbfs: float = -30.0
+    green_max_reverse_coherence: float = 0.15
+    red_min_reverse_coherence: float = 0.35
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.green_max_coherence < self.red_min_coherence <= 1.0):
             raise ValueError(
                 "Expected 0 <= green_max_coherence < red_min_coherence <= 1.0."
+            )
+        if not (
+            0.0 <= self.green_max_reverse_coherence < self.red_min_reverse_coherence <= 1.0
+        ):
+            raise ValueError(
+                "Expected 0 <= green_max_reverse_coherence < red_min_reverse_coherence <= 1.0."
             )
         if self.green_max_leakage_dbfs >= self.red_min_leakage_dbfs:
             raise ValueError("Expected green_max_leakage_dbfs < red_min_leakage_dbfs.")
@@ -198,6 +206,7 @@ class BleedConfig:
     freq_min_hz: float = 300.0
     freq_max_hz: float = 4000.0
     guitar_active_dbfs: float = -20.0
+    other_active_dbfs: float = -25.0
     silent_region_quantile: float = 0.15
     noise_floor_dbfs: float = -75.0
     worst_window_sec: float = 5.0

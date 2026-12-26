@@ -252,7 +252,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <th>Slice ID</th>
       <th>Bucket</th>
       <th>Energy</th>
-      <th>Coherence</th>
+      <th>Dir</th>
+      <th>g&rarr;o Coh</th>
+      <th>o&rarr;g Coh</th>
       <th>Leakage dBFS</th>
       <th>Worst 5s</th>
       <th>Slice Dur</th>
@@ -338,11 +340,17 @@ function selectSlice(sliceId, autoplay = false) {
   scrubber.value = 0;
   document.getElementById("timeCur").textContent = "0.00s";
 
+  const revCoh = typeof s.reverse_stft_coherence === "number" ? s.reverse_stft_coherence : 0;
+  const bleedDir = s.bleed_direction || "guitar->other";
+  soloMode = (bleedDir === "other->guitar") ? "guitar" : "other";
+  applySoloState();
+
   document.getElementById("curTitle").textContent = s.slice_id;
   document.getElementById("curBucket").innerHTML = `<span class="pill ${s.bucket}">${s.bucket}</span>`;
-  document.getElementById("curEnergy").textContent = `[${s.energy_state}]`;
+  document.getElementById("curEnergy").textContent = `[${s.energy_state} | ${bleedDir}]`;
   document.getElementById("curMetrics").innerHTML = `
-    <span>STFT Coherence (300Hz-4kHz): <strong>${s.stft_coherence.toFixed(4)}</strong> (worst 5s: ${s.worst_5s_coherence.toFixed(4)})</span>
+    <span>g&rarr;o Coherence: <strong>${s.stft_coherence.toFixed(4)}</strong></span>
+    <span>o&rarr;g Coherence (keys in guitar): <strong>${revCoh.toFixed(4)}</strong> (worst 5s: ${s.worst_5s_coherence.toFixed(4)})</span>
     <span>Silent Leakage RMS: <strong>${s.silent_leakage_dbfs.toFixed(1)} dBFS</strong> (rel guitar: ${s.leakage_to_guitar_db.toFixed(1)} dB)</span>
     <span>Window: <strong>${s.worst_5s_start_sec.toFixed(1)}s - ${s.worst_5s_end_sec.toFixed(1)}s</strong> (track ${s.start_sec.toFixed(1)}s - ${s.end_sec.toFixed(1)}s)</span>
   `;
@@ -452,12 +460,16 @@ function renderTable() {
     const dec = decisions[s.slice_id]?.decision || "pending";
     const decLabel = dec === "rerun_stricter" ? "re-run" : dec;
     const sel = s.slice_id === selectedSliceId ? "selected" : "";
+    const revCoh = typeof s.reverse_stft_coherence === "number" ? s.reverse_stft_coherence : 0;
+    const dirTag = (s.bleed_direction === "other->guitar") ? "o→g" : "g→o";
     return `<tr class="${sel}" data-id="${s.slice_id}">
       <td>${i + 1}</td>
       <td class="mono">${s.slice_id}</td>
       <td><span class="pill ${s.bucket}">${s.bucket}</span></td>
       <td>${s.energy_state}</td>
+      <td class="mono">${dirTag}</td>
       <td class="mono">${s.stft_coherence.toFixed(4)}</td>
+      <td class="mono">${revCoh.toFixed(4)}</td>
       <td class="mono">${s.silent_leakage_dbfs.toFixed(1)}</td>
       <td class="mono">${s.worst_5s_start_sec.toFixed(1)}s-${s.worst_5s_end_sec.toFixed(1)}s</td>
       <td class="mono">${s.duration_sec.toFixed(1)}s</td>

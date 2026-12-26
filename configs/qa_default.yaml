@@ -17,7 +17,8 @@ bleed:
   freq_min_hz: 300.0
   freq_max_hz: 4000.0
   guitar_active_dbfs: -20.0
-  silent_region_quantile: 0.15  # lower-tail other RMS while guitar > -20 dBFS
+  other_active_dbfs: -25.0      # keys sit ~5-8 dB quieter than lead guitar in live SBD mixes
+  silent_region_quantile: 0.15  # lower-tail leakage RMS while source stem is active
   noise_floor_dbfs: -75.0
   worst_window_sec: 5.0
   worst_window_hop_sec: 0.5
@@ -26,3 +27,5 @@ bleed:
     green_max_leakage_dbfs: -42.0
     red_min_coherence: 0.48
     red_min_leakage_dbfs: -30.0
+    green_max_reverse_coherence: 0.15  # catches clav/Rhodes/organ leaking into guitar.wav
+    red_min_reverse_coherence: 0.35

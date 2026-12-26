@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # SSH + rsync workflow for Vast.ai / RunPod Linux CUDA boxes.
 #
-# Keeps raw WAV/FLAC stems off the wire:
-#   - `push` syncs repo code, configs, and compact data/shards/ (~2.4 MB..115 MB).
-#   - `pull` fetches ONLY compact LoRA adapters (lora_*.safetensors, ~23-45 MB each)
-#     and training logs (metrics.jsonl, train_state.json) into local data/checkpoints/.
+# Subcommands:
+#   push           Sync repo code, configs, and compact data/shards/ to cloud GPU.
+#   pull           Fetch ONLY compact LoRA adapters (lora_*.safetensors) + logs into data/checkpoints/.
+#   push-audio     Upload lossless show FLACs/WAVs to remote data/raw_flac/ for cloud demixing.
+#   pull-audit     Fetch ONLY the tiny worst-5s HTML bleed audit + qa_manifest.{json,csv} to Mac.
+#   push-decisions Upload local audit_decisions.json back to remote data/qa/audit_decisions.json.
+#   pull-shards    Fetch compact pre-tokenized .npz shards + shards_manifest.json back to Mac.
 #
 # Usage:
-#   scripts/cloud/vast_sync.sh push root@ssh4.vast.ai 12345 [--remote-dir /workspace/mrt3-goose] [--dry-run]
-#   scripts/cloud/vast_sync.sh pull root@ssh4.vast.ai 12345 [run_name] [--remote-dir /workspace/mrt3-goose] [--dry-run]
+#   scripts/cloud/vast_sync.sh push <user@host> <port> [--remote-dir DIR] [--dry-run]
+#   scripts/cloud/vast_sync.sh pull <user@host> <port> [run_name] [--remote-dir DIR] [--dry-run]
+#   scripts/cloud/vast_sync.sh push-audio <user@host> <port> <local_audio_dir> [--remote-dir DIR] [--dry-run]
+#   scripts/cloud/vast_sync.sh pull-audit <user@host> <port> [--remote-dir DIR] [--dry-run]
+#   scripts/cloud/vast_sync.sh push-decisions <user@host> <port> [decisions_json] [--remote-dir DIR] [--dry-run]
+#   scripts/cloud/vast_sync.sh pull-shards <user@host> <port> [--remote-dir DIR] [--dry-run]
 
 set -euo pipefail
 
@@ -20,11 +27,10 @@ usage() {
 Usage:
   vast_sync.sh push <user@host> <port> [--remote-dir DIR] [--dry-run]
   vast_sync.sh pull <user@host> <port> [run_name] [--remote-dir DIR] [--dry-run]
-
-Examples:
-  scripts/cloud/vast_sync.sh push root@ssh5.vast.ai 24182
-  scripts/cloud/vast_sync.sh pull root@ssh5.vast.ai 24182 gate3_so_ready
-  scripts/cloud/vast_sync.sh push root@ssh5.vast.ai 24182 --dry-run
+  vast_sync.sh push-audio <user@host> <port> <local_audio_path> [--remote-dir DIR] [--dry-run]
+  vast_sync.sh pull-audit <user@host> <port> [--remote-dir DIR] [--dry-run]
+  vast_sync.sh push-decisions <user@host> <port> [decisions_json] [--remote-dir DIR] [--dry-run]
+  vast_sync.sh pull-shards <user@host> <port> [--remote-dir DIR] [--dry-run]
 EOF
   exit 1
 }
@@ -39,7 +45,7 @@ PORT="$3"
 shift 3
 
 REMOTE_DIR="/workspace/mrt3-goose"
-RUN_NAME=""
+EXTRA_ARG=""
 DRY_RUN_FLAG=""
 
 while [[ $# -gt 0 ]]; do
@@ -56,8 +62,8 @@ while [[ $# -gt 0 ]]; do
       usage
       ;;
     *)
-      if [[ "$ACTION" == "pull" && -z "$RUN_NAME" ]]; then
-        RUN_NAME="$1"
+      if [[ -z "$EXTRA_ARG" ]]; then
+        EXTRA_ARG="$1"
         shift
       else
         echo "Error: unexpected argument '$1'" >&2
@@ -110,9 +116,9 @@ case "$ACTION" in
     ;;
 
   pull)
-    if [[ -n "$RUN_NAME" ]]; then
-      REMOTE_SRC="${HOST}:${REMOTE_DIR}/data/checkpoints/${RUN_NAME}/"
-      LOCAL_DST="${REPO_ROOT}/data/checkpoints/${RUN_NAME}/"
+    if [[ -n "$EXTRA_ARG" ]]; then
+      REMOTE_SRC="${HOST}:${REMOTE_DIR}/data/checkpoints/${EXTRA_ARG}/"
+      LOCAL_DST="${REPO_ROOT}/data/checkpoints/${EXTRA_ARG}/"
     else
       REMOTE_SRC="${HOST}:${REMOTE_DIR}/data/checkpoints/"
       LOCAL_DST="${REPO_ROOT}/data/checkpoints/"
@@ -121,8 +127,6 @@ case "$ACTION" in
     echo "==> Pulling compact LoRA adapters & logs from ${REMOTE_SRC} -> ${LOCAL_DST}"
     mkdir -p "${LOCAL_DST}"
 
-    # Pull only compact LoRA adapters (lora_*.safetensors) + JSON/JSONL/YAML logs.
-    # Strictly excludes AdamW optimizer states (opt_state_*.npz) and full 9 GB checkpoints.
     rsync -avz --progress ${DRY_RUN_FLAG} \
       -e "${SSH_CMD}" \
       --include='*/' \
@@ -139,8 +143,76 @@ case "$ACTION" in
     find "${LOCAL_DST}" -maxdepth 3 -type f 2>/dev/null | sort || true
     ;;
 
+  push-audio)
+    LOCAL_AUDIO="${EXTRA_ARG:-${REPO_ROOT}/audio}"
+    if [[ ! -e "$LOCAL_AUDIO" ]]; then
+      echo "Error: local audio path does not exist: ${LOCAL_AUDIO}" >&2
+      exit 1
+    fi
+    echo "==> Uploading lossless FLAC/WAV audio from ${LOCAL_AUDIO} -> ${HOST}:${REMOTE_DIR}/data/raw_flac/"
+    if [[ -z "$DRY_RUN_FLAG" ]]; then
+      # shellcheck disable=SC2086
+      $SSH_CMD "$HOST" "mkdir -p '${REMOTE_DIR}/data/raw_flac'"
+    fi
+    rsync -av --progress ${DRY_RUN_FLAG} \
+      -e "${SSH_CMD}" \
+      --include='*/' \
+      --include='*.flac' \
+      --include='*.FLAC' \
+      --include='*.wav' \
+      --include='*.WAV' \
+      --exclude='.*' \
+      --exclude='*' \
+      --prune-empty-dirs \
+      "${LOCAL_AUDIO}" "${HOST}:${REMOTE_DIR}/data/raw_flac/"
+    echo "==> Audio upload complete."
+    ;;
+
+  pull-audit)
+    LOCAL_QA="${REPO_ROOT}/data/qa_cloud"
+    mkdir -p "${LOCAL_QA}"
+    echo "==> Pulling compact worst-5s HTML bleed audit & QA manifests -> ${LOCAL_QA}"
+    rsync -avz --progress ${DRY_RUN_FLAG} \
+      -e "${SSH_CMD}" \
+      --include='audit/***' \
+      --include='qa_manifest.json' \
+      --include='qa_manifest.csv' \
+      --exclude='*' \
+      "${HOST}:${REMOTE_DIR}/data/qa/" "${LOCAL_QA}/"
+    echo "==> Audit pull complete. Open locally with: open ${LOCAL_QA}/audit/index.html"
+    ;;
+
+  push-decisions)
+    LOCAL_DEC="${EXTRA_ARG:-${REPO_ROOT}/data/qa_cloud/audit_decisions.json}"
+    if [[ ! -f "$LOCAL_DEC" ]]; then
+      echo "Error: audit decisions JSON not found: ${LOCAL_DEC}" >&2
+      exit 1
+    fi
+    echo "==> Pushing ${LOCAL_DEC} -> ${HOST}:${REMOTE_DIR}/data/qa/audit_decisions.json"
+    if [[ -z "$DRY_RUN_FLAG" ]]; then
+      # shellcheck disable=SC2086
+      $SSH_CMD "$HOST" "mkdir -p '${REMOTE_DIR}/data/qa'"
+    fi
+    rsync -avz --progress ${DRY_RUN_FLAG} \
+      -e "${SSH_CMD}" \
+      "${LOCAL_DEC}" "${HOST}:${REMOTE_DIR}/data/qa/audit_decisions.json"
+    ;;
+
+  pull-shards)
+    LOCAL_SHARDS="${REPO_ROOT}/data/shards"
+    mkdir -p "${LOCAL_SHARDS}"
+    echo "==> Pulling compact .npz token shards -> ${LOCAL_SHARDS}"
+    rsync -avz --progress ${DRY_RUN_FLAG} \
+      -e "${SSH_CMD}" \
+      --include='*.npz' \
+      --include='shards_manifest.json' \
+      --exclude='*' \
+      "${HOST}:${REMOTE_DIR}/data/shards/" "${LOCAL_SHARDS}/"
+    echo "==> Shards pull complete ($(find "${LOCAL_SHARDS}" -maxdepth 1 -name '*.npz' | wc -l | tr -d ' ') shards)."
+    ;;
+
   *)
-    echo "Error: unknown action '${ACTION}'. Expected 'push' or 'pull'." >&2
+    echo "Error: unknown action '${ACTION}'." >&2
     usage
     ;;
 esac

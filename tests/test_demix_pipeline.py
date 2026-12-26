@@ -77,9 +77,13 @@ def test_default_demix_config_and_rule36_guard() -> None:
     assert cfg.target_sample_rate == TARGET_SAMPLE_RATE
     std = cfg.get_profile("standard")
     strict = cfg.get_profile("strict")
+    clean_g = cfg.get_profile("strict_clean_guitar")
     assert "BS-Roformer-SW.ckpt" in std.all_checkpoints()
     assert "htdemucs_6s.yaml" in strict.all_checkpoints()
     assert strict.dereverb_other.enabled is True
+    assert clean_g.stage2_guitar_keys.guitar_strategy == "min_fft"
+    assert clean_g.stage2_guitar_keys.other_strategy == "min_fft"
+    assert clean_g.dereverb_other.enabled is True
 
     # Rule 3.6: custom spectral subtractors must be rejected at config validation time
     with pytest.raises(ValueError, match="Rule 3.6"):

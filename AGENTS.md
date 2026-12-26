@@ -93,3 +93,4 @@ Do NOT skip ahead to batch cloud jobs until the preceding gate passes:
 * **Fail Loudly:** Prefer explicit `assert` checks on sample rates, channel counts, tensor shapes, token vocab bounds, and `t + 8` index alignment over silent fallbacks or automatic coercion.
 * **Small, Testable Milestones:** Keep each PR/commit focused on one stage (`demix`, `qa`, `tokenize`, `parity_test`, `train`, `export`) with a runnable CLI smoke test.
 * **Protect Cloud Spend:** Any script meant for RunPod must support `--dry-run`, resumable checkpointing/skipping of already-processed files, and explicit logging of processed duration and elapsed GPU time.
+* **Single-Line CLI Commands:** Whenever giving shell commands for the user to copy and run, format every command as a single unbroken line (no `\` multi-line continuations) to prevent terminal line-wrap copy/paste errors.

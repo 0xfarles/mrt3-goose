@@ -141,3 +141,38 @@ def test_manifest_ranking_and_csv_json_output(tmp_path: Path) -> None:
         rows = list(csv.DictReader(fh))
     assert len(rows) == 2
     assert rows[0]["slice_id"] == "s_bleed"
+
+
+def test_reverse_bleed_catches_keys_leaking_into_guitar_stem() -> None:
+    """Keys leaking into guitar.wav (other->guitar) must be detected and localized cleanly."""
+    cfg = load_qa_config().bleed
+    sr = TARGET_SAMPLE_RATE
+    dur = 35.0
+    clean_guitar, clean_keys = make_synthetic_guitar_and_keys(duration_sec=dur)
+    seg = _dummy_segment("rev_bleed_test", dur)
+
+    clean_rep = score_slice_bleed(seg, clean_guitar, clean_keys, cfg)
+    assert clean_rep.bucket == "green"
+    assert clean_rep.reverse_stft_coherence < cfg.buckets.green_max_reverse_coherence
+
+    # Monotonic increase in reverse_stft_coherence when keys bleed into guitar
+    rev_cohs: list[float] = []
+    buckets: list[str] = []
+    for alpha in (0.0, 0.20, 0.55):
+        guitar_dirty = (clean_guitar + alpha * clean_keys).astype(np.float32)
+        rep = score_slice_bleed(seg, guitar_dirty, clean_keys, cfg)
+        rev_cohs.append(rep.reverse_stft_coherence)
+        buckets.append(rep.bucket)
+
+    assert rev_cohs[0] < rev_cohs[1] < rev_cohs[2], f"Non-monotonic reverse coherence: {rev_cohs}"
+    assert buckets[0] == "green"
+    assert buckets[-1] in ("yellow", "red")
+
+    # Localized 5-second keys-in-guitar burst at t = 15..20s is accurately found
+    guitar_burst = clean_guitar.copy()
+    guitar_burst[15 * sr : 20 * sr] += 0.65 * clean_keys[15 * sr : 20 * sr]
+    burst_rep = score_slice_bleed(_dummy_segment("rev_burst", dur), guitar_burst, clean_keys, cfg)
+    assert burst_rep.bleed_direction == "other->guitar"
+    assert abs(burst_rep.worst_5s_start_sec - 15.0) <= 1.0, (
+        f"Expected reverse burst near 15.0s, got {burst_rep.worst_5s_start_sec}s"
+    )

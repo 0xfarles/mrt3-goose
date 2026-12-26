@@ -73,6 +73,6 @@ loop:
   mask_invalid_codebook_logits: false
   log_every: 10
   eval_every: 100
-  save_every: 250
+  save_every: 200
   seed: 42
   out_dir: data/checkpoints/goose_lora_r16

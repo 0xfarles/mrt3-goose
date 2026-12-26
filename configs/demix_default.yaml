@@ -47,3 +47,24 @@ profiles:
     dereverb_other:
       enabled: true
       model: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt
+
+  # Two-model neural consensus (min_fft) on BOTH guitar and other stems.
+  # Use on tracks with aggressive clavinet/Rhodes/organ bleeding into guitar.wav
+  # (zero custom spectral subtraction or post-DSP per AGENTS.md Rule 3.6).
+  strict_clean_guitar:
+    stage1_vocals:
+      model: model_bs_roformer_ep_317_sdr_12.9755.ckpt
+    stage1_rhythm:
+      model: htdemucs_ft.yaml
+    stage2_guitar_keys:
+      models:
+        - BS-Roformer-SW.ckpt
+        - htdemucs_6s.yaml
+      weights: [0.7, 0.3]
+      guitar_strategy: min_fft  # keeps only energy both neural models agree is guitar
+      other_strategy: min_fft   # keeps only energy both neural models agree is keys/other
+      stft_n_fft: 4096
+      stft_hop_length: 1024
+    dereverb_other:
+      enabled: true
+      model: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt

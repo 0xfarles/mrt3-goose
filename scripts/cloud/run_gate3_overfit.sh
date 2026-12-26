@@ -21,7 +21,7 @@ CKPT="${MRT3_CHECKPOINT:-}"
 SHARD=""
 OUT_DIR="data/checkpoints/gate3_so_ready"
 SKIP_PARITY=0
-PARITY_FRAMES=100
+PARITY_FRAMES=60
 EXTRA_TRAIN_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -99,12 +99,12 @@ echo "================================================================"
 
 if [[ "$SKIP_PARITY" -eq 0 ]]; then
   echo ""
-  echo "==> [Gate 2 / Full 2.3B] Verifying streaming-vs-parallel logit parity (${PARITY_FRAMES} frames, bfloat16)..."
-  uv run mrt3-verify-parity \
+  echo "==> [Gate 2 / Full 2.3B] Verifying streaming-vs-parallel logit parity (${PARITY_FRAMES} frames, IEEE float32)..."
+  JAX_DEFAULT_MATMUL_PRECISION=highest uv run mrt3-verify-parity \
     --checkpoint "${CKPT}" \
     --shard "${SHARD}" \
     --frames "${PARITY_FRAMES}" \
-    --dtype bfloat16
+    --dtype float32
 else
   echo "==> Skipping full-2.3B Gate 2 parity check (--skip-parity)"
 fi

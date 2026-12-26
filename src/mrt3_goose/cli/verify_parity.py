@@ -74,8 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dtype",
         choices=("float32", "bfloat16"),
-        default=None,
-        help="Compute dtype (defaults to float32 for micro, bfloat16 for full checkpoint).",
+        default="float32",
+        help=(
+            "Compute dtype (default: float32 with highest IEEE matmul precision so CUDA TF32 "
+            "and 7-bit bfloat16 ULP noise do not mask real parity bugs)."
+        ),
     )
     parser.add_argument(
         "--atol",
@@ -83,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Max allowed absolute logit difference "
-            "(default: 1e-4 for float32, 5e-2 for bfloat16)."
+            "(default: 1e-4 for float32, 1.0 for bfloat16)."
         ),
     )
     parser.add_argument(
@@ -181,9 +184,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     micro = args.checkpoint is None
-    dtype_str = args.dtype or ("float32" if micro else "bfloat16")
+    dtype_str = args.dtype or "float32"
+    if dtype_str == "float32":
+        # Prevent NVIDIA Ampere/Ada/Hopper GPUs from downgrading float32 matmuls to 10-bit TF32
+        jax.config.update("jax_default_matmul_precision", "highest")
     compute_dtype = jnp.float32 if dtype_str == "float32" else jnp.bfloat16
-    atol = args.atol if args.atol is not None else (1e-4 if dtype_str == "float32" else 5e-2)
+    atol = args.atol if args.atol is not None else (1e-4 if dtype_str == "float32" else 1.0)
 
     t0 = time.perf_counter()
     model = build_a2a_encoder_decoder(

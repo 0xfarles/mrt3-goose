@@ -108,19 +108,27 @@ assert any(d.platform == 'gpu' for d in devices), (
 "
 
 CKPT_PATH="${MAGENTA_ASSET_ROOT}/checkpoints/mrt3_base.safetensors"
+SS_ENC_PATH="${MAGENTA_ASSET_ROOT}/resources/spectrostream/encoder.safetensors"
 if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
-  echo "==> [6/6] Ensuring mrt3_base.safetensors exists at ${CKPT_PATH}"
+  echo "==> [6/6] Ensuring mrt3_base.safetensors + shared A2A codec resources exist in ${MAGENTA_ASSET_ROOT}"
+  mkdir -p "${MAGENTA_ASSET_ROOT}"
   if [[ -f "${CKPT_PATH}" ]]; then
     echo "    Already downloaded: $(ls -lh "${CKPT_PATH}")"
   else
-    mkdir -p "${MAGENTA_ASSET_ROOT}"
     uv run mrt checkpoints download mrt3_base --a2a \
       --source "${DOWNLOAD_SOURCE}" \
       --download-path "${MAGENTA_ASSET_ROOT}"
     echo "    Downloaded: $(ls -lh "${CKPT_PATH}")"
   fi
+  if [[ -f "${SS_ENC_PATH}" ]]; then
+    echo "    Codec resources already present: ${SS_ENC_PATH}"
+  else
+    uv run mrt models init --a2a \
+      --source "${DOWNLOAD_SOURCE}" \
+      --download-path "${MAGENTA_ASSET_ROOT}"
+  fi
 else
-  echo "==> [6/6] Skipping mrt3_base.safetensors download (--skip-download)"
+  echo "==> [6/6] Skipping asset downloads (--skip-download)"
 fi
 
 echo ""
