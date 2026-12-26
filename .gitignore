@@ -1,5 +1,6 @@
 # Media, datasets, models, and generated audit assets (STRICTLY GITIGNORED)
-audio/
+audio/*
+!audio/BATCHES.md
 data/
 third_party/
 models/
