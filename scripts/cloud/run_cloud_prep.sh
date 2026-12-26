@@ -129,21 +129,23 @@ if [[ "$SKIP_AUGMENT" -eq 0 ]]; then
 fi
 
 if [[ "$SKIP_TOKENIZE" -eq 0 ]]; then
-  echo "==> [4/4] Pre-tokenizing original green/kept slices (JAX CUDA)..."
+  echo "==> [4/4] Pre-tokenizing original green/kept slices (JAX CUDA, style_workers=${AUG_WORKERS})..."
   uv run mrt3-tokenize "${QA_DIR}/slices" \
     --qa-manifest "${QA_DIR}/qa_manifest.json" \
     "${DEC_ARGS[@]}" \
     --backend jax \
+    --style-workers "${AUG_WORKERS}" \
     --magenta-home "${MAGENTA_HOME_ARG}" \
     --checkpoint "${MAGENTA_HOME_ARG}/checkpoints/mrt3_base.safetensors" \
     --out-dir "${SHARDS_DIR}" \
     ${DRY_RUN_FLAG}
 
-  if [[ "$SKIP_AUGMENT" -eq 0 && -f "${AUG_DIR}/augment_manifest.json" ]]; then
-    echo "==> [4b/4] Pre-tokenizing pitch-shifted slices (JAX CUDA)..."
+  if [[ -f "${AUG_DIR}/augment_manifest.json" ]]; then
+    echo "==> [4b/4] Pre-tokenizing pitch-shifted slices (JAX CUDA, style_workers=${AUG_WORKERS})..."
     uv run mrt3-tokenize "${AUG_DIR}" \
       --qa-manifest "${AUG_DIR}/augment_manifest.json" \
       --backend jax \
+      --style-workers "${AUG_WORKERS}" \
       --magenta-home "${MAGENTA_HOME_ARG}" \
       --checkpoint "${MAGENTA_HOME_ARG}/checkpoints/mrt3_base.safetensors" \
       --out-dir "${SHARDS_DIR}" \

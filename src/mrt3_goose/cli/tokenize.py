@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -90,6 +91,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit path to quantizer.safetensors or mrt3_base.safetensors (jax backend).",
     )
     parser.add_argument(
+        "--style-workers",
+        type=int,
+        default=min(16, os.cpu_count() or 1),
+        help=(
+            "Parallel CPU threads for MusicCoCa TFLite style window encoding "
+            "(default: min(16, cpu_count))."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate 48 kHz parity and print planned shard work without loading codecs.",
@@ -129,19 +139,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             encoder_weights_path=args.encoder_weights,
             quantizer_weights_path=args.checkpoint,
         )
-        style_encoder = MusicCoCaStyleEncoder(magenta_home=args.magenta_home)
+        style_encoder = MusicCoCaStyleEncoder(
+            magenta_home=args.magenta_home,
+            workers=args.style_workers,
+        )
+        logger.info("MusicCoCa style encoder initialized with workers=%d.", style_encoder.workers)
 
-    records, manifest_path = shard_slices(
-        slice_inputs=args.slice_dirs,
-        out_dir=out_dir,
-        cfg=cfg,
-        spectrostream_encoder=ss_encoder,
-        style_encoder=style_encoder,
-        qa_manifest_path=args.qa_manifest,
-        audit_decisions_path=args.audit_decisions,
-        dry_run=args.dry_run,
-        overwrite=args.overwrite,
-    )
+    try:
+        records, manifest_path = shard_slices(
+            slice_inputs=args.slice_dirs,
+            out_dir=out_dir,
+            cfg=cfg,
+            spectrostream_encoder=ss_encoder,
+            style_encoder=style_encoder,
+            qa_manifest_path=args.qa_manifest,
+            audit_decisions_path=args.audit_decisions,
+            dry_run=args.dry_run,
+            overwrite=args.overwrite,
+        )
+    finally:
+        if style_encoder is not None:
+            style_encoder.close()
 
     total_min = sum(r.duration_sec for r in records) / 60.0
     n_tok = sum(1 for r in records if r.status == "tokenized")

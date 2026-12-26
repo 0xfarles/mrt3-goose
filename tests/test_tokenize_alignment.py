@@ -458,3 +458,62 @@ def test_jax_spectrostream_encoder_stereo_smoke(tmp_path: Path) -> None:
     assert codes_8.shape == (3, 8) and codes_8.dtype == np.uint16
     np.testing.assert_array_equal(codes_8, codes_12[:, :8])
     assert int(codes_12.max()) < CODEBOOK_SIZE
+
+
+def test_musiccoca_style_encoder_parallel_matches_serial(tmp_path: Path) -> None:
+    """Multi-worker MusicCoCaStyleEncoder must match single-threaded output bit-for-bit."""
+    import hashlib
+
+    from magenta_rt.musiccoca import MusicCoCaBase, MusicCoCaConfiguration
+
+    from mrt3_goose.tokenize.codecs import MusicCoCaStyleEncoder
+
+    class _ThreadSafeMockMusicCoCa(MusicCoCaBase):
+        def __init__(self) -> None:
+            super().__init__(MusicCoCaConfiguration())
+
+        def _embed_batch_text(self, batch_text, use_mapper=False, seed=0):
+            raise NotImplementedError
+
+        def _embed_batch_clips(self, batch_clips: np.ndarray) -> np.ndarray:
+            out = []
+            for clip in batch_clips:
+                seed = int(hashlib.sha256(clip.tobytes()).hexdigest(), 16) % (2**32)
+                out.append(
+                    np.random.default_rng(seed).standard_normal(self.config.embedding_dim)
+                )
+            return np.asarray(out, dtype=np.float32)
+
+        def tokenize(self, embeddings: np.ndarray) -> np.ndarray:
+            flat = embeddings.reshape((-1, self.config.embedding_dim))
+            toks = []
+            for emb in flat:
+                norm = float(np.linalg.norm(emb))
+                normed = (emb / norm).astype(np.float32) if norm > 0 else emb.astype(np.float32)
+                seed = int(hashlib.sha256(normed.tobytes()).hexdigest(), 16) % (2**32)
+                toks.append(
+                    np.random.default_rng(seed).integers(
+                        0, self.config.rvq_codebook_size, size=(self.config.rvq_depth,)
+                    )
+                )
+            return np.asarray(toks, dtype=np.int32).reshape(
+                embeddings.shape[:-1] + (self.config.rvq_depth,)
+            )
+
+    rng = np.random.default_rng(123)
+    # 22 seconds @ 48 kHz stereo -> 5 sliding 10s windows (hop=5s), last clip padded
+    audio = (0.1 * rng.standard_normal((48_000 * 22, 2))).astype(np.float32)
+
+    enc_serial = MusicCoCaStyleEncoder(resource_dir=tmp_path, workers=1)
+    enc_parallel = MusicCoCaStyleEncoder(resource_dir=tmp_path, workers=4)
+    enc_serial._make_model = _ThreadSafeMockMusicCoCa  # type: ignore[method-assign]
+    enc_parallel._make_model = _ThreadSafeMockMusicCoCa  # type: ignore[method-assign]
+    try:
+        tok_serial = enc_serial.encode_audio_windows(audio, clip_sec=10.0, hop_sec=5.0)
+        tok_parallel = enc_parallel.encode_audio_windows(audio, clip_sec=10.0, hop_sec=5.0)
+    finally:
+        enc_serial.close()
+        enc_parallel.close()
+
+    assert tok_serial.shape == (5, 12) and tok_serial.dtype == np.uint16
+    np.testing.assert_array_equal(tok_serial, tok_parallel)

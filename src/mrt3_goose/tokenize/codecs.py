@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 import platform
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -383,16 +385,18 @@ class MusicCoCaStyleEncoder:
         resource_dir: Path | None = None,
         *,
         magenta_home: Path | None = None,
+        workers: int = 1,
     ) -> None:
         if resource_dir is None:
             home = _resolve_magenta_home(magenta_home)
             resource_dir = home / "resources" / "musiccoca"
         self.resource_dir = Path(resource_dir)
+        self.workers = max(1, int(workers))
         self._model = None
+        self._tls = threading.local()
+        self._pool: ThreadPoolExecutor | None = None
 
-    def _ensure_loaded(self) -> None:
-        if self._model is not None:
-            return
+    def _make_model(self):
         if not self.resource_dir.exists():
             raise FileNotFoundError(
                 f"MusicCoCa resource directory not found at {self.resource_dir}. "
@@ -400,7 +404,24 @@ class MusicCoCaStyleEncoder:
             )
         from magenta_rt.musiccoca import MusicCoCa
 
-        self._model = MusicCoCa(resource_dir=self.resource_dir, lazy=True)
+        return MusicCoCa(resource_dir=self.resource_dir, lazy=True)
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        self._model = self._make_model()
+
+    def _get_thread_model(self):
+        model = getattr(self._tls, "model", None)
+        if model is None:
+            model = self._make_model()
+            self._tls.model = model
+        return model
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
 
     def encode_audio_windows(
         self,
@@ -420,19 +441,49 @@ class MusicCoCaStyleEncoder:
         assert mono_16k.ndim == 1 and mono_16k.shape[0] > 0
         assert np.isfinite(mono_16k).all()
 
-        self._ensure_loaded()
         from magenta_rt.audio import Waveform
 
-        # Already 16 kHz mono so MusicCoCa's internal as_mono()/resample() are exact no-ops
-        wf = Waveform(mono_16k[:, None], sample_rate=MUSICCOCA_SAMPLE_RATE)
-        embeddings = self._model.embed_batch_audio(
-            [wf],
-            hop_length=hop_sec,
-            pool_across_time=False,
-            pad_end=True,
-        )
-        assert embeddings.ndim == 3 and embeddings.shape[0] == 1, embeddings.shape
-        tokens = self._model.tokenize(embeddings[0])
+        clip_samples = round(clip_sec * MUSICCOCA_SAMPLE_RATE)
+        hop_samples = round(hop_sec * MUSICCOCA_SAMPLE_RATE)
+        assert clip_samples > 0 and hop_samples > 0
+
+        if self.workers > 1 and mono_16k.shape[0] > hop_samples:
+            clips: list[np.ndarray] = []
+            for start in range(0, mono_16k.shape[0], hop_samples):
+                seg = mono_16k[start : start + clip_samples]
+                if seg.shape[0] < clip_samples:
+                    seg = np.pad(seg, (0, clip_samples - seg.shape[0]), mode="constant")
+                clips.append(seg)
+
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=self.workers)
+
+            def _encode_one_clip(clip_16k: np.ndarray) -> np.ndarray:
+                model = self._get_thread_model()
+                wf_clip = Waveform(clip_16k[:, None], sample_rate=MUSICCOCA_SAMPLE_RATE)
+                emb = model.embed_batch_audio(
+                    [wf_clip],
+                    hop_length=clip_sec,
+                    pool_across_time=False,
+                    pad_end=True,
+                )
+                assert emb.shape[0] == 1 and emb.shape[1] == 1, emb.shape
+                return np.asarray(model.tokenize(emb[0])[0], dtype=np.int32)
+
+            tokens = np.stack(list(self._pool.map(_encode_one_clip, clips)), axis=0)
+        else:
+            self._ensure_loaded()
+            # Already 16 kHz mono so MusicCoCa's internal as_mono()/resample() are exact no-ops
+            wf = Waveform(mono_16k[:, None], sample_rate=MUSICCOCA_SAMPLE_RATE)
+            embeddings = self._model.embed_batch_audio(
+                [wf],
+                hop_length=hop_sec,
+                pool_across_time=False,
+                pad_end=True,
+            )
+            assert embeddings.ndim == 3 and embeddings.shape[0] == 1, embeddings.shape
+            tokens = self._model.tokenize(embeddings[0])
+
         assert tokens.ndim == 2 and tokens.shape[1] == STYLE_RVQ_LEVELS, (
             f"Expected (W, {STYLE_RVQ_LEVELS}) style tokens, got {tokens.shape}"
         )
