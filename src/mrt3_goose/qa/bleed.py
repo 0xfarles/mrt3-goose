@@ -89,9 +89,7 @@ def _compute_band_coherence(
             ch_scores.append(0.0)
             continue
 
-        denom = np.sqrt(g_pow[active] + eps_sq) * np.sqrt(
-            np.maximum(o_pow[active], g_pow[active]) + eps_sq
-        )
+        denom = np.maximum(o_pow[active], g_pow[active]) + eps_sq
         gamma = np.clip(cross[active] / denom, 0.0, 1.0)
         weights = g_pow[active]
         ch_scores.append(float(np.sum(weights * gamma) / (np.sum(weights) + 1e-18)))
@@ -153,9 +151,17 @@ def classify_bucket(
         or reverse_stft_coherence >= buckets.red_min_reverse_coherence
     ):
         return "red"
+    # Continuous clean keys (Rhodes/organ/synth pads under a guitar solo) often sit
+    # around -30..-40 dBFS without resting below -42 dBFS. When fine-bin spectral
+    # coherence is very low (<= 0.15) and leakage stays below the red ceiling,
+    # classify as clean green rather than trapping clean keys jams in yellow.
+    leakage_clean = (
+        silent_leakage_dbfs <= buckets.green_max_leakage_dbfs
+        or (stft_coherence <= 0.15 and silent_leakage_dbfs < buckets.red_min_leakage_dbfs)
+    )
     if (
         stft_coherence <= buckets.green_max_coherence
-        and silent_leakage_dbfs <= buckets.green_max_leakage_dbfs
+        and leakage_clean
         and reverse_stft_coherence <= buckets.green_max_reverse_coherence
     ):
         return "green"

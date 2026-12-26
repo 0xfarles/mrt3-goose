@@ -116,11 +116,11 @@ def classify_energy_state(
 
     if reference_db is not None:
         rel_db = mean_db - float(reference_db)
-        if mean_db <= -26.0 or rel_db <= -1.8:
+        if mean_db <= -26.0 or (rel_db <= -1.0 and slope_db < 1.3):
             return "quiet"
-        if slope_db >= 2.5 or (spread_db >= 6.5 and slope_db >= 1.2):
+        if slope_db >= 1.4 or (spread_db >= 3.5 and slope_db >= 1.0):
             return "build"
-        if rel_db >= 1.4 and spread_db < 6.5:
+        if rel_db >= 1.0 and spread_db < 4.0:
             return "peak"
         return "groove"
 

@@ -549,8 +549,8 @@ def test_micro_gate3_overfit_resume_and_merged_safetensors_parity(tmp_path: Path
     assert res_bf16.final_loss is not None and np.isfinite(res_bf16.final_loss)
 
 
-def test_sampler_avoids_silent_single_role_windows(tmp_path: Path) -> None:
-    """Sampling `role=other` on a silent `other` shard falls back instead of training silence."""
+def test_sampler_avoids_silent_keys_roles_on_dual_guitar_shards(tmp_path: Path) -> None:
+    """Keys-bearing roles remap to `bass+drums` when `role_other` is silent (Peter on guitar)."""
     shards_dir = tmp_path / "shards"
     p = _write_synthetic_shard(
         shards_dir / "t_sil__s001.npz",
@@ -560,7 +560,7 @@ def test_sampler_avoids_silent_single_role_windows(tmp_path: Path) -> None:
         num_frames=80,
         seed=55,
     )
-    # Overwrite role_other with 100% digital silence token (q0 == 681)
+    # Overwrite role_other with 100% silence token (q0 == 681) simulating a dual-guitar jam
     with np.load(p, allow_pickle=False) as d:
         arrays = {k: d[k] for k in d.files}
     arrays["role_other"] = np.full_like(arrays["role_other"], 681)
@@ -569,9 +569,15 @@ def test_sampler_avoids_silent_single_role_windows(tmp_path: Path) -> None:
     loaded = load_shards([shards_dir])
     cfg = TrainDataConfig(
         window_frames=32,
-        roles=("other", "bass+drums+other"),
-        role_weights={"other": 0.99, "bass+drums+other": 0.01},
+        roles=("other", "bass+other", "drums+other", "bass+drums+other", "bass+drums"),
+        role_weights={
+            "other": 0.25,
+            "bass+other": 0.25,
+            "drums+other": 0.25,
+            "bass+drums+other": 0.24,
+            "bass+drums": 0.01,
+        },
     )
     sampler = ShardBatchSampler(loaded, cfg)
-    batch = sampler.sample_batch(np.random.default_rng(1), batch_size=8)
-    assert all(r == "bass+drums+other" for r in batch.roles)
+    batch = sampler.sample_batch(np.random.default_rng(1), batch_size=16)
+    assert all(r == "bass+drums" for r in batch.roles)

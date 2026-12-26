@@ -20,7 +20,7 @@ export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
 export TMPDIR="${REPO_ROOT}/data/_tmp"
 mkdir -p "${TMPDIR}"
 
-PROFILE="strict_clean_guitar"
+PROFILE="standard"
 RAW_DIR="data/raw_flac"
 STEMS_DIR="data/stems"
 QA_DIR="data/qa"

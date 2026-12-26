@@ -190,6 +190,22 @@ def run_qa_pipeline(
                 pct,
                 cfg.bleed.buckets.min_other_rms_dbfs,
             )
+        active_keys_cnt = sum(1 for r in reports if r.other_rms_dbfs >= -45.0)
+        active_keys_pct = 100.0 * active_keys_cnt / len(reports)
+        logger.info(
+            "Active-keys coverage: %d/%d slices (%.1f%%) have other_rms_dbfs >= -45.0 dBFS.",
+            active_keys_cnt,
+            len(reports),
+            active_keys_pct,
+        )
+        if len(reports) >= 4 and active_keys_pct < 15.0:
+            logger.error(
+                "Batch-level dead-keys guardrail: only %d/%d slices (%.1f%%) have active keys "
+                ">= -45.0 dBFS! Verify demix Stage 2 / dereverb before training.",
+                active_keys_cnt,
+                len(reports),
+                active_keys_pct,
+            )
     html_path = build_audit_html(
         reports,
         audit_dir=audit_dir,

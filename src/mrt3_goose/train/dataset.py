@@ -42,7 +42,8 @@ _PITCH_SUFFIX_RE = re.compile(r"__p[+-]\d+(?:d\d+)?$")
 _SLICE_SUFFIX_RE = re.compile(r"__s\d+$")
 # SpectroStream q0 codebook index for silence (magenta_rt/config.py:SILENT_SPECTROSTREAM_TOKENS)
 SILENT_SPECTROSTREAM_Q0_TOKEN: int = 681
-_SINGLE_INSTRUMENT_ROLES: frozenset[str] = frozenset({"bass", "drums", "other"})
+_KEYS_ROLES: frozenset[str] = frozenset({"other", "bass+other", "drums+other", "bass+drums+other"})
+_RHYTHM_SOLO_ROLES: frozenset[str] = frozenset({"bass", "drums"})
 
 
 @dataclass(frozen=True)
@@ -425,46 +426,105 @@ class ShardBatchSampler:
                 start_frame=start_frame,
             )
 
-            # Guard against training single-instrument roles (especially `other`/keys when
-            # Peter switches to guitar mid-jam) on mostly-silent windows (q0 == 681).
-            if role in _SINGLE_INSTRUMENT_ROLES:
-                valid_count = int(np.sum(valid))
-                if valid_count > 0:
-                    sil_frac = float(
-                        np.mean(t_win[:valid_count, 0] == SILENT_SPECTROSTREAM_Q0_TOKEN)
-                    )
-                    if sil_frac > 0.65 and max_start > 0:
-                        for _ in range(4):
-                            cand_start = int(rng.integers(0, max_start + 1))
-                            cg, ct, cs, cv = _crop_and_pad_window(
-                                loaded,
-                                role=role,
-                                window_frames=w,
-                                trim_edge_frames=self.cfg.trim_edge_frames,
-                                start_frame=cand_start,
-                            )
-                            c_sil = float(
-                                np.mean(ct[: int(np.sum(cv)), 0] == SILENT_SPECTROSTREAM_Q0_TOKEN)
-                            )
-                            if c_sil < sil_frac:
-                                g_win, t_win, s_win, valid = cg, ct, cs, cv
-                                sil_frac = c_sil
-                                if sil_frac <= 0.65:
-                                    break
-                    if sil_frac > 0.65:
-                        fallback = next(
-                            (r for r in ("bass+drums+other", "bass+drums") if r in roles),
-                            None,
+            # Guard against training keys-bearing roles (`other`, `bass+other`, `drums+other`,
+            # `bass+drums+other`) on Peter-on-second-guitar stretches where `role_other` is
+            # silent (q0 == 681). Retries up to 4 crops inside the shard; if the whole slice
+            # has no keys, cleanly remaps to `bass+drums` (or `drums`/`bass`) so Trevor & Ben's
+            # hottest guitar-led jams still train the rhythm section without teaching keys roles
+            # to emit silence.
+            valid_count = int(np.sum(valid))
+            if valid_count > 0 and role in _KEYS_ROLES and "other" in loaded.shard.role_tokens:
+                _, o_win, _, o_valid = _crop_and_pad_window(
+                    loaded,
+                    role="other",
+                    window_frames=w,
+                    trim_edge_frames=self.cfg.trim_edge_frames,
+                    start_frame=start_frame,
+                )
+                sil_frac = float(
+                    np.mean(o_win[: int(np.sum(o_valid)), 0] == SILENT_SPECTROSTREAM_Q0_TOKEN)
+                )
+                if sil_frac > 0.65 and max_start > 0:
+                    best_start = start_frame
+                    for _ in range(4):
+                        cand_start = int(rng.integers(0, max_start + 1))
+                        _, co_win, _, co_valid = _crop_and_pad_window(
+                            loaded,
+                            role="other",
+                            window_frames=w,
+                            trim_edge_frames=self.cfg.trim_edge_frames,
+                            start_frame=cand_start,
                         )
-                        if fallback is not None:
-                            role = fallback
-                            g_win, t_win, s_win, valid = _crop_and_pad_window(
-                                loaded,
-                                role=role,
-                                window_frames=w,
-                                trim_edge_frames=self.cfg.trim_edge_frames,
-                                start_frame=start_frame,
+                        c_sil = float(
+                            np.mean(
+                                co_win[: int(np.sum(co_valid)), 0]
+                                == SILENT_SPECTROSTREAM_Q0_TOKEN
                             )
+                        )
+                        if c_sil < sil_frac:
+                            sil_frac = c_sil
+                            best_start = cand_start
+                            if sil_frac <= 0.65:
+                                break
+                    if best_start != start_frame:
+                        start_frame = best_start
+                        g_win, t_win, s_win, valid = _crop_and_pad_window(
+                            loaded,
+                            role=role,
+                            window_frames=w,
+                            trim_edge_frames=self.cfg.trim_edge_frames,
+                            start_frame=start_frame,
+                        )
+                if sil_frac > 0.65:
+                    fallback = next(
+                        (r for r in ("bass+drums", "drums", "bass") if r in roles),
+                        None,
+                    )
+                    if fallback is not None:
+                        role = fallback
+                        g_win, t_win, s_win, valid = _crop_and_pad_window(
+                            loaded,
+                            role=role,
+                            window_frames=w,
+                            trim_edge_frames=self.cfg.trim_edge_frames,
+                            start_frame=start_frame,
+                        )
+            elif valid_count > 0 and role in _RHYTHM_SOLO_ROLES:
+                sil_frac = float(
+                    np.mean(t_win[:valid_count, 0] == SILENT_SPECTROSTREAM_Q0_TOKEN)
+                )
+                if sil_frac > 0.65 and max_start > 0:
+                    for _ in range(4):
+                        cand_start = int(rng.integers(0, max_start + 1))
+                        cg, ct, cs, cv = _crop_and_pad_window(
+                            loaded,
+                            role=role,
+                            window_frames=w,
+                            trim_edge_frames=self.cfg.trim_edge_frames,
+                            start_frame=cand_start,
+                        )
+                        c_sil = float(
+                            np.mean(ct[: int(np.sum(cv)), 0] == SILENT_SPECTROSTREAM_Q0_TOKEN)
+                        )
+                        if c_sil < sil_frac:
+                            g_win, t_win, s_win, valid = cg, ct, cs, cv
+                            sil_frac = c_sil
+                            if sil_frac <= 0.65:
+                                break
+                if sil_frac > 0.65:
+                    fallback = next(
+                        (r for r in ("bass+drums", "bass+drums+other") if r in roles),
+                        None,
+                    )
+                    if fallback is not None:
+                        role = fallback
+                        g_win, t_win, s_win, valid = _crop_and_pad_window(
+                            loaded,
+                            role=role,
+                            window_frames=w,
+                            trim_edge_frames=self.cfg.trim_edge_frames,
+                            start_frame=start_frame,
+                        )
 
             # Apply MusicCoCa suffix masking (k=6 Hello A2A default / k=12 / random k)
             s_win_masked, _ = apply_style_suffix_mask(

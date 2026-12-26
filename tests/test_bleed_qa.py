@@ -179,7 +179,7 @@ def test_reverse_bleed_catches_keys_leaking_into_guitar_stem() -> None:
 
 
 def test_dead_silent_other_stem_never_passes_as_green() -> None:
-    """Dead/erased `other.wav` (< -45 dBFS) must trigger the red guardrail, never green."""
+    """Dead/erased `other.wav` (< -70 dBFS) must trigger the red guardrail, never green."""
     cfg = load_qa_config().bleed
     dur = 12.0
     guitar = make_harmonic_stereo(dur, [587.33, 880.0, 1760.0], amp=0.35)
@@ -189,3 +189,32 @@ def test_dead_silent_other_stem_never_passes_as_green() -> None:
     assert rep.other_rms_dbfs < cfg.buckets.min_other_rms_dbfs
     assert rep.bleed_direction == "silent_other"
     assert rep.bucket == "red"
+
+
+def test_quiet_forward_bleed_does_not_false_trigger_reverse_coherence() -> None:
+    """Faint forward guitar bleed in quiet `other` must never inflate reverse_stft_coherence."""
+    cfg = load_qa_config().bleed
+    dur = 12.0
+    guitar = make_harmonic_stereo(dur, [587.33, 880.0, 1760.0], amp=0.45)
+    # 5% faint guitar residue in `other` (~-40 dBFS) with zero keys leaking into guitar
+    faint_bleed_other = (0.05 * guitar).astype(np.float32)
+    rep = score_slice_bleed(_dummy_segment("quiet_fwd", dur), guitar, faint_bleed_other, cfg)
+
+    assert rep.stft_coherence < 0.10
+    assert rep.reverse_stft_coherence < 0.10, (
+        f"Quiet forward bleed falsely inflated reverse_stft_coherence: {rep.reverse_stft_coherence}"
+    )
+    assert rep.bucket == "green"
+
+
+def test_continuous_clean_goose_keys_pad_passes_green() -> None:
+    """Steady clean keys pad (~-33 dBFS floor, zero spectral bleed) must pass as green."""
+    cfg = load_qa_config().bleed
+    dur = 12.0
+    guitar = make_harmonic_stereo(dur, [587.33, 880.0, 1760.0], amp=0.45)
+    clean_pad = make_harmonic_stereo(dur, [329.63, 415.30, 493.88, 659.25], amp=0.05)  # ~-33 dBFS
+    rep = score_slice_bleed(_dummy_segment("clean_pad", dur), guitar, clean_pad, cfg)
+
+    assert rep.stft_coherence < 0.15
+    assert -40.0 < rep.silent_leakage_dbfs < -30.0
+    assert rep.bucket == "green"
