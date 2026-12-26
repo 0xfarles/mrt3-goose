@@ -345,10 +345,25 @@ class JAXSpectroStreamEncoder:
         import jax
         import jax.numpy as jnp
 
-        # Run full sequence in one layer pass so causal convolutional receptive fields
-        # have zero chunk-boundary artifacts (typical 1-4 min slices fit comfortably in RAM/VRAM).
-        waveform_b_t_c = jnp.asarray(trimmed[None, :, :], dtype=jnp.float32)
-        codes = np.asarray(jax.device_get(self._jit_encode(self._params, waveform_b_t_c)))[0]
+        # Run full sequence in one causal layer pass (zero chunk-boundary artifacts).
+        # Right-pad slices >= 250 frames (10 s) to multiples of `chunk_frames` (1000 = 40 s)
+        # so XLA compiles only ~5-6 static shapes across a multi-show dataset instead of
+        # recompiling per slice length. Bit-exact since encoder_lookahead=0 & causal=True.
+        bucket = self.chunk_frames
+        if bucket > 0 and num_frames >= 250:
+            padded_frames = ((num_frames + bucket - 1) // bucket) * bucket
+        else:
+            padded_frames = num_frames
+
+        if padded_frames > num_frames:
+            padded = np.zeros((padded_frames * FRAME_SAMPLES, TARGET_CHANNELS), dtype=np.float32)
+            padded[: trimmed.shape[0]] = trimmed
+            waveform_b_t_c = jnp.asarray(padded[None, :, :], dtype=jnp.float32)
+        else:
+            waveform_b_t_c = jnp.asarray(trimmed[None, :, :], dtype=jnp.float32)
+
+        codes_full = np.asarray(jax.device_get(self._jit_encode(self._params, waveform_b_t_c)))[0]
+        codes = codes_full[:num_frames]
         assert codes.ndim == 2 and codes.shape[0] == num_frames, (
             f"Expected ({num_frames}, Q) codes from JAX encoder, got {codes.shape}"
         )
