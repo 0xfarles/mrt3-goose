@@ -136,11 +136,25 @@ Then select `mrt3_goose_batch1` in **Hello A2A**, plug in your guitar, and jam.
 
 ---
 
+## Current Training Batches (2023 Goose Tour)
+
+All current training and evaluation batches are curated from lossless **2023** live soundboards with zero clipping and zero song overlap across splits. Full per-track tables (song, date, venue, duration, sample rate) live in [`audio/BATCHES.md`](audio/BATCHES.md):
+
+| Batch | Era / Year | Tracks | Raw Duration | Focus | Full Tracklist |
+| --- | --- | ---: | ---: | --- | --- |
+| **Batch 1** | 2023 | 17 | 6.40 hrs | Top-tier / Jam of the Year bracket heaters (`strict_clean_guitar` QA: 86 slices / 173.6 min, 84 green, 2 yellow, 0 red) | [Batch 1 table](audio/BATCHES.md#batch-1-audiobatch1) |
+| **Batch 2** | 2023 | 21 | 6.15 hrs | Melodic, chordal, and quiet-to-build dynamics + core fan-favorite jam vehicles | [Batch 2 table](audio/BATCHES.md#batch-2-audiobatch2) |
+| **Heldout Eval** | 2023 | 3 | 1.16 hrs | Unseen songs (`Tumble`, `Red Bird`, `Dripfield`) strictly excluded from training for Gate 4 ear eval | [Heldout Eval table](audio/BATCHES.md#heldout-eval-audioheldout_eval) |
+| **Combined Train (B1 + B2)** | **2023** | **38** | **12.55 hrs** | **~5.5–6 hrs clean vocal-free slices → ~28–30 hrs pitch-augmented across 7 A2A roles** | [Summary](audio/BATCHES.md#summary) |
+
+---
+
 ## Repository Layout
 
 ```text
 mrt3-goose/
 ├── AGENTS.md                   # Engineering invariants, DSP rules, and mandatory verification gates
+├── LICENSE                     # MIT License
 ├── README.md
 ├── pyproject.toml              # uv-managed dependencies & CLI entrypoints
 ├── audio/
@@ -161,6 +175,6 @@ mrt3-goose/
 
 ---
 
-## Audio & Weights Disclaimer
+## License & Audio Disclaimer
 
-This repository contains **code, configs, and text manifests only**—no copyrighted audio, soundboard recordings, pre-tokenized shards, or model weights are included or committed. Users supply their own legally owned audio and obtain Magenta RealTime 3 weights under upstream terms via `magenta-realtime`.
+Code is released under the [MIT License](LICENSE). This repository contains **code, configs, and text manifests only**—no copyrighted audio, soundboard recordings, pre-tokenized shards, or model weights are included or committed. Users supply their own legally owned audio and obtain Magenta RealTime 3 weights under upstream terms via `magenta-realtime`.

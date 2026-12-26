@@ -4,7 +4,7 @@
 Build an end-to-end pipeline to fine-tune **Magenta RealTime 3 (MRT3)** (`mrt3_base.safetensors`, 2.3B params) on demixed, lossless live Goose soundboard FLACs so it acts as a responsive, real-time jam-band rhythm section (`bass`, `drums`, `other`/keys) reacting to live electric guitar input in **Hello A2A** on Apple Silicon.
 
 ### Compute Split
-* **Local Machine (`/Users/farles/git/mrt3-goose`):** macOS Apple Silicon (MacBook Pro M5, 24 GB unified memory). Used for code development, 1-show demix prototyping, bleed QA & HTML ear-audit review, `mrt mlx export`, and live Hello A2A playback (`~/Documents/Magenta/magenta-rt-v3/models/`).
+* **Local Machine (`<repo-root>`):** macOS Apple Silicon (MacBook Pro M5, 24 GB unified memory). Used for code development, 1-show demix prototyping, bleed QA & HTML ear-audit review, `mrt mlx export`, and live Hello A2A playback (`~/Documents/Magenta/magenta-rt-v3/models/`).
 * **Cloud GPU (RunPod / Linux CUDA):**
   * **Demixing & Pre-tokenization:** RTX 4090 (24 GB) or L40S (48 GB).
   * **LoRA / SFT Training & Batch Eval:** Single A100 or H100 (80 GB).
@@ -16,7 +16,7 @@ Build an end-to-end pipeline to fine-tune **Magenta RealTime 3 (MRT3)** (`mrt3_b
 Maintain clean separation between code, configs, tests, and gitignored media/artifacts:
 
 ```text
-/Users/farles/git/mrt3-goose/
+mrt3-goose/
 ├── AGENTS.md
 ├── pyproject.toml              # Managed with uv
 ├── configs/                    # YAML configs for demix cascades, QA thresholds, LoRA runs
