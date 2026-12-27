@@ -11,6 +11,7 @@
 - **Live jam-band accompaniment on your Mac:** Plug your electric guitar into Hello A2A and play with a responsive AI rhythm section (`bass`, `drums`, `other`/keys, or any subset of the three) that reacts to your phrasing, chord changes, tension/release builds, and tempo feel in real time.
 - **Role-flexible practice & songwriting:** Solo just `drums` to lock in pocket, `bass+drums` to comp chords, or `bass+drums+other` for a full-band Type II jam—while keeping Hello A2A's live `style`, `input_audio`, and `role` guidance knobs responsive.
 - **Swappable era/band adapters:** Each trained LoRA is only ~44 MB (rank 16) to ~88 MB (rank 32), so you can maintain separate adapters for different tours/eras—or adapt the exact same pipeline to *any* live band's lossless soundboards (Grateful Dead, Phish, Khruangbin, Billy Strings, etc.).
+- **10-Second Audio Prompt Roulette for Hello A2A:** Includes a lightweight local web app (`scripts/prompt_roulette.py`) that scans your raw soundboards or guitar-free demixed slices, scores musical jam pockets (`groove`, `build`, `peak`, `quiet`), snaps windows to beat transients, and lets you roll, nudge `±5s`, and save clean 48 kHz stereo WAV prompts straight into a bank for Hello A2A.
 
 ---
 
@@ -120,6 +121,20 @@ uv run mrt3-eval data/qa/slices/<heldout_slice>/guitar.wav --models Base=mrt3_ba
 
 Then select `mrt3_goose_batch1` in **Hello A2A**, plug in your guitar, and jam.
 
+### 4. 10-Second Audio Prompt Roulette (Optional Local Web App)
+
+Hello A2A also accepts **10-second WAV audio style prompts** in addition to text prompts. `scripts/prompt_roulette.py` indexes either guitar-free demixed accompaniment slices (`data/qa/slices`) or your raw soundboard catalog (`audio/`) using fast CPU DSP scoring (filtering out silence, crowd applause, and stage banter, classifying track-relative `groove` / `build` / `peak` / `quiet` pockets, and snapping starts to local transients):
+
+```bash
+uv run python scripts/prompt_roulette.py index --index data/prompt_index.sqlite --demixed-roots data/qa/slices --raw-roots audio/batch_2022 audio/batch1 audio/batch2 --workers 8
+```
+
+Then launch the local dark-mode roulette UI (`http://127.0.0.1:8765`) to roll diversity-weighted 10-second snippets (`R`), nudge `±5s` (`←`/`→`), dismiss duds (`D`), and save clean 48 kHz stereo WAV prompts (`S`) straight into `data/a2a_prompts/`:
+
+```bash
+uv run python scripts/prompt_roulette.py serve --index data/prompt_index.sqlite --save-dir data/a2a_prompts --open
+```
+
 ---
 
 ## CLI Reference
@@ -135,6 +150,7 @@ Then select `mrt3_goose_batch1` in **Hello A2A**, plug in your guitar, and jam.
 | `mrt3-train` | Functional JAX/Flax temporal-decoder LoRA SFT loop with `remat`, grad accumulation, and val tracking |
 | `mrt3-export` | Merge LoRA adapter into `mrt3_base.safetensors` and run `mrt mlx export` for Apple Silicon |
 | `mrt3-eval` | Batch offline A2A rendering across candidate checkpoints + side-by-side HTML ear-eval player |
+| `scripts/prompt_roulette.py` | Index soundboards/slices and serve the local 10s Hello A2A Audio Prompt Roulette web app |
 
 ---
 
@@ -166,13 +182,16 @@ mrt3-goose/
 ├── audio/
 │   └── BATCHES.md              # Text manifest of curated batches (all audio files are gitignored)
 ├── configs/                    # YAML configs for demix profiles, QA thresholds, augment, tokenize, LoRA
-├── scripts/cloud/              # Vast.ai / RunPod bootstrap, sync, prep, Gate 3 overfit, and train scripts
+├── scripts/
+│   ├── prompt_roulette.py      # CLI + local web UI for 10s Hello A2A audio prompt roulette
+│   └── cloud/                  # Vast.ai / RunPod bootstrap, sync, prep, Gate 3 overfit, and train scripts
 ├── src/mrt3_goose/
 │   ├── audio.py                # Strict 48 kHz stereo PCM I/O, soxr VHQ resampling, parity assertions
 │   ├── cli/                    # 9 mrt3-* CLI entrypoints
 │   ├── demix/                  # Two-stage audio-separator cascade + ensembling + dereverb
 │   ├── qa/                     # Vocal-free slicing, bidirectional bleed scoring, HTML worst-5s audit UI
 │   ├── augment/                # Locked multi-stem Rubber Band pitch shifter
+│   ├── prompts/                # 10s DSP window scorer, SQLite diversity sampler, stdlib HTTP UI server
 │   ├── tokenize/               # 8-frame lookahead alignment, MLX/JAX SpectroStream, MusicCoCa sharder
 │   ├── train/                  # Functional LoRA, teacher-forced forward pass, parity checker, SFT loop
 │   └── export/                 # Safe LoRA merge, mrt mlx export wrapper, batch A/B HTML eval
