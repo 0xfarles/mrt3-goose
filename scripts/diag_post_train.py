@@ -17,6 +17,7 @@ quantization noise) against `mrt3_base` and candidate LoRAs:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import re
 from pathlib import Path
@@ -143,15 +144,13 @@ def main() -> int:
     val_orig = [s for s in val_shards if not is_pitch_shifted_shard(s.slice_id)]
     probe_shards = (val_orig or val_shards)[: args.max_val_windows]
 
-    models: list[tuple[str, dict]] = [("BASE", bp)]
+    specs: list[tuple[str, Path | None, float]] = [("BASE", None, 1.0)]
     show_strength_tag = len(args.strengths) > 1 or any(abs(s - 1.0) > 1e-9 for s in args.strengths)
     for spec in args.adapters:
         label, path_str = spec.split("=", 1)
-        lp, lcfg = load_lora_safetensors(Path(path_str.strip()))
         for strength in args.strengths:
-            eff_cfg = scaled_lora_config(lcfg, strength)
             tag = f"{label.strip()}@{strength:.2f}" if show_strength_tag else label.strip()
-            models.append((tag, apply_lora_deltas(bp, lp, eff_cfg)))
+            specs.append((tag, Path(path_str.strip()), float(strength)))
 
     results: dict[str, object] = {
         "dtype": args.dtype,
@@ -161,11 +160,6 @@ def main() -> int:
         "finding6_pitch_shift_paired": {},
     }
 
-    # --- Finding #1: Distilled CFG Knob Sensitivity KL (in-range + plain-vs-guided + control) ---
-    print(
-        f"=== [FINDING #1] DISTILLED CFG KNOB SENSITIVITY KL ({args.dtype}, nats) ===",
-        flush=True,
-    )
     sweeps = {
         # In-range trained sweeps (tests flattening directly inside the trained manifold)
         "in_role_2.0_4.0": ((1.4, 0.6, 2.0), (1.4, 0.6, 4.0)),
@@ -177,7 +171,19 @@ def main() -> int:
         # Adjacent-bin noise-floor control
         "ctrl_audio_adj": ((1.4, 0.6, 3.6), (1.4, 0.7, 3.6)),
     }
-    for label, params in models:
+
+    # Evaluate one candidate at a time so GPU VRAM stays O(1) across any number of adapters
+    n_probe = len(probe_shards)
+    print(f"Probing {len(specs)} models ({args.dtype}, {n_probe} val windows)...", flush=True)
+    for idx_m, (label, adapter_path, strength) in enumerate(specs, start=1):
+        if adapter_path is None:
+            params = bp
+        else:
+            lp, lcfg = load_lora_safetensors(adapter_path)
+            eff_cfg = scaled_lora_config(lcfg, strength)
+            params = apply_lora_deltas(bp, lp, eff_cfg)
+
+        # Finding #1: Distilled CFG Knob Sensitivity KL
         kl_res: dict[str, float] = {}
         for sname, (c0, c1) in sweeps.items():
             kls = []
@@ -189,17 +195,8 @@ def main() -> int:
                 kls.append(_kl_logits(lg1, lg0))
             kl_res[sname] = round(float(np.mean(kls)), 5)
         results["finding1_knob_kl"][label] = kl_res
-        print(
-            f"  {label:12s} | IN-RANGE role={kl_res['in_role_2.0_4.0']:.4f} "
-            f"aud={kl_res['in_audio_0.3_1.4']:.4f} sty={kl_res['in_style_0.6_2.6']:.4f} "
-            f"| 0->def={kl_res['all_0_vs_def']:.4f} aud0->2={kl_res['audio_0_vs_2']:.4f} "
-            f"| ctrl={kl_res['ctrl_audio_adj']:.5f}",
-            flush=True,
-        )
 
-    # --- Finding #2: dad_alpha 1.0 (Hello A2A) vs 0.9 (eval_weighting default) ---
-    print("\n=== [FINDING #2] VAL LOSS AT dad_alpha=1.0 (Hello A2A) vs 0.9 ===", flush=True)
-    for label, params in models:
+        # Finding #2: dad_alpha 1.0 vs 0.9
         alpha_res: dict[str, dict[str, float]] = {}
         for alpha in (1.0, 0.9):
             ls, cs, fs = [], [], []
@@ -215,22 +212,8 @@ def main() -> int:
                 "fine": round(float(np.mean(fs)), 4),
             }
         results["finding2_dad_alpha"][label] = alpha_res
-        a10, a09 = alpha_res["alpha_1.0"], alpha_res["alpha_0.9"]
-        print(
-            f"  {label:12s} | alpha=1.0: loss={a10['loss']:.4f} "
-            f"(c={a10['coarse']:.4f} f={a10['fine']:.4f}) "
-            f"| alpha=0.9: loss={a09['loss']:.4f} "
-            f"(c={a09['coarse']:.4f} f={a09['fine']:.4f})",
-            flush=True,
-        )
 
-    # --- Finding #4: Input-Listening Delta (Real vs Masked & Shuffled Guitar, alpha=1.0) ---
-    print(
-        "\n=== [FINDING #4] GUITAR LISTENING DELTA (CE_masked/shuf - CE_real, higher=listens) ===",
-        flush=True,
-    )
-    n_probe = len(probe_shards)
-    for label, params in models:
+        # Finding #4: Input-Listening Delta + plain0/guided CE
         listen_res: dict[str, float] = {}
         for cfg_name, cfg_tup in (("plain0", (0.0, 0.0, 0.0)), ("guided", (1.4, 0.6, 3.6))):
             real_ces, d_mask, d_shuf = [], [], []
@@ -262,7 +245,52 @@ def main() -> int:
             )
         results["finding4_input_listening"][label] = listen_res
         print(
-            f"  {label:16s} | plain0: ce={listen_res['plain0_real_ce']:.4f} "
+            f"  [{idx_m:2d}/{len(specs)}] {label:22s} | aud_KL={kl_res['in_audio_0.3_1.4']:.4f} "
+            f"sty_KL={kl_res['in_style_0.6_2.6']:.4f} | "
+            f"p0_ce={listen_res['plain0_real_ce']:.4f} "
+            f"g_mask={listen_res['guided_mask_delta']:+.4f} "
+            f"g_shuf={listen_res['guided_shuf_delta']:+.4f}",
+            flush=True,
+        )
+
+        if adapter_path is not None:
+            del params, lp
+            gc.collect()
+
+    print(
+        f"\n=== [FINDING #1] DISTILLED CFG KNOB SENSITIVITY KL ({args.dtype}, nats) ===",
+        flush=True,
+    )
+    for label, _, _ in specs:
+        kl_res = results["finding1_knob_kl"][label]
+        print(
+            f"  {label:22s} | IN-RANGE role={kl_res['in_role_2.0_4.0']:.4f} "
+            f"aud={kl_res['in_audio_0.3_1.4']:.4f} sty={kl_res['in_style_0.6_2.6']:.4f} "
+            f"| 0->def={kl_res['all_0_vs_def']:.4f} aud0->2={kl_res['audio_0_vs_2']:.4f} "
+            f"| ctrl={kl_res['ctrl_audio_adj']:.5f}",
+            flush=True,
+        )
+
+    print("\n=== [FINDING #2] VAL LOSS AT dad_alpha=1.0 (Hello A2A) vs 0.9 ===", flush=True)
+    for label, _, _ in specs:
+        alpha_res = results["finding2_dad_alpha"][label]
+        a10, a09 = alpha_res["alpha_1.0"], alpha_res["alpha_0.9"]
+        print(
+            f"  {label:22s} | alpha=1.0: loss={a10['loss']:.4f} "
+            f"(c={a10['coarse']:.4f} f={a10['fine']:.4f}) "
+            f"| alpha=0.9: loss={a09['loss']:.4f} "
+            f"(c={a09['coarse']:.4f} f={a09['fine']:.4f})",
+            flush=True,
+        )
+
+    print(
+        "\n=== [FINDING #4] GUITAR LISTENING DELTA (CE_masked/shuf - CE_real, higher=listens) ===",
+        flush=True,
+    )
+    for label, _, _ in specs:
+        listen_res = results["finding4_input_listening"][label]
+        print(
+            f"  {label:22s} | plain0: ce={listen_res['plain0_real_ce']:.4f} "
             f"mask_d={listen_res['plain0_mask_delta']:+.4f} "
             f"shuf_d={listen_res['plain0_shuf_delta']:+.4f} "
             f"| guided: ce={listen_res['guided_real_ce']:.4f} "
