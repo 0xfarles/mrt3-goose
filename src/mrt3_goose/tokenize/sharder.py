@@ -205,13 +205,15 @@ def mix_role_stems(
     role_name: str,
     *,
     other_gain_db: float = 0.0,
+    mix_attenuation_db: float = 0.0,
 ) -> np.ndarray:
     """Linearly sum canonical 48 kHz stereo stems for a given MRT3 A2A role.
 
     Strictly preserves exact sample-count parity and avoids any independent timing
     edits or destructive post-DSP (AGENTS.md Rules 3.3, 3.4, 3.6). When
-    `other_gain_db != 0.0`, applies a scalar linear gain to the `other` stem before
-    summing (with soft peak safety at 0.98 only if the sum exceeds full scale).
+    `other_gain_db != 0.0` or `mix_attenuation_db != 0.0`, applies uniform linear gains
+    across every role (never per-role/per-slice peak rescaling) and fails loudly if the
+    boosted mix clips above `0.999` so all roles remain level-consistent.
     """
     if role_name not in ROLE_STEM_COMPONENTS:
         raise ValueError(f"Unknown role '{role_name}'.")
@@ -219,6 +221,7 @@ def mix_role_stems(
     ref_shape = stems[components[0]].shape
     acc = np.zeros(ref_shape, dtype=np.float64)
     other_scale = 10.0 ** (float(other_gain_db) / 20.0) if other_gain_db != 0.0 else 1.0
+    mix_scale = 10.0 ** (-float(mix_attenuation_db) / 20.0) if mix_attenuation_db != 0.0 else 1.0
     for comp in components:
         arr = stems[comp]
         assert arr.shape == ref_shape, (
@@ -229,10 +232,18 @@ def mix_role_stems(
             acc += arr.astype(np.float64) * other_scale
         else:
             acc += arr.astype(np.float64)
-    if other_scale != 1.0 and acc.size:
+    if mix_scale != 1.0:
+        acc *= mix_scale
+    if (other_scale != 1.0 or mix_scale != 1.0) and acc.size:
         peak = float(np.max(np.abs(acc)))
-        if peak > 0.98:
-            acc *= 0.98 / peak
+        if peak > 0.999:
+            need_db = float(20.0 * np.log10(peak / 0.98))
+            raise ValueError(
+                f"Role '{role_name}' clipped at peak={peak:.4f} with "
+                f"other_gain_db={other_gain_db}, mix_attenuation_db={mix_attenuation_db}. "
+                f"Re-run with a uniform --mix-attenuation-db >= {mix_attenuation_db + need_db:.2f} "
+                "so all roles share one consistent level."
+            )
     mixed = np.ascontiguousarray(acc, dtype=np.float32)
     assert np.isfinite(mixed).all(), f"Non-finite values produced while mixing role '{role_name}'."
     return mixed
@@ -243,8 +254,10 @@ def verify_existing_shard(
     *,
     expected_roles: Sequence[str],
     expected_frames: int,
+    expected_other_gain_db: float | None = None,
+    expected_mix_attenuation_db: float | None = None,
 ) -> tuple[bool, str, int]:
-    """Verify an existing `.npz` shard has all required keys, shapes, and valid token bounds."""
+    """Verify an existing `.npz` shard has all required keys, shapes, bounds, and gain settings."""
     if not shard_path.exists():
         return False, "missing", 0
     try:
@@ -261,6 +274,26 @@ def verify_existing_shard(
             missing = required - keys
             if missing:
                 return False, f"missing keys {sorted(missing)}", 0
+
+            meta = json.loads(str(np.asarray(data["metadata_json"]).item()))
+            if expected_other_gain_db is not None:
+                got_og = float(meta.get("other_gain_db", 0.0))
+                if abs(got_og - float(expected_other_gain_db)) > 1e-6:
+                    return (
+                        False,
+                        f"gain mismatch: shard other_gain_db={got_og} != "
+                        f"requested {expected_other_gain_db}",
+                        0,
+                    )
+            if expected_mix_attenuation_db is not None:
+                got_ma = float(meta.get("mix_attenuation_db", 0.0))
+                if abs(got_ma - float(expected_mix_attenuation_db)) > 1e-6:
+                    return (
+                        False,
+                        f"gain mismatch: shard mix_attenuation_db={got_ma} != "
+                        f"requested {expected_mix_attenuation_db}",
+                        0,
+                    )
 
             guitar = data["guitar_tokens"]
             if guitar.shape != (expected_frames, INPUT_RVQ_LEVELS):
@@ -405,11 +438,18 @@ def shard_slices(
         shard_path = out_dir / f"{cand.slice_id}.npz"
 
         if not overwrite:
-            valid, _, existing_style_wins = verify_existing_shard(
+            valid, verify_reason, existing_style_wins = verify_existing_shard(
                 shard_path,
                 expected_roles=cfg.roles,
                 expected_frames=num_frames,
+                expected_other_gain_db=cfg.other_gain_db,
+                expected_mix_attenuation_db=cfg.mix_attenuation_db,
             )
+            if not valid and verify_reason.startswith("gain mismatch"):
+                raise ValueError(
+                    f"Existing shard '{shard_path}' has incompatible mix settings "
+                    f"({verify_reason}). Use a separate --out-dir or pass --overwrite."
+                )
             if valid:
                 logger.info(
                     "[%d/%d] SKIP valid shard %s (%.1fs, %d frames)",
@@ -493,7 +533,12 @@ def shard_slices(
 
         full_accomp_audio: np.ndarray | None = None
         for role_name in cfg.roles:
-            role_audio = mix_role_stems(stems, role_name, other_gain_db=cfg.other_gain_db)
+            role_audio = mix_role_stems(
+                stems,
+                role_name,
+                other_gain_db=cfg.other_gain_db,
+                mix_attenuation_db=cfg.mix_attenuation_db,
+            )
             if role_name == "bass+drums+other":
                 full_accomp_audio = role_audio
             role_codes = spectrostream_encoder.encode(
@@ -506,7 +551,10 @@ def shard_slices(
 
         if full_accomp_audio is None:
             full_accomp_audio = mix_role_stems(
-                stems, "bass+drums+other", other_gain_db=cfg.other_gain_db
+                stems,
+                "bass+drums+other",
+                other_gain_db=cfg.other_gain_db,
+                mix_attenuation_db=cfg.mix_attenuation_db,
             )
 
         style_tokens = style_encoder.encode_audio_windows(
@@ -539,6 +587,9 @@ def shard_slices(
             "codec_backend": spectrostream_encoder.backend_name,
             "demix_profile": cfg.demix_profile,
             "other_gain_db": float(cfg.other_gain_db),
+            "mix_attenuation_db": float(cfg.mix_attenuation_db),
+            "other_rms_dbfs": cand.qa_metrics.get("other_rms_dbfs"),
+            "target_other_to_sum_db": cand.qa_metrics.get("target_other_to_sum_db"),
         }
         arrays["style_tokens"] = np.ascontiguousarray(style_tokens, dtype=np.uint16)
         arrays["style_hop_frames"] = np.asarray(style_hop_frames, dtype=np.int32)

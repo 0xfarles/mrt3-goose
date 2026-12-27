@@ -50,7 +50,8 @@ run_if_missing() {
     --checkpoint "${CKPT}" \
     --shards-dir "${SHARDS_DIR}" \
     --out-dir "${out_dir}" \
-    -- --dropout --max-shifted-prob 0.0 --window-frames 1000 --eval-dad-alpha 1.0 "$@"
+    -- --dropout --max-shifted-prob 0.0 --window-frames 1000 --eval-dad-alpha 1.0 \
+    --style-suffix-prob-k4 0.0 --style-suffix-prob-k6 0.50 --style-suffix-prob-k12 0.35 "$@"
 }
 
 # 1. Depth-only to 2,000 steps (find val-loss U-turn point on 20 songs)

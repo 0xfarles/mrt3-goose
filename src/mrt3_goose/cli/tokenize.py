@@ -112,6 +112,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional scalar dB gain applied to `other` stem in role sums (default: 0.0).",
     )
     parser.add_argument(
+        "--mix-attenuation-db",
+        type=float,
+        default=None,
+        help=(
+            "Uniform dB attenuation applied identically to all role mixes for headroom "
+            "(default: 0.0; prevents clipping when using positive --other-gain-db)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate 48 kHz parity and print planned shard work without loading codecs.",
@@ -139,6 +148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = replace(cfg, demix_profile=args.demix_profile)
     if args.other_gain_db is not None:
         cfg = replace(cfg, other_gain_db=float(args.other_gain_db))
+    if args.mix_attenuation_db is not None:
+        cfg = replace(cfg, mix_attenuation_db=float(args.mix_attenuation_db))
     if args.include_yellow and "yellow" not in cfg.include_buckets:
         cfg = replace(cfg, include_buckets=(*cfg.include_buckets, "yellow"))
 

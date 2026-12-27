@@ -45,7 +45,7 @@ class BleedReport:
     other_active_ratio: float
     other_rms_dbfs: float
     guitar_rms_dbfs: float
-    bleed_direction: str  # "guitar->other" | "other->guitar" | "silent_other" | "quiet_other"
+    bleed_direction: str  # "guitar->other" | "other->guitar" | "silent_other"
     worst_5s_start_sec: float
     worst_5s_end_sec: float
     worst_5s_coherence: float
@@ -145,8 +145,9 @@ def classify_bucket(
     Checks:
     - Whole-slice forward (`guitar->other`) and reverse (`other->guitar`) fine-bin coherence.
     - Worst 5-second window coherence (`worst_5s_coherence`) so localized ghosts cannot pass green.
-    - Dead-stem guardrail (`other_rms_dbfs < min_other_rms_dbfs` -> `red`) and keys-presence
-      guardrail (`other_rms_dbfs < green_min_other_rms_dbfs` -> `yellow`).
+    - Dead-stem guardrail (`other_rms_dbfs < min_other_rms_dbfs` -> `red`). Note that quiet-but-
+      non-dead keys are recorded via `other_rms_dbfs` / `target_other_to_sum_db` for downstream
+      sampler weighting rather than dropping otherwise clean `bass`/`drums` slices from `green`.
     - High silent_leakage_dbfs alone (with low spectral coherence) often means continuous
       organ/synth chords without rests during a peak, so it routes to `yellow` (ear-check)
       rather than auto-dropping as `red`.
@@ -166,8 +167,6 @@ def classify_bucket(
         )
     ):
         return "red"
-    if other_rms_dbfs is not None and other_rms_dbfs < buckets.green_min_other_rms_dbfs:
-        return "yellow"
     if (
         worst_5s_coherence is not None
         and worst_5s_coherence > buckets.green_max_worst_5s_coherence
@@ -320,7 +319,13 @@ def score_slice_bleed(
     best_end_sec = min(cfg.worst_window_sec, slice_dur_sec)
     best_coh = max(coherence, rev_coherence)
     max_fwd_5s_coh = coherence
+    max_fwd_start_sec = best_start_sec
+    max_fwd_end_sec = best_end_sec
+    max_fwd_leak_db = silent_leak_db
     max_rev_5s_coh = rev_coherence
+    max_rev_start_sec = best_start_sec
+    max_rev_end_sec = best_end_sec
+    max_rev_leak_db = rev_silent_leak_db
     best_leak_db = silent_leak_db
     best_score = -1.0
 
@@ -338,6 +343,8 @@ def score_slice_bleed(
         max_rev_5s_coh = 0.0
         for f0 in candidates:
             f1 = f0 + win_frames
+            win_start = min(f0 * hop_sec, max(0.0, slice_dur_sec - cfg.worst_window_sec))
+            win_end = min(win_start + cfg.worst_window_sec, slice_dur_sec)
             w_coh = _compute_band_coherence(
                 g_band[:, :, f0:f1],
                 o_band[:, :, f0:f1],
@@ -362,10 +369,16 @@ def score_slice_bleed(
             )
             # Only gate peak 5s coherence on windows where the leaking source is actually active
             # (prevents silent-keys windows containing faint guitar residue from spiking w_rev_coh)
-            if w_active >= 0.10:
-                max_fwd_5s_coh = max(max_fwd_5s_coh, w_coh)
-            if w_other_active >= 0.20:
-                max_rev_5s_coh = max(max_rev_5s_coh, w_rev_coh)
+            if w_active >= 0.10 and w_coh > max_fwd_5s_coh:
+                max_fwd_5s_coh = w_coh
+                max_fwd_start_sec = win_start
+                max_fwd_end_sec = win_end
+                max_fwd_leak_db = w_leak
+            if w_other_active >= 0.20 and w_rev_coh > max_rev_5s_coh:
+                max_rev_5s_coh = w_rev_coh
+                max_rev_start_sec = win_start
+                max_rev_end_sec = win_end
+                max_rev_leak_db = w_rev_leak
             w_score, w_dir = _composite_bleed_score(
                 w_coh, w_leak, cfg.buckets, reverse_coherence=w_rev_coh
             )
@@ -378,19 +391,33 @@ def score_slice_bleed(
                 best_score = w_score
                 best_coh = w_rev_coh if w_dir == "other->guitar" else w_coh
                 best_leak_db = w_rev_leak if w_dir == "other->guitar" else w_leak
-                best_start_sec = min(
-                    f0 * hop_sec,
-                    max(0.0, slice_dur_sec - cfg.worst_window_sec),
-                )
-                best_end_sec = min(best_start_sec + cfg.worst_window_sec, slice_dur_sec)
+                best_start_sec = win_start
+                best_end_sec = win_end
 
     # Peak 5s coherence used for bucket gating: forward guitar->other ghosts plus
     # severe localized reverse bursts (above red_min_reverse_coherence).
-    max_window_coh = (
-        max(max_fwd_5s_coh, max_rev_5s_coh)
-        if max_rev_5s_coh >= cfg.buckets.red_min_reverse_coherence
-        else max_fwd_5s_coh
-    )
+    rev_gated = max_rev_5s_coh >= cfg.buckets.red_min_reverse_coherence
+    if rev_gated and max_rev_5s_coh >= max_fwd_5s_coh:
+        max_window_coh = max_rev_5s_coh
+        gate_start_sec, gate_end_sec, gate_leak_db = (
+            max_rev_start_sec,
+            max_rev_end_sec,
+            max_rev_leak_db,
+        )
+    else:
+        max_window_coh = max_fwd_5s_coh
+        gate_start_sec, gate_end_sec, gate_leak_db = (
+            max_fwd_start_sec,
+            max_fwd_end_sec,
+            max_fwd_leak_db,
+        )
+
+    # Ensure the audit HTML extracts the exact 5s window that gated the slice out of green
+    if max_window_coh > cfg.buckets.green_max_worst_5s_coherence:
+        best_start_sec = gate_start_sec
+        best_end_sec = gate_end_sec
+        best_coh = max_window_coh
+        best_leak_db = gate_leak_db
 
     other_rms = rms_dbfs(other_slice)
     guitar_rms = rms_dbfs(guitar_slice)
@@ -425,11 +452,6 @@ def score_slice_bleed(
     )
     if other_rms < cfg.buckets.min_other_rms_dbfs:
         bleed_direction = "silent_other"
-    elif (
-        other_rms < cfg.buckets.green_min_other_rms_dbfs
-        and max_window_coh <= cfg.buckets.green_max_worst_5s_coherence
-    ):
-        bleed_direction = "quiet_other"
     bucket = classify_bucket(
         coherence,
         silent_leak_db,

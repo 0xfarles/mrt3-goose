@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from mrt3_goose.audio import TARGET_SAMPLE_RATE
 from mrt3_goose.config import load_qa_config
@@ -196,7 +197,7 @@ def test_quiet_forward_bleed_does_not_false_trigger_reverse_coherence() -> None:
     cfg = load_qa_config().bleed
     dur = 12.0
     guitar = make_harmonic_stereo(dur, [587.33, 880.0, 1760.0], amp=0.45)
-    # 5% faint guitar residue in `other` (~-40 dBFS, no keys present) with zero reverse bleed
+    # 5% faint guitar residue in `other` (~-40 dBFS) with zero reverse bleed
     faint_bleed_other = (0.05 * guitar).astype(np.float32)
     rep = score_slice_bleed(_dummy_segment("quiet_fwd", dur), guitar, faint_bleed_other, cfg)
 
@@ -204,22 +205,24 @@ def test_quiet_forward_bleed_does_not_false_trigger_reverse_coherence() -> None:
     assert rep.reverse_stft_coherence < 0.10, (
         f"Quiet forward bleed falsely inflated reverse_stft_coherence: {rep.reverse_stft_coherence}"
     )
-    # Keys-presence guard routes < -38 dBFS `other` to yellow rather than silent green
-    assert rep.other_rms_dbfs < cfg.buckets.green_min_other_rms_dbfs
-    assert rep.bucket == "yellow"
-    assert rep.bleed_direction == "quiet_other"
+    # Clean bass/drums slices with quiet non-dead keys remain green (recorded in other_rms_dbfs)
+    assert rep.other_rms_dbfs > cfg.buckets.min_other_rms_dbfs
+    assert rep.bucket == "green"
 
 
-def test_worst_5s_window_coherence_blocks_localized_ghost_from_green() -> None:
-    """A clean 45s slice with one localized 5s guitar ghost must NOT pass green."""
+def test_worst_5s_window_coherence_blocks_ghost_and_aligns_audit_clip() -> None:
+    """Localized 5s guitar ghost blocks green AND aligns worst_5s clip to that exact burst."""
     cfg = load_qa_config().bleed
     sr = TARGET_SAMPLE_RATE
     dur = 45.0
     guitar, clean_keys = make_synthetic_guitar_and_keys(duration_sec=dur)
     other = clean_keys.copy()
+    # Add a loud continuous clean organ pad at t=0..15s (high leakage, zero coherence)
+    organ = make_harmonic_stereo(15.0, [329.63, 415.30, 493.88], amp=0.35)
+    other[: 15 * sr] = (other[: 15 * sr] + organ).astype(np.float32)
 
-    # Moderate localized 5s bleed burst: whole-slice average stays < 0.25, but peak 5s > 0.25
-    a, b = int(20.0 * sr), int(25.0 * sr)
+    # Inject a localized 5s guitar ghost at t=30..35s (whole-slice avg < 0.25, 5s peak > 0.25)
+    a, b = int(30.0 * sr), int(35.0 * sr)
     other[a:b] = (other[a:b] + 0.35 * guitar[a:b]).astype(np.float32)
 
     rep = score_slice_bleed(_dummy_segment("local_ghost", dur), guitar, other, cfg)
@@ -227,6 +230,11 @@ def test_worst_5s_window_coherence_blocks_localized_ghost_from_green() -> None:
     assert rep.max_5s_coherence is not None
     assert rep.max_5s_coherence > cfg.buckets.green_max_worst_5s_coherence
     assert rep.bucket in ("yellow", "red")
+    # Audit window MUST point to the 30..35s ghost that gated the bucket, not the 0..15s organ
+    assert abs(rep.worst_5s_start_sec - 30.0) <= 1.0, (
+        f"Expected audit clip aligned to gating ghost at 30s, got {rep.worst_5s_start_sec}s"
+    )
+    assert rep.worst_5s_coherence == pytest.approx(rep.max_5s_coherence, abs=1e-4)
 
 
 def test_target_sum_rms_and_band_balance_recorded_when_rhythm_stems_supplied() -> None:

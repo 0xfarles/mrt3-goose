@@ -39,12 +39,16 @@ EVAL_OUT="data/checkpoints/ablation_2022_eval"
 
 COMMON_ARGS=(
   --dad-alpha 1.0
+  --eval-dad-alpha 1.0
   --dropout
   --max-shifted-prob 0.0
   --window-frames 1000
   --max-steps 600
   --save-every 100
   --eval-every 100
+  --style-suffix-prob-k4 0.0
+  --style-suffix-prob-k6 0.50
+  --style-suffix-prob-k12 0.35
 )
 
 CFG_PLAIN_MASK_ARGS=(
@@ -77,18 +81,24 @@ run_arm() {
     -- "${COMMON_ARGS[@]}" "$@"
 }
 
-# --- Stage 1: Train all 5 ablation arms ---
+# --- Stage 1: Train all 5 ablation arms (pinned explicitly independent of default YAML) ---
 run_arm "arm1_poscfg" \
-  --decoder-token-dropout 0.15 --rank 16 --alpha 32 --lr 3e-5
+  --target-scope temporal_decoder --decoder-token-dropout 0.15 \
+  --style-range 0.6 2.6 --audio-range 0.3 1.4 --role-range 2.0 4.0 \
+  --style-mask-prob 0.0 --guitar-mask-prob 0.0 --role-mask-prob 0.0 \
+  --rank 16 --alpha 32 --lr 3e-5
 
 run_arm "arm2_cfgplain" \
-  --decoder-token-dropout 0.15 "${CFG_PLAIN_MASK_ARGS[@]}" --rank 16 --alpha 32 --lr 3e-5
+  --target-scope temporal_decoder --decoder-token-dropout 0.15 \
+  "${CFG_PLAIN_MASK_ARGS[@]}" --rank 16 --alpha 32 --lr 3e-5
 
 run_arm "arm3_noself" \
-  --decoder-token-dropout 0.15 "${CFG_PLAIN_MASK_ARGS[@]}" --no-self-attn --rank 16 --alpha 32 --lr 3e-5
+  --target-scope temporal_decoder --decoder-token-dropout 0.15 \
+  "${CFG_PLAIN_MASK_ARGS[@]}" --no-self-attn --rank 16 --alpha 32 --lr 3e-5
 
 run_arm "arm4_depth" \
-  --target-scope depth_decoder "${CFG_PLAIN_MASK_ARGS[@]}" --rank 32 --alpha 64 --lr 5e-5
+  --target-scope depth_decoder --decoder-token-dropout 0.0 \
+  "${CFG_PLAIN_MASK_ARGS[@]}" --rank 32 --alpha 64 --lr 5e-5
 
 run_arm "arm5_ffn_dep" \
   --target-scope temporal_decoder_and_depth --decoder-token-dropout 0.15 \

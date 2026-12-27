@@ -192,7 +192,6 @@ class BleedBucketsConfig:
     green_max_worst_5s_coherence: float = 0.25
     red_min_worst_5s_coherence: float = 0.55
     min_other_rms_dbfs: float = -70.0
-    green_min_other_rms_dbfs: float = -38.0
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.green_max_coherence < self.red_min_coherence <= 1.0):
@@ -213,8 +212,6 @@ class BleedBucketsConfig:
             )
         if self.green_max_leakage_dbfs >= self.red_min_leakage_dbfs:
             raise ValueError("Expected green_max_leakage_dbfs < red_min_leakage_dbfs.")
-        if self.min_other_rms_dbfs > self.green_min_other_rms_dbfs:
-            raise ValueError("Expected min_other_rms_dbfs <= green_min_other_rms_dbfs.")
 
 
 @dataclass(frozen=True)
@@ -282,6 +279,7 @@ class TokenizeConfig:
     include_audit_decisions: tuple[str, ...] = ("keep",)
     demix_profile: str = "unknown"
     other_gain_db: float = 0.0
+    mix_attenuation_db: float = 0.0
     out_dir: str = "data/shards"
 
     def __post_init__(self) -> None:

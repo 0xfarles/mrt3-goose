@@ -188,6 +188,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Train at plain-conditional CFG point (0, 0, 0) to test distilled guidance retention.",
     )
     parser.add_argument(
+        "--style-range",
+        type=float,
+        nargs=2,
+        metavar=("LOW", "HIGH"),
+        default=None,
+        help="Override style CFG sampling range (e.g. 0.6 2.6).",
+    )
+    parser.add_argument(
+        "--audio-range",
+        type=float,
+        nargs=2,
+        metavar=("LOW", "HIGH"),
+        default=None,
+        help="Override input-audio CFG sampling range (e.g. 0.3 1.4).",
+    )
+    parser.add_argument(
+        "--role-range",
+        type=float,
+        nargs=2,
+        metavar=("LOW", "HIGH"),
+        default=None,
+        help="Override target-role CFG sampling range (e.g. 2.0 4.0).",
+    )
+    parser.add_argument(
+        "--style-suffix-prob-k4",
+        type=float,
+        default=None,
+        help="Override probability of masking style RVQ levels to Hello A2A default k=4.",
+    )
+    parser.add_argument(
+        "--style-suffix-prob-k6",
+        type=float,
+        default=None,
+        help="Override probability of masking style RVQ levels to k=6.",
+    )
+    parser.add_argument(
+        "--style-suffix-prob-k12",
+        type=float,
+        default=None,
+        help="Override probability of keeping all 12 style RVQ levels.",
+    )
+    parser.add_argument(
         "--dropout",
         dest="dropout_override",
         action="store_true",
@@ -262,6 +304,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             audio_range=(0.0, 0.0),
             role_range=(0.0, 0.0),
         )
+    if args.style_range is not None:
+        data = replace(data, style_range=(float(args.style_range[0]), float(args.style_range[1])))
+    if args.audio_range is not None:
+        data = replace(data, audio_range=(float(args.audio_range[0]), float(args.audio_range[1])))
+    if args.role_range is not None:
+        data = replace(data, role_range=(float(args.role_range[0]), float(args.role_range[1])))
+    if args.style_suffix_prob_k4 is not None:
+        data = replace(data, style_suffix_prob_k4=float(args.style_suffix_prob_k4))
+    if args.style_suffix_prob_k6 is not None:
+        data = replace(data, style_suffix_prob_k6=float(args.style_suffix_prob_k6))
+    if args.style_suffix_prob_k12 is not None:
+        data = replace(data, style_suffix_prob_k12=float(args.style_suffix_prob_k12))
     if args.style_mask_prob is not None:
         data = replace(data, style_mask_prob=args.style_mask_prob)
     if args.guitar_mask_prob is not None:
