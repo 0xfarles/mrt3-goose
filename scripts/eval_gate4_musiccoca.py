@@ -53,6 +53,26 @@ from mrt3_goose.train.lora import (
 )
 
 
+class _CachingEmbedder:
+    """Memoizes MusicCoCa embeddings across candidates for identical WAV arrays and prompts."""
+
+    def __init__(self, inner: MusicCoCaEmbeddingBackend) -> None:
+        self._inner = inner
+        self._audio: dict[tuple[int, tuple[int, ...]], np.ndarray] = {}
+        self._text: dict[str, np.ndarray] = {}
+
+    def embed_audio_48k(self, audio_48k_stereo: np.ndarray) -> np.ndarray:
+        key = (id(audio_48k_stereo), audio_48k_stereo.shape)
+        if key not in self._audio:
+            self._audio[key] = self._inner.embed_audio_48k(audio_48k_stereo)
+        return self._audio[key]
+
+    def embed_text(self, text: str) -> np.ndarray:
+        if text not in self._text:
+            self._text[text] = self._inner.embed_text(text)
+        return self._text[text]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Gate 4 MusicCoCa G2/G3 + DSP checkpoint triage.")
     ap.add_argument("--checkpoint", type=Path, required=True, help="Path to mrt3_base.safetensors")
@@ -192,7 +212,7 @@ def main() -> int:
         return wav, raw
 
     style_enc = MusicCoCaStyleEncoder(magenta_home=args.magenta_home)
-    embedder = MusicCoCaEmbeddingBackend(magenta_home=args.magenta_home)
+    embedder = _CachingEmbedder(MusicCoCaEmbeddingBackend(magenta_home=args.magenta_home))
 
     n_g2 = int(round(args.seconds * 25))
     n_g3 = int(round(args.g3_seconds * 25))
