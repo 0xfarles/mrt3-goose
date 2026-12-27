@@ -56,21 +56,34 @@ def _kl_logits(logits_p: jax.Array, logits_q: jax.Array) -> float:
     return float(jnp.mean(kl))
 
 
-def _make_window(loaded, role: str, window_frames: int, cfg_tuple: tuple[float, float, float]):
+def _make_window(
+    loaded,
+    role: str,
+    window_frames: int,
+    cfg_tuple: tuple[float, float, float],
+    *,
+    mask_guitar: bool = False,
+    override_guitar_tokens: np.ndarray | None = None,
+):
     sh = loaded.shard
     ga, ta = align_input_and_target(sh.guitar_tokens, sh.role_tokens[role], lookahead_frames=8)
     w = min(window_frames, ga.shape[0])
+    if override_guitar_tokens is not None:
+        g_in = override_guitar_tokens[:w]
+    else:
+        g_in = ga[:w]
     st = expand_style_windows_to_frames(
         sh.style_tokens, num_frames=w, style_hop_frames=sh.style_hop_frames
     ).copy()
     st[:, 4:] = MASK_TOKEN_RAW  # Match Hello A2A default 4 style tokens
     src = pack_encoder_inputs(
         style_tokens=st,
-        guitar_tokens=ga[:w],
+        guitar_tokens=g_in,
         role_id=role,
         cfg_musiccoca=cfg_tuple[0],
         cfg_audio=cfg_tuple[1],
         cfg_role=cfg_tuple[2],
+        mask_guitar=mask_guitar,
     )
     tgt = encode_target_unique_tokens(ta[:w])
     return jnp.asarray(src[None], dtype=jnp.int32), jnp.asarray(tgt[None], dtype=jnp.int32)
@@ -129,6 +142,7 @@ def main() -> int:
         "dtype": args.dtype,
         "finding1_knob_kl": {},
         "finding2_dad_alpha": {},
+        "finding4_input_listening": {},
         "finding6_pitch_shift_paired": {},
     }
 
@@ -192,6 +206,49 @@ def main() -> int:
             f"(c={a10['coarse']:.4f} f={a10['fine']:.4f}) "
             f"| alpha=0.9: loss={a09['loss']:.4f} "
             f"(c={a09['coarse']:.4f} f={a09['fine']:.4f})",
+            flush=True,
+        )
+
+    # --- Finding #4: Input-Listening Delta (Real vs Masked & Shuffled Guitar, alpha=1.0) ---
+    print(
+        "\n=== [FINDING #4] GUITAR LISTENING DELTA (CE_masked/shuf - CE_real, higher=listens) ===",
+        flush=True,
+    )
+    n_probe = len(probe_shards)
+    for label, params in models:
+        listen_res: dict[str, float] = {}
+        for cfg_name, cfg_tup in (("plain0", (0.0, 0.0, 0.0)), ("guided", (1.4, 0.6, 3.6))):
+            d_mask, d_shuf = [], []
+            for idx, sh in enumerate(probe_shards):
+                src_real, tgt = _make_window(sh, "bass+drums+other", args.window_frames, cfg_tup)
+                src_mask, _ = _make_window(
+                    sh, "bass+drums+other", args.window_frames, cfg_tup, mask_guitar=True
+                )
+                l_real, _, _ = fwd_logits(params, src_real, tgt, 1.0)
+                l_mask, _, _ = fwd_logits(params, src_mask, tgt, 1.0)
+                d_mask.append(float(l_mask) - float(l_real))
+                if n_probe >= 2:
+                    other_sh = probe_shards[(idx + 1) % n_probe].shard
+                    if other_sh.guitar_tokens.shape[0] >= src_real.shape[1]:
+                        src_shuf, _ = _make_window(
+                            sh,
+                            "bass+drums+other",
+                            args.window_frames,
+                            cfg_tup,
+                            override_guitar_tokens=other_sh.guitar_tokens,
+                        )
+                        l_shuf, _, _ = fwd_logits(params, src_shuf, tgt, 1.0)
+                        d_shuf.append(float(l_shuf) - float(l_real))
+            listen_res[f"{cfg_name}_mask_delta"] = round(float(np.mean(d_mask)), 4)
+            listen_res[f"{cfg_name}_shuf_delta"] = (
+                round(float(np.mean(d_shuf)), 4) if d_shuf else 0.0
+            )
+        results["finding4_input_listening"][label] = listen_res
+        print(
+            f"  {label:12s} | plain(0,0,0): mask_d={listen_res['plain0_mask_delta']:+.4f} "
+            f"shuf_d={listen_res['plain0_shuf_delta']:+.4f} "
+            f"| guided(1.4,0.6,3.6): mask_d={listen_res['guided_mask_delta']:+.4f} "
+            f"shuf_d={listen_res['guided_shuf_delta']:+.4f}",
             flush=True,
         )
 

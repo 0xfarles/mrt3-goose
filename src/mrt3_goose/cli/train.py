@@ -113,6 +113,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override LoRA target scope (default: temporal_decoder).",
     )
     parser.add_argument(
+        "--no-self-attn",
+        action="store_true",
+        help="Freeze self-attention projections (adapt cross-attention + FFN only).",
+    )
+    parser.add_argument(
+        "--no-cross-attn",
+        action="store_true",
+        help="Freeze cross-attention projections (preserve live guitar/encoder listening).",
+    )
+    parser.add_argument(
+        "--style-mask-prob",
+        type=float,
+        default=None,
+        help="Override style modality masking probability during training.",
+    )
+    parser.add_argument(
+        "--guitar-mask-prob",
+        type=float,
+        default=None,
+        help="Override input-guitar modality masking probability during training.",
+    )
+    parser.add_argument(
+        "--role-mask-prob",
+        type=float,
+        default=None,
+        help="Override target-role modality masking probability during training.",
+    )
+    parser.add_argument(
+        "--save-every",
+        type=int,
+        default=None,
+        help="Override checkpoint save cadence in steps.",
+    )
+    parser.add_argument(
+        "--eval-every",
+        type=int,
+        default=None,
+        help="Override validation eval cadence in steps.",
+    )
+    parser.add_argument(
         "--dad-alpha",
         type=float,
         default=None,
@@ -197,6 +237,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         lora = replace(lora, alpha=args.alpha)
     if args.target_scope is not None:
         lora = replace(lora, target_scope=args.target_scope)
+    if args.no_self_attn:
+        lora = replace(lora, include_self_attention=False)
+    if args.no_cross_attn:
+        lora = replace(lora, include_cross_attention=False)
 
     if args.window_frames is not None:
         data = replace(data, window_frames=args.window_frames)
@@ -209,12 +253,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             audio_range=(0.0, 0.0),
             role_range=(0.0, 0.0),
         )
+    if args.style_mask_prob is not None:
+        data = replace(data, style_mask_prob=args.style_mask_prob)
+    if args.guitar_mask_prob is not None:
+        data = replace(data, guitar_mask_prob=args.guitar_mask_prob)
+    if args.role_mask_prob is not None:
+        data = replace(data, role_mask_prob=args.role_mask_prob)
     if args.lr is not None:
         min_lr = min(optim.min_learning_rate, args.lr)
         optim = replace(optim, learning_rate=args.lr, min_learning_rate=min_lr)
 
     if args.max_steps is not None:
         loop = replace(loop, max_steps=args.max_steps)
+    if args.save_every is not None:
+        loop = replace(loop, save_every=args.save_every)
+    if args.eval_every is not None:
+        loop = replace(loop, eval_every=args.eval_every)
     if args.micro_batch_size is not None:
         loop = replace(loop, micro_batch_size=args.micro_batch_size)
     if args.grad_accum_steps is not None:

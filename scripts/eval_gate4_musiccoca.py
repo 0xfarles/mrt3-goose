@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import safetensors.flax as sff
 import sequence_layers.jax as sl
+from magenta_rt.config import DROPOUT_ALPHA_CONSTANT
 from magenta_rt.jax import spectrostream as jax_ss
 
 from mrt3_goose.audio import write_pcm_48k
@@ -70,7 +71,42 @@ def main() -> int:
         "--seconds", type=float, default=15.0, help="Seconds per G2 eval render (default 15)"
     )
     ap.add_argument("--g3-seconds", type=float, default=10.0, help="Seconds per G3 prompt clip")
-    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=[42, 1337],
+        help="Random seeds per G2 render (default: 42 1337 for multi-seed variance check).",
+    )
+    ap.add_argument(
+        "--dad-alpha",
+        type=float,
+        default=1.0,
+        help="DistanceAwareDropout alpha constant during sampling (default: 1.0 = Hello A2A).",
+    )
+    ap.add_argument(
+        "--style-rvq-levels",
+        type=int,
+        default=4,
+        help="Active MusicCoCa style RVQ levels for G3 prompts (default: 4 = Hello A2A).",
+    )
+    ap.add_argument(
+        "--use-style-mapper",
+        action="store_true",
+        help="Enable MusicCoCa text->audio mapper for G3 (default: False = Hello A2A).",
+    )
+    ap.add_argument(
+        "--extra-roles",
+        nargs="*",
+        default=["other", "drums"],
+        help="Extra solo roles to render on the first held-out clip for drone/silence triage.",
+    )
+    ap.add_argument(
+        "--accomp-delay-frames",
+        type=int,
+        default=7,
+        help="Measured frames by which offline accomp leads guitar (default: 7 = 280 ms).",
+    )
     args = ap.parse_args()
 
     out_dir: Path = args.out_dir
@@ -120,6 +156,7 @@ def main() -> int:
         consts = {
             "temperature": jnp.array([1.0], dtype=jnp.float32),
             "top_k": jnp.array([30], dtype=jnp.int32),
+            DROPOUT_ALPHA_CONSTANT: jnp.array([args.dad_alpha], dtype=jnp.float32),
         }
         out_seq, new_st = model.apply(
             p,
@@ -149,10 +186,11 @@ def main() -> int:
     n_g2 = int(round(args.seconds * 25))
     n_g3 = int(round(args.g3_seconds * 25))
 
-    # Load held-out shards and decode real reference accompaniment WAVs from their target tokens
+    # Load held-out shards and decode real reference accompaniment + guitar WAVs
     heldout = [load_token_shard(p) for p in args.heldout_shards]
     ref_accomp: dict[str, np.ndarray] = {}
     guitar_in: dict[str, np.ndarray] = {}
+    guitar_wav: dict[str, np.ndarray] = {}
     for sh in heldout:
         cid = sh.slice_id[-36:]
         n_use = min(n_g2, sh.guitar_tokens.shape[0] - 8)
@@ -161,12 +199,32 @@ def main() -> int:
         ref_accomp[cid] = np.asarray(
             decode_codes(jnp.asarray(real_bdo, dtype=jnp.int32)), dtype=np.float32
         )
+        guitar_wav[cid] = np.asarray(
+            decode_codes(jnp.asarray(sh.guitar_tokens[:n_use], dtype=jnp.int32)), dtype=np.float32
+        )
 
-    # Pre-encode G3 text prompt tokens (k=6 matching Hello A2A default)
+    def _mix_guitar_and_accomp(g_w: np.ndarray, a_w: np.ndarray) -> np.ndarray:
+        delay_samples = max(0, int(args.accomp_delay_frames) * 1920)
+        if delay_samples > 0:
+            a_aligned = np.concatenate(
+                [np.zeros((delay_samples, 2), dtype=np.float32), a_w], axis=0
+            )[: g_w.shape[0]]
+        else:
+            a_aligned = a_w[: g_w.shape[0]]
+        n = min(g_w.shape[0], a_aligned.shape[0])
+        mix = 0.7 * g_w[:n] + 0.9 * a_aligned[:n]
+        peak = float(np.max(np.abs(mix))) if mix.size else 0.0
+        if peak > 0.98:
+            mix = mix * (0.98 / peak)
+        return mix.astype(np.float32)
+
+    # Pre-encode G3 text prompt tokens (default k=4, use_mapper=False matching Hello A2A)
     g3_prompt_tokens: dict[str, np.ndarray] = {}
+    k_style = max(1, min(12, int(args.style_rvq_levels)))
     for prompt in DEFAULT_G3_GOOSE_PROMPTS:
-        tok = style_enc.encode_text(prompt, use_mapper=True).astype(np.int32)
-        tok[6:] = MASK_TOKEN_RAW
+        tok = style_enc.encode_text(prompt, use_mapper=bool(args.use_style_mapper)).astype(np.int32)
+        if k_style < 12:
+            tok[k_style:] = MASK_TOKEN_RAW
         g3_prompt_tokens[prompt] = np.tile(tok[None, :], (n_g3, 1))
 
     candidates: list[tuple[str, Path | None]] = [("BASE", None)]
@@ -177,6 +235,11 @@ def main() -> int:
     g2_by_model: dict[str, dict[str, np.ndarray]] = {}
     g3_by_model: dict[str, dict[str, np.ndarray]] = {}
     dsp_summary: dict[str, dict[str, dict[str, object]]] = {}
+    ref_accomp_seeded: dict[str, np.ndarray] = {}
+    first_cid = next(iter(guitar_in))
+    for cid, rw in ref_accomp.items():
+        for seed in args.seeds:
+            ref_accomp_seeded[f"{cid}__s{seed}"] = rw
 
     for label, adapter_path in candidates:
         if adapter_path is None:
@@ -189,7 +252,7 @@ def main() -> int:
         g3_by_model[label] = {}
         dsp_summary[label] = {}
 
-        # G2: Style-masked guitar-only accompaniment
+        # G2: Style-masked guitar-only accompaniment across every seed
         for idx, (cid, g_tok) in enumerate(guitar_in.items()):
             st_masked = np.full((g_tok.shape[0], 12), MASK_TOKEN_RAW, dtype=np.int32)
             src = pack_encoder_inputs(
@@ -201,15 +264,57 @@ def main() -> int:
                 cfg_role=3.6,
                 mask_style=True,
             )
-            wav, raw = run_stream(params, src, seed=args.seed + idx)
-            g2_by_model[label][cid] = wav
+            for seed in args.seeds:
+                key = f"{cid}__s{seed}"
+                wav, raw = run_stream(params, src, seed=seed + idx)
+                g2_by_model[label][key] = wav
+                st = compute_audio_health_stats(wav, raw_q0=raw[:, 0])
+                dsp_summary[label][f"G2__{key}"] = st.to_dict()
+                write_pcm_48k(wav_dir / f"{label}__G2__{key}.wav", wav, subtype="PCM_16")
+                write_pcm_48k(
+                    wav_dir / f"{label}__G2_mix__{key}.wav",
+                    _mix_guitar_and_accomp(guitar_wav[cid], wav),
+                    subtype="PCM_16",
+                )
+                flag = (
+                    " [DRONE!]"
+                    if (st.top1_q0_pct is not None and st.top1_q0_pct >= 15.0)
+                    or (st.unique_q0 is not None and st.unique_q0 < 80)
+                    else ""
+                )
+                print(f"[G2] {label:12s} {key:42s} | {st.summary_str()}{flag}", flush=True)
+
+        # Extra solo roles on the first held-out clip (catches siren/drone keys & dead drums)
+        for role_idx, role in enumerate(args.extra_roles):
+            g_tok = guitar_in[first_cid]
+            st_masked = np.full((g_tok.shape[0], 12), MASK_TOKEN_RAW, dtype=np.int32)
+            src = pack_encoder_inputs(
+                style_tokens=st_masked,
+                guitar_tokens=g_tok,
+                role_id=role,
+                cfg_musiccoca=1.4,
+                cfg_audio=0.6,
+                cfg_role=3.6,
+                mask_style=True,
+            )
+            seed0 = args.seeds[0]
+            wav, raw = run_stream(params, src, seed=seed0 + 50 + role_idx)
             st = compute_audio_health_stats(wav, raw_q0=raw[:, 0])
-            dsp_summary[label][f"G2_nomask_style__{cid}"] = st.to_dict()
-            write_pcm_48k(wav_dir / f"{label}__G2__{cid}.wav", wav, subtype="PCM_16")
-            print(f"[G2] {label:10s} {cid:36s} | {st.summary_str()}", flush=True)
+            dsp_summary[label][f"ROLE_{role}__{first_cid}"] = st.to_dict()
+            write_pcm_48k(
+                wav_dir / f"{label}__ROLE_{role}__{first_cid}.wav", wav, subtype="PCM_16"
+            )
+            flag = (
+                " [DRONE!]"
+                if (st.top1_q0_pct is not None and st.top1_q0_pct >= 15.0)
+                or (st.unique_q0 is not None and st.unique_q0 < 80)
+                else ""
+            )
+            print(f"[RL] {label:12s} {role:16s} | {st.summary_str()}{flag}", flush=True)
 
         # G3: Text-prompt steerability (no input audio, matching LvW-Music-RT G3)
         masked_guitar = np.full((n_g3, INPUT_RVQ_LEVELS), MASK_TOKEN_RAW, dtype=np.int32)
+        seed0 = args.seeds[0]
         for p_idx, prompt in enumerate(DEFAULT_G3_GOOSE_PROMPTS):
             src = pack_encoder_inputs(
                 style_tokens=g3_prompt_tokens[prompt],
@@ -220,26 +325,33 @@ def main() -> int:
                 cfg_role=3.6,
                 mask_guitar=True,
             )
-            wav, raw = run_stream(params, src, seed=args.seed + 100 + p_idx)
+            wav, raw = run_stream(params, src, seed=seed0 + 100 + p_idx)
             g3_by_model[label][prompt] = wav
             st = compute_audio_health_stats(wav, raw_q0=raw[:, 0])
             dsp_summary[label][f"G3_prompt_{p_idx}"] = st.to_dict()
             write_pcm_48k(wav_dir / f"{label}__G3_p{p_idx}.wav", wav, subtype="PCM_16")
 
     report: dict[str, object] = {
+        "dad_alpha": args.dad_alpha,
+        "style_rvq_levels": k_style,
+        "use_style_mapper": bool(args.use_style_mapper),
+        "seeds": list(args.seeds),
         "prompts": list(DEFAULT_G3_GOOSE_PROMPTS),
         "heldout_clips": sorted(guitar_in.keys()),
         "dsp_health": dsp_summary,
         "gates": {},
     }
 
-    print("\n=== GATE 4 MUSICCOCA G2 (GUITAR-ONLY LOCK) & G3 (PROMPT STEERABILITY) ===", flush=True)
+    print(
+        f"\n=== GATE 4 MUSICCOCA G2 (dad_alpha={args.dad_alpha}) & G3 (k={k_style}) ===",
+        flush=True,
+    )
     for label, _ in candidates:
         if label == "BASE":
             continue
         g2_res = score_g2_guitar_accompaniment(
             model_label=label,
-            reference_accomp_by_clip=ref_accomp,
+            reference_accomp_by_clip=ref_accomp_seeded,
             base_accomp_by_clip=g2_by_model["BASE"],
             candidate_accomp_by_clip=g2_by_model[label],
             embedder=embedder,
