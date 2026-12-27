@@ -19,6 +19,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import yaml
 
 from mrt3_goose.tokenize.alignment import (
@@ -118,6 +119,94 @@ def compute_logit_knob_metrics_jax(
         "entropy_p": _reduce(ent_p_tok),
         "entropy_q": _reduce(ent_q_tok),
     }
+
+
+def compute_per_frame_rvq_ce_jax(
+    depth_logits: jax.Array,
+    target_unique_tokens: jax.Array,
+    *,
+    slice_valid_codebook: bool = True,
+) -> jax.Array:
+    """Return float32 per-frame cross-entropy `(B, T)` over active 1,024-entry RVQ codebooks.
+
+    Does not touch any sequence `valid_mask`, so callers can slice `(B, T)` cleanly into
+    arbitrary position bands (e.g., `0:50`, `50:250`, `250:500`, `500:1000`) after one
+    full-context forward pass.
+    """
+    logits = depth_logits.astype(jnp.float32)
+    q_count = int(logits.shape[2])
+    vocab_size = int(logits.shape[3])
+    needed = NUM_RESERVED_TOKENS + q_count * CODEBOOK_SIZE
+    if slice_valid_codebook and vocab_size >= needed:
+        logits = _slice_valid_rvq_logits(logits)
+        offsets = (
+            NUM_RESERVED_TOKENS + jnp.arange(q_count, dtype=jnp.int32) * CODEBOOK_SIZE
+        )
+        labels = target_unique_tokens.astype(jnp.int32) - offsets[None, None, :]
+    else:
+        labels = target_unique_tokens.astype(jnp.int32)
+    token_ce = optax.softmax_cross_entropy_with_integer_labels(logits=logits, labels=labels)
+    return jnp.mean(token_ce, axis=-1)  # (B, T)
+
+
+def compute_banded_ce_jax(
+    depth_logits: jax.Array,
+    target_unique_tokens: jax.Array,
+    bands: Sequence[tuple[int, int]],
+    *,
+    slice_valid_codebook: bool = True,
+) -> tuple[jax.Array, ...]:
+    """Return per-band mean cross-entropy scalars for each `(lo, hi)` frame interval."""
+    per_frame = compute_per_frame_rvq_ce_jax(
+        depth_logits,
+        target_unique_tokens,
+        slice_valid_codebook=slice_valid_codebook,
+    )
+    return tuple(jnp.mean(per_frame[:, lo:hi]) for lo, hi in bands)
+
+
+def compute_banded_knob_metrics_jax(
+    logits_p: jax.Array,
+    logits_q: jax.Array,
+    bands: Sequence[tuple[int, int]],
+    *,
+    slice_valid_codebook: bool = True,
+) -> tuple[dict[str, jax.Array], ...]:
+    """Compute per-band KL, sqrt(KL), active-1024 logit RMS/MAE, and entropies in float32."""
+    p = logits_p.astype(jnp.float32)
+    q = logits_q.astype(jnp.float32)
+    if slice_valid_codebook:
+        p = _slice_valid_rvq_logits(p)
+        q = _slice_valid_rvq_logits(q)
+    lp = jax.nn.log_softmax(p, axis=-1)
+    lq = jax.nn.log_softmax(q, axis=-1)
+    probs_p = jnp.exp(lp)
+    probs_q = jnp.exp(lq)
+
+    kl_tok = jnp.sum(probs_p * (lp - lq), axis=-1)  # (B, T, Q)
+    ent_p_tok = -jnp.sum(probs_p * lp, axis=-1)
+    ent_q_tok = -jnp.sum(probs_q * lq, axis=-1)
+
+    p_c = p - jnp.mean(p, axis=-1, keepdims=True)
+    q_c = q - jnp.mean(q, axis=-1, keepdims=True)
+    diff = p_c - q_c
+    logit_rms_tok = jnp.sqrt(jnp.mean(diff * diff, axis=-1))
+    logit_mae_tok = jnp.mean(jnp.abs(diff), axis=-1)
+
+    out: list[dict[str, jax.Array]] = []
+    for lo, hi in bands:
+        kl_b = jnp.mean(kl_tok[:, lo:hi, :])
+        out.append(
+            {
+                "kl": kl_b,
+                "sqrt_kl": jnp.sqrt(jnp.maximum(kl_b, 0.0)),
+                "logit_rms": jnp.mean(logit_rms_tok[:, lo:hi, :]),
+                "logit_mae": jnp.mean(logit_mae_tok[:, lo:hi, :]),
+                "entropy_p": jnp.mean(ent_p_tok[:, lo:hi, :]),
+                "entropy_q": jnp.mean(ent_q_tok[:, lo:hi, :]),
+            }
+        )
+    return tuple(out)
 
 
 def _tile_to_length(arr: np.ndarray, target_len: int) -> np.ndarray:
