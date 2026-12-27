@@ -149,13 +149,13 @@ def main() -> int:
             ss_params, seq, training=False, method=ss_model.codes_to_waveform
         ).values[0]
 
-    def init_state(p):
+    def init_state(p, seed: int = 0):
         return model.apply(
             p,
             1,
             sl.ChannelSpec(shape=(ENCODER_NUM_CHANNELS,), dtype=jnp.int32),
             {},
-            rngs={"random": jax.random.PRNGKey(0)},
+            rngs={"random": jax.random.PRNGKey(int(seed))},
             method=lambda m, b, s, c: m.sampler.get_initial_state(
                 b, s, training=False, constants=c
             ),
@@ -181,7 +181,7 @@ def main() -> int:
 
     def run_stream(params, src_t_24: np.ndarray, seed: int) -> tuple[np.ndarray, np.ndarray]:
         src = jnp.asarray(src_t_24[None], dtype=jnp.int32)
-        state = init_state(params)
+        state = init_state(params, seed=seed)
         key = jax.random.PRNGKey(seed)
         toks = []
         for t in range(src_t_24.shape[0]):
@@ -284,7 +284,18 @@ def main() -> int:
                 wav, raw = run_stream(params, src, seed=seed + idx)
                 g2_by_model[label][key] = wav
                 st = compute_audio_health_stats(wav, raw_q0=raw[:, 0])
-                dsp_summary[label][f"G2__{key}"] = st.to_dict()
+                st_dict: dict[str, object] = dict(st.to_dict())
+                drift_str = ""
+                if raw.shape[0] >= 750 and wav.shape[0] >= 30 * 48000:
+                    st_early = compute_audio_health_stats(wav[: 15 * 48000], raw_q0=raw[:375, 0])
+                    st_late = compute_audio_health_stats(wav[-15 * 48000 :], raw_q0=raw[-375:, 0])
+                    st_dict["early_15s"] = st_early.to_dict()
+                    st_dict["late_15s"] = st_late.to_dict()
+                    drift_str = (
+                        f" | drift uq0={st_early.unique_q0}->{st_late.unique_q0}"
+                        f" top1={st_early.top1_q0_pct:.1f}->{st_late.top1_q0_pct:.1f}%"
+                    )
+                dsp_summary[label][f"G2__{key}"] = st_dict
                 write_pcm_48k(wav_dir / f"{label}__G2__{key}.wav", wav, subtype="PCM_16")
                 write_pcm_48k(
                     wav_dir / f"{label}__G2_mix__{key}.wav",
@@ -297,7 +308,10 @@ def main() -> int:
                     or (st.unique_q0 is not None and st.unique_q0 < 80)
                     else ""
                 )
-                print(f"[G2] {label:12s} {key:42s} | {st.summary_str()}{flag}", flush=True)
+                print(
+                    f"[G2] {label:12s} {key:42s} | {st.summary_str()}{drift_str}{flag}",
+                    flush=True,
+                )
 
         # Extra solo roles on the first held-out clip (catches siren/drone keys & dead drums)
         for role_idx, role in enumerate(args.extra_roles):
