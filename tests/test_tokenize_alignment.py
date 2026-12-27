@@ -517,3 +517,37 @@ def test_musiccoca_style_encoder_parallel_matches_serial(tmp_path: Path) -> None
 
     assert tok_serial.shape == (5, 12) and tok_serial.dtype == np.uint16
     np.testing.assert_array_equal(tok_serial, tok_parallel)
+
+
+def test_mix_role_stems_other_gain_db_and_shard_metadata(tmp_path: Path) -> None:
+    """other_gain_db scales only `other`, and shards record demix_profile + other_gain_db."""
+    slice_dir = tmp_path / "slices" / "track_x__s001"
+    stems = _write_synthetic_slice(slice_dir, duration_sec=2.0, seed=19)
+
+    boosted = mix_role_stems(stems, "bass+drums+other", other_gain_db=6.0)
+    expected = stems["bass"] + stems["drums"] + stems["other"] * (10.0 ** (6.0 / 20.0))
+    peak = float(np.max(np.abs(expected)))
+    if peak > 0.98:
+        expected = expected * (0.98 / peak)
+    np.testing.assert_allclose(boosted, expected.astype(np.float32), atol=1e-5)
+
+    unchanged = mix_role_stems(stems, "bass+drums", other_gain_db=6.0)
+    np.testing.assert_allclose(
+        unchanged, (stems["bass"] + stems["drums"]).astype(np.float32), atol=1e-6
+    )
+
+    cfg = TokenizeConfig(demix_profile="standard", other_gain_db=4.0)
+    ss_enc = _MockSpectroStreamEncoder()
+    st_enc = _MockStyleEncoder()
+    out_dir = tmp_path / "shards"
+    records, _ = shard_slices(
+        slice_inputs=[slice_dir],
+        out_dir=out_dir,
+        cfg=cfg,
+        spectrostream_encoder=ss_enc,
+        style_encoder=st_enc,
+    )
+    assert len(records) == 1
+    sh = load_token_shard(Path(records[0].shard_path))
+    assert sh.metadata["demix_profile"] == "standard"
+    assert sh.metadata["other_gain_db"] == pytest.approx(4.0)

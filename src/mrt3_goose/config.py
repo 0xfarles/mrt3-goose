@@ -189,7 +189,10 @@ class BleedBucketsConfig:
     red_min_leakage_dbfs: float = -30.0
     green_max_reverse_coherence: float = 0.25
     red_min_reverse_coherence: float = 0.45
+    green_max_worst_5s_coherence: float = 0.25
+    red_min_worst_5s_coherence: float = 0.55
     min_other_rms_dbfs: float = -70.0
+    green_min_other_rms_dbfs: float = -38.0
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.green_max_coherence < self.red_min_coherence <= 1.0):
@@ -202,8 +205,16 @@ class BleedBucketsConfig:
             raise ValueError(
                 "Expected 0 <= green_max_reverse_coherence < red_min_reverse_coherence <= 1.0."
             )
+        if not (
+            0.0 <= self.green_max_worst_5s_coherence < self.red_min_worst_5s_coherence <= 1.0
+        ):
+            raise ValueError(
+                "Expected 0 <= green_max_worst_5s_coherence < red_min_worst_5s_coherence <= 1.0."
+            )
         if self.green_max_leakage_dbfs >= self.red_min_leakage_dbfs:
             raise ValueError("Expected green_max_leakage_dbfs < red_min_leakage_dbfs.")
+        if self.min_other_rms_dbfs > self.green_min_other_rms_dbfs:
+            raise ValueError("Expected min_other_rms_dbfs <= green_min_other_rms_dbfs.")
 
 
 @dataclass(frozen=True)
@@ -269,6 +280,8 @@ class TokenizeConfig:
     backend: str = "auto"
     include_buckets: tuple[str, ...] = ("green",)
     include_audit_decisions: tuple[str, ...] = ("keep",)
+    demix_profile: str = "unknown"
+    other_gain_db: float = 0.0
     out_dir: str = "data/shards"
 
     def __post_init__(self) -> None:
@@ -470,6 +483,7 @@ class TrainDataConfig:
     style_mask_prob: float = 0.15
     guitar_mask_prob: float = 0.05
     role_mask_prob: float = 0.20
+    style_suffix_prob_k4: float = 0.0
     style_suffix_prob_k6: float = 0.50
     style_suffix_prob_k12: float = 0.35
     max_shifted_prob: float | None = None
@@ -507,14 +521,19 @@ class TrainDataConfig:
             ("style_mask_prob", self.style_mask_prob),
             ("guitar_mask_prob", self.guitar_mask_prob),
             ("role_mask_prob", self.role_mask_prob),
+            ("style_suffix_prob_k4", self.style_suffix_prob_k4),
             ("style_suffix_prob_k6", self.style_suffix_prob_k6),
             ("style_suffix_prob_k12", self.style_suffix_prob_k12),
         ):
             if not (0.0 <= p <= 1.0):
                 raise ValueError(f"{name} must be in [0, 1], got {p}.")
-        if self.style_suffix_prob_k6 + self.style_suffix_prob_k12 > 1.0 + 1e-9:
+        if (
+            self.style_suffix_prob_k4 + self.style_suffix_prob_k6 + self.style_suffix_prob_k12
+            > 1.0 + 1e-9
+        ):
             raise ValueError(
-                "style_suffix_prob_k6 + style_suffix_prob_k12 cannot exceed 1.0."
+                "style_suffix_prob_k4 + style_suffix_prob_k6 + style_suffix_prob_k12 "
+                "cannot exceed 1.0."
             )
         if self.max_shifted_prob is not None and not (0.0 <= self.max_shifted_prob <= 1.0):
             raise ValueError(

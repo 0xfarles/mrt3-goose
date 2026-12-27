@@ -29,4 +29,7 @@ bleed:
     red_min_leakage_dbfs: -30.0
     green_max_reverse_coherence: 0.25  # catches clav/Rhodes/organ leaking into guitar.wav
     red_min_reverse_coherence: 0.45
-    min_other_rms_dbfs: -70.0          # dead-stem guardrail: digital silence (e.g. broken dereverb) can never pass green
+    green_max_worst_5s_coherence: 0.25 # prevents localized 5s guitar ghosts from passing green
+    red_min_worst_5s_coherence: 0.55   # severe 5s localized bleed burst auto-drops to red
+    min_other_rms_dbfs: -70.0          # dead-stem guardrail: digital silence can never pass green
+    green_min_other_rms_dbfs: -38.0    # keys-presence guard: absent/quiet keys route to yellow

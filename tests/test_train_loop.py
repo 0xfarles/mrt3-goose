@@ -105,24 +105,28 @@ def _write_synthetic_shard(
 
 def test_load_train_configs_default_and_gate3_yamls() -> None:
     default_cfg = load_train_config(DEFAULT_TRAIN_CONFIG_PATH)
-    assert default_cfg.lora.rank == 16
-    assert default_cfg.lora.target_scope == "temporal_decoder"
-    assert default_cfg.data.window_frames == 500
+    assert default_cfg.lora.rank == 32
+    assert default_cfg.lora.target_scope == "depth_decoder"
+    assert default_cfg.data.window_frames == 1000
     assert default_cfg.data.energy_weights == {
         "groove": 0.40,
         "build": 0.30,
         "quiet": 0.15,
         "peak": 0.15,
     }
-    assert default_cfg.data.style_range == (0.6, 2.6)
-    assert default_cfg.data.audio_range == (0.3, 1.4)
-    assert default_cfg.data.role_range == (2.0, 4.0)
-    assert default_cfg.data.style_mask_prob == 0.0
-    assert default_cfg.data.guitar_mask_prob == 0.0
-    assert default_cfg.data.role_mask_prob == 0.0
-    assert default_cfg.data.style_suffix_prob_k6 == pytest.approx(0.50)
+    assert default_cfg.data.style_range == (0.0, 0.0)
+    assert default_cfg.data.audio_range == (0.0, 0.0)
+    assert default_cfg.data.role_range == (0.0, 0.0)
+    assert default_cfg.data.style_mask_prob == pytest.approx(0.10)
+    assert default_cfg.data.guitar_mask_prob == pytest.approx(0.10)
+    assert default_cfg.data.role_mask_prob == pytest.approx(0.10)
+    assert default_cfg.data.style_suffix_prob_k4 == pytest.approx(0.50)
+    assert default_cfg.data.style_suffix_prob_k6 == pytest.approx(0.15)
+    assert default_cfg.data.max_shifted_prob == pytest.approx(0.0)
     assert default_cfg.loop.remat is True
-    assert default_cfg.loop.dropout_enabled is False
+    assert default_cfg.loop.dad_alpha == pytest.approx(1.0)
+    assert default_cfg.loop.eval_dad_alpha == pytest.approx(1.0)
+    assert default_cfg.loop.dropout_enabled is True
     assert default_cfg.loop.decoder_token_dropout_prob == 0.0
 
     gate3_cfg = load_train_config(DEFAULT_GATE3_CONFIG_PATH)
@@ -729,3 +733,17 @@ def test_eval_dad_alpha_decouples_validation_from_training_dad_alpha(tmp_path: P
     assert row_a09_eval10["dad_alpha"] == 0.9
     assert row_a09_eval10["eval_dad_alpha"] == 1.0
     assert row_a09_eval10["val_loss"] == pytest.approx(row_a10["val_loss"], abs=1e-6)
+
+
+def test_apply_style_suffix_mask_supports_hello_a2a_k4() -> None:
+    """prob_k4=1.0 deterministically masks RVQ levels 4..11 to match Hello A2A default k=4."""
+    from mrt3_goose.tokenize.alignment import MASK_TOKEN_RAW
+    from mrt3_goose.train.dataset import apply_style_suffix_mask
+
+    style = np.arange(120, dtype=np.int32).reshape(10, 12)
+    masked, k = apply_style_suffix_mask(
+        style, np.random.default_rng(0), prob_k4=1.0, prob_k6=0.0, prob_k12=0.0
+    )
+    assert k == 4
+    np.testing.assert_array_equal(masked[:, :4], style[:, :4])
+    assert np.all(masked[:, 4:] == MASK_TOKEN_RAW)

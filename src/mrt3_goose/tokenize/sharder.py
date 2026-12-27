@@ -203,24 +203,36 @@ def select_slice_candidates(
 def mix_role_stems(
     stems: Mapping[str, np.ndarray],
     role_name: str,
+    *,
+    other_gain_db: float = 0.0,
 ) -> np.ndarray:
     """Linearly sum canonical 48 kHz stereo stems for a given MRT3 A2A role.
 
     Strictly preserves exact sample-count parity and avoids any independent timing
-    edits or destructive post-DSP (AGENTS.md Rules 3.3, 3.4, 3.6).
+    edits or destructive post-DSP (AGENTS.md Rules 3.3, 3.4, 3.6). When
+    `other_gain_db != 0.0`, applies a scalar linear gain to the `other` stem before
+    summing (with soft peak safety at 0.98 only if the sum exceeds full scale).
     """
     if role_name not in ROLE_STEM_COMPONENTS:
         raise ValueError(f"Unknown role '{role_name}'.")
     components = ROLE_STEM_COMPONENTS[role_name]
     ref_shape = stems[components[0]].shape
     acc = np.zeros(ref_shape, dtype=np.float64)
+    other_scale = 10.0 ** (float(other_gain_db) / 20.0) if other_gain_db != 0.0 else 1.0
     for comp in components:
         arr = stems[comp]
         assert arr.shape == ref_shape, (
             f"Parity violation in role '{role_name}': stem '{comp}' has shape {arr.shape}, "
             f"expected {ref_shape}."
         )
-        acc += arr.astype(np.float64)
+        if comp == "other" and other_scale != 1.0:
+            acc += arr.astype(np.float64) * other_scale
+        else:
+            acc += arr.astype(np.float64)
+    if other_scale != 1.0 and acc.size:
+        peak = float(np.max(np.abs(acc)))
+        if peak > 0.98:
+            acc *= 0.98 / peak
     mixed = np.ascontiguousarray(acc, dtype=np.float32)
     assert np.isfinite(mixed).all(), f"Non-finite values produced while mixing role '{role_name}'."
     return mixed
@@ -481,7 +493,7 @@ def shard_slices(
 
         full_accomp_audio: np.ndarray | None = None
         for role_name in cfg.roles:
-            role_audio = mix_role_stems(stems, role_name)
+            role_audio = mix_role_stems(stems, role_name, other_gain_db=cfg.other_gain_db)
             if role_name == "bass+drums+other":
                 full_accomp_audio = role_audio
             role_codes = spectrostream_encoder.encode(
@@ -493,7 +505,9 @@ def shard_slices(
             )
 
         if full_accomp_audio is None:
-            full_accomp_audio = mix_role_stems(stems, "bass+drums+other")
+            full_accomp_audio = mix_role_stems(
+                stems, "bass+drums+other", other_gain_db=cfg.other_gain_db
+            )
 
         style_tokens = style_encoder.encode_audio_windows(
             full_accomp_audio,
@@ -523,6 +537,8 @@ def shard_slices(
             "style_hop_frames": style_hop_frames,
             "num_style_windows": int(style_tokens.shape[0]),
             "codec_backend": spectrostream_encoder.backend_name,
+            "demix_profile": cfg.demix_profile,
+            "other_gain_db": float(cfg.other_gain_db),
         }
         arrays["style_tokens"] = np.ascontiguousarray(style_tokens, dtype=np.uint16)
         arrays["style_hop_frames"] = np.asarray(style_hop_frames, dtype=np.int32)

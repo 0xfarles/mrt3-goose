@@ -196,7 +196,7 @@ def test_quiet_forward_bleed_does_not_false_trigger_reverse_coherence() -> None:
     cfg = load_qa_config().bleed
     dur = 12.0
     guitar = make_harmonic_stereo(dur, [587.33, 880.0, 1760.0], amp=0.45)
-    # 5% faint guitar residue in `other` (~-40 dBFS) with zero keys leaking into guitar
+    # 5% faint guitar residue in `other` (~-40 dBFS, no keys present) with zero reverse bleed
     faint_bleed_other = (0.05 * guitar).astype(np.float32)
     rep = score_slice_bleed(_dummy_segment("quiet_fwd", dur), guitar, faint_bleed_other, cfg)
 
@@ -204,7 +204,54 @@ def test_quiet_forward_bleed_does_not_false_trigger_reverse_coherence() -> None:
     assert rep.reverse_stft_coherence < 0.10, (
         f"Quiet forward bleed falsely inflated reverse_stft_coherence: {rep.reverse_stft_coherence}"
     )
-    assert rep.bucket == "green"
+    # Keys-presence guard routes < -38 dBFS `other` to yellow rather than silent green
+    assert rep.other_rms_dbfs < cfg.buckets.green_min_other_rms_dbfs
+    assert rep.bucket == "yellow"
+    assert rep.bleed_direction == "quiet_other"
+
+
+def test_worst_5s_window_coherence_blocks_localized_ghost_from_green() -> None:
+    """A clean 45s slice with one localized 5s guitar ghost must NOT pass green."""
+    cfg = load_qa_config().bleed
+    sr = TARGET_SAMPLE_RATE
+    dur = 45.0
+    guitar, clean_keys = make_synthetic_guitar_and_keys(duration_sec=dur)
+    other = clean_keys.copy()
+
+    # Moderate localized 5s bleed burst: whole-slice average stays < 0.25, but peak 5s > 0.25
+    a, b = int(20.0 * sr), int(25.0 * sr)
+    other[a:b] = (other[a:b] + 0.35 * guitar[a:b]).astype(np.float32)
+
+    rep = score_slice_bleed(_dummy_segment("local_ghost", dur), guitar, other, cfg)
+    assert rep.stft_coherence < cfg.buckets.green_max_coherence
+    assert rep.max_5s_coherence is not None
+    assert rep.max_5s_coherence > cfg.buckets.green_max_worst_5s_coherence
+    assert rep.bucket in ("yellow", "red")
+
+
+def test_target_sum_rms_and_band_balance_recorded_when_rhythm_stems_supplied() -> None:
+    """QA bleed report logs drums/bass/target-sum RMS and relative dB per band."""
+    cfg = load_qa_config().bleed
+    dur = 12.0
+    guitar, clean_keys = make_synthetic_guitar_and_keys(duration_sec=dur)
+    bass = make_harmonic_stereo(dur, [82.41, 110.0], amp=0.30)
+    drums = make_harmonic_stereo(dur, [65.0, 220.0, 4500.0], amp=0.25)
+
+    rep = score_slice_bleed(
+        _dummy_segment("target_stats", dur),
+        guitar,
+        clean_keys,
+        cfg,
+        drums_slice=drums,
+        bass_slice=bass,
+    )
+    assert rep.drums_rms_dbfs is not None
+    assert rep.bass_rms_dbfs is not None
+    assert rep.target_sum_rms_dbfs is not None
+    assert rep.target_other_to_sum_db is not None
+    assert rep.target_bass_db is not None and rep.target_bass_db <= 0.0
+    assert rep.target_mid_db is not None and rep.target_mid_db <= 0.0
+    assert rep.target_high_db is not None and rep.target_high_db <= 0.0
 
 
 def test_continuous_clean_goose_keys_pad_passes_green() -> None:

@@ -104,7 +104,7 @@ class MusicCoCaEmbeddingBackend:
 
 @dataclass(frozen=True)
 class AudioHealthStats:
-    """Tier-1 DSP loudness, spectral balance, and optional RVQ-0 diversity metrics."""
+    """Tier-1 DSP loudness, spectral balance (% and rel dB), and RVQ-0 repetition metrics."""
 
     rms_dbfs: float
     bass_pct: float
@@ -112,18 +112,65 @@ class AudioHealthStats:
     high_pct: float
     unique_q0: int | None = None
     top1_q0_pct: float | None = None
+    bass_db: float | None = None
+    mid_db: float | None = None
+    high_db: float | None = None
+    repeat_q0_pct: float | None = None
+    max_repeat_run: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
     def summary_str(self) -> str:
+        band_db = ""
+        if self.bass_db is not None and self.mid_db is not None and self.high_db is not None:
+            band_db = f" ({self.bass_db:5.1f}/{self.mid_db:5.1f}/{self.high_db:5.1f}dB)"
         base = (
             f"rms={self.rms_dbfs:5.1f}dB "
-            f"b/m/h={self.bass_pct:4.1f}/{self.mid_pct:4.1f}/{self.high_pct:4.1f}%"
+            f"b/m/h={self.bass_pct:4.1f}/{self.mid_pct:4.1f}/{self.high_pct:4.1f}%{band_db}"
         )
         if self.unique_q0 is not None and self.top1_q0_pct is not None:
-            return f"{base} uq0={self.unique_q0:3d} top1={self.top1_q0_pct:4.1f}%"
+            rep = ""
+            if self.repeat_q0_pct is not None and self.max_repeat_run is not None:
+                rep = f" rep={self.repeat_q0_pct:4.1f}% run={self.max_repeat_run:2d}"
+            return f"{base} uq0={self.unique_q0:3d} top1={self.top1_q0_pct:4.1f}%{rep}"
         return base
+
+
+def is_drone_vs_reference(
+    cand: AudioHealthStats,
+    ref: AudioHealthStats | None = None,
+) -> tuple[bool, str]:
+    """Calibrated drone/collapse detector comparing candidate stats against real reference music.
+
+    Avoids false-flagging real jam-band grooves (which legitimately sit at top1=14-23%,
+    repeat=25%, max_run=6-10 frames) while catching true autoregressive stalls, dead stems,
+    and excess repetition beyond the real reference.
+    """
+    reasons: list[str] = []
+    if cand.rms_dbfs < -40.0:
+        reasons.append("silent")
+    if cand.unique_q0 is not None and cand.top1_q0_pct is not None:
+        if ref is not None and ref.unique_q0 is not None and ref.top1_q0_pct is not None:
+            top1_lim = max(25.0, ref.top1_q0_pct + 12.0)
+            uq0_lim = min(60, max(35, int(round(0.60 * ref.unique_q0))))
+            run_lim = (
+                max(16, 2 * ref.max_repeat_run) if ref.max_repeat_run is not None else 18
+            )
+        else:
+            top1_lim = 25.0
+            uq0_lim = 55
+            run_lim = 18
+
+        if cand.top1_q0_pct >= 45.0 or cand.top1_q0_pct >= top1_lim:
+            reasons.append(f"top1>={top1_lim:.0f}%")
+        if cand.unique_q0 < uq0_lim:
+            reasons.append(f"uq0<{uq0_lim}")
+        if cand.max_repeat_run is not None and (
+            cand.max_repeat_run >= 25 or cand.max_repeat_run >= run_lim
+        ):
+            reasons.append(f"run>={run_lim}")
+    return (bool(reasons), ",".join(reasons))
 
 
 @dataclass(frozen=True)
@@ -239,18 +286,42 @@ def compute_audio_health_stats(
     freqs = np.fft.rfftfreq(len(mono), d=1.0 / float(sample_rate))
     total = float(np.sum(spec)) + 1e-18
 
-    bass_pct = 100.0 * float(np.sum(spec[freqs < 250.0])) / total
-    mid_pct = 100.0 * float(np.sum(spec[(freqs >= 250.0) & (freqs < 2000.0)])) / total
-    high_pct = 100.0 * float(np.sum(spec[freqs >= 2000.0])) / total
+    bass_frac = float(np.sum(spec[freqs < 250.0])) / total
+    mid_frac = float(np.sum(spec[(freqs >= 250.0) & (freqs < 2000.0)])) / total
+    high_frac = float(np.sum(spec[freqs >= 2000.0])) / total
+    bass_pct = 100.0 * bass_frac
+    mid_pct = 100.0 * mid_frac
+    high_pct = 100.0 * high_frac
+    bass_db = float(10.0 * np.log10(bass_frac + 1e-12))
+    mid_db = float(10.0 * np.log10(mid_frac + 1e-12))
+    high_db = float(10.0 * np.log10(high_frac + 1e-12))
 
     unique_q0: int | None = None
     top1_q0_pct: float | None = None
+    repeat_q0_pct: float | None = None
+    max_repeat_run: int | None = None
     if raw_q0 is not None:
         q0 = np.asarray(raw_q0).ravel()
         assert q0.size > 0, "raw_q0 cannot be empty."
         vals, counts = np.unique(q0, return_counts=True)
         unique_q0 = int(vals.size)
         top1_q0_pct = round(100.0 * float(np.max(counts)) / float(q0.size), 2)
+        if q0.size >= 2:
+            same_prev = q0[1:] == q0[:-1]
+            repeat_q0_pct = round(100.0 * float(np.mean(same_prev)), 2)
+            max_run = 1
+            cur_run = 1
+            for is_same in same_prev:
+                if bool(is_same):
+                    cur_run += 1
+                    if cur_run > max_run:
+                        max_run = cur_run
+                else:
+                    cur_run = 1
+            max_repeat_run = int(max_run)
+        else:
+            repeat_q0_pct = 0.0
+            max_repeat_run = 1
 
     return AudioHealthStats(
         rms_dbfs=round(level_db, 2),
@@ -259,6 +330,11 @@ def compute_audio_health_stats(
         high_pct=round(high_pct, 2),
         unique_q0=unique_q0,
         top1_q0_pct=top1_q0_pct,
+        bass_db=round(bass_db, 2),
+        mid_db=round(mid_db, 2),
+        high_db=round(high_db, 2),
+        repeat_q0_pct=repeat_q0_pct,
+        max_repeat_run=max_repeat_run,
     )
 
 

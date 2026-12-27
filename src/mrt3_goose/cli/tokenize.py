@@ -100,6 +100,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--demix-profile",
+        type=str,
+        default=None,
+        help="Demix profile name to record in shard metadata (e.g. 'standard').",
+    )
+    parser.add_argument(
+        "--other-gain-db",
+        type=float,
+        default=None,
+        help="Optional scalar dB gain applied to `other` stem in role sums (default: 0.0).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate 48 kHz parity and print planned shard work without loading codecs.",
@@ -123,6 +135,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = load_tokenize_config(args.config)
     if args.backend is not None:
         cfg = replace(cfg, backend=args.backend)
+    if args.demix_profile is not None:
+        cfg = replace(cfg, demix_profile=args.demix_profile)
+    if args.other_gain_db is not None:
+        cfg = replace(cfg, other_gain_db=float(args.other_gain_db))
     if args.include_yellow and "yellow" not in cfg.include_buckets:
         cfg = replace(cfg, include_buckets=(*cfg.include_buckets, "yellow"))
 

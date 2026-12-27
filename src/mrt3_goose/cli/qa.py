@@ -156,7 +156,11 @@ def run_qa_pipeline(
             a, b = seg.start_sample, seg.end_sample
             g_seg = guitar[a:b]
             o_seg = other[a:b]
-            rep = score_slice_bleed(seg, g_seg, o_seg, cfg.bleed)
+            d_seg = drums[a:b]
+            b_seg = bass[a:b]
+            rep = score_slice_bleed(
+                seg, g_seg, o_seg, cfg.bleed, drums_slice=d_seg, bass_slice=b_seg
+            )
             reports.append(rep)
 
             extract_worst_5s_clips(

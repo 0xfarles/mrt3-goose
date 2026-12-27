@@ -1,20 +1,25 @@
 # Production Multi-Show Goose LoRA SFT Configuration (AGENTS.md Section 5)
-# Fits comfortably on a single Vast.ai / RunPod L40S 48 GB (~24-30 GB VRAM) or
-# A100/H100 80 GB (increase window_frames to 1000 for full 40 s context on 80 GB).
+# Updated after 2022 controlled ablations + REVIEW_SCALING.md:
+# - Defaults to safe depth_decoder LoRA (r32/a64) at dad_alpha=1.0, plain conditional
+#   knobs (0,0,0) + 10% modality masking, Hello A2A k=4 style depth (50%), and zero
+#   pitch-shift augmentation.
+# - For sequential temporal-FFN training on top of a merged depth checkpoint, override via:
+#   --checkpoint <merged_depth.safetensors> --target-scope temporal_decoder \
+#   --no-self-attn --no-cross-attn --rank 16 --alpha 32 --lr 3e-5
 
 shards_dir: data/shards
 
 lora:
-  rank: 16
-  alpha: 32.0
-  target_scope: temporal_decoder
+  rank: 32
+  alpha: 64.0
+  target_scope: depth_decoder
   include_self_attention: true
   include_cross_attention: true
   include_ffn: true
-  dtype: float32                # fp32 master weights (~45 MB); cast to bf16 on forward
+  dtype: float32                # fp32 master weights; cast to bf16 on forward
 
 data:
-  window_frames: 500            # 20 s @ 25 Hz (set 1000 on 80 GB A100/H100 for full 40 s)
+  window_frames: 1000           # Full 40 s @ 25 Hz on 80 GB A100/H100 (use 500 on 48 GB L40S)
   trim_edge_frames: 0
   val_fraction: 0.15            # deterministic track-level holdout (zero track leakage)
   split_seed: 42
@@ -40,17 +45,19 @@ data:
     other: 0.10
     bass+other: 0.07
     drums+other: 0.07
-  # Positive live-knob operating ranges (preserving mrt3_base's distilled CFG manifold;
-  # negative CFG / heavy modality masking degrades CFG-distilled SFT in 4-way A100 ablations)
-  style_range: [0.6, 2.6]
-  audio_range: [0.3, 1.4]
-  role_range: [2.0, 4.0]
-  style_mask_prob: 0.0
-  guitar_mask_prob: 0.0
-  role_mask_prob: 0.0
-  # Match Hello A2A default style_rvq_levels=6 (50%), full 12 (35%), random k in 1..11 (15%)
-  style_suffix_prob_k6: 0.50
-  style_suffix_prob_k12: 0.35
+  # Plain conditional distribution (0,0,0) + 10% modality masking: preserves mrt3_base's
+  # distilled CFG knobs and prevents live knob flattening (2022 Arm 1 vs Arm 2 ablation).
+  style_range: [0.0, 0.0]
+  audio_range: [0.0, 0.0]
+  role_range: [0.0, 0.0]
+  style_mask_prob: 0.10
+  guitar_mask_prob: 0.10
+  role_mask_prob: 0.10
+  # Match Hello A2A default style_rvq_levels=4 (50%), k=6 (15%), full 12 (20%), random 1..11 (15%)
+  style_suffix_prob_k4: 0.50
+  style_suffix_prob_k6: 0.15
+  style_suffix_prob_k12: 0.20
+  max_shifted_prob: 0.0         # Drop Rubber Band pitch-shift artifacts completely
   eval_num_batches: 8
 
 optim:
@@ -61,15 +68,17 @@ optim:
   grad_clip_norm: 1.0
 
 loop:
-  max_steps: 1200
+  max_steps: 600
   micro_batch_size: 2
-  grad_accum_steps: 4           # effective batch = 8 (160 s of music per step)
+  grad_accum_steps: 4           # effective batch = 8 (320 s of music per step at window=1000)
   compute_dtype: bfloat16
   base_param_dtype: bfloat16    # frozen 2.3B weights = 4.6 GB VRAM
   remat: true                   # per-transformer-block gradient checkpointing
-  # Keep eval_weighting=True active during SFT (training=True triggers DistanceAwareDropout's
-  # 1/keep_prob=166x variance spikes and autoregressive bass-drone collapse in A100 ablations).
-  dropout_enabled: false
+  # Match Hello A2A Coherence=100% (dad_alpha=1.0) during both train and eval;
+  # training with dad_alpha < 1.0 (0.90 or 0.96) caused severe free-running droning at 1.0.
+  dad_alpha: 1.0
+  eval_dad_alpha: 1.0
+  dropout_enabled: true         # Plain 0.1 dropout with zero DAD 1/keep_prob spikes at alpha=1.0
   decoder_token_dropout_prob: 0.0
   decoder_corruption_mode: random_token
   mask_invalid_codebook_logits: false
@@ -77,4 +86,4 @@ loop:
   eval_every: 100
   save_every: 200
   seed: 42
-  out_dir: data/checkpoints/goose_lora_r16
+  out_dir: data/checkpoints/goose_lora_depth_r32

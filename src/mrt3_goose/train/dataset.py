@@ -284,10 +284,11 @@ def apply_style_suffix_mask(
     style_frames: np.ndarray,
     rng: np.random.Generator,
     *,
+    prob_k4: float = 0.0,
     prob_k6: float = 0.50,
     prob_k12: float = 0.35,
 ) -> tuple[np.ndarray, int]:
-    """Randomly mask trailing MusicCoCa RVQ levels to match Hello A2A (`k=6`) and full `k=12`.
+    """Randomly mask trailing MusicCoCa RVQ levels to match Hello A2A (`k=4`, `k=6`) & full `k=12`.
 
     Returns `(masked_style_frames, active_levels_k)`.
     """
@@ -296,9 +297,11 @@ def apply_style_suffix_mask(
     )
     out = np.array(style_frames, dtype=np.int32, copy=True)
     u = float(rng.random())
-    if u < prob_k6:
+    if u < prob_k4:
+        k = 4
+    elif u < prob_k4 + prob_k6:
         k = 6
-    elif u < prob_k6 + prob_k12:
+    elif u < prob_k4 + prob_k6 + prob_k12:
         k = STYLE_RVQ_LEVELS
     else:
         k = int(rng.integers(1, STYLE_RVQ_LEVELS))
@@ -551,6 +554,7 @@ class ShardBatchSampler:
             s_win_masked, _ = apply_style_suffix_mask(
                 s_win,
                 rng,
+                prob_k4=self.cfg.style_suffix_prob_k4,
                 prob_k6=self.cfg.style_suffix_prob_k6,
                 prob_k12=self.cfg.style_suffix_prob_k12,
             )

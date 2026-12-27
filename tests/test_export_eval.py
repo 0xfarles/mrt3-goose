@@ -340,3 +340,51 @@ def test_batch_eval_renders_48k_mixes_resumes_and_generates_ab_html(tmp_path: Pa
     )
     assert all(r.status == "skipped" for r in resumed)
     assert len(renderer2.calls) == 0
+
+
+def test_export_cli_auto_prefixes_mrt3_unless_exact_name(tmp_path: Path, monkeypatch) -> None:
+    """CLI auto-prepends `mrt3_` so Hello A2A never hides exported models."""
+    from mrt3_goose.cli import export as export_cli
+
+    seen_names: list[str] = []
+
+    def _fake_merge(**kwargs: Any):
+        seen_names.append(kwargs["output_name"])
+
+        class _DummySig:
+            num_cfgs = 0
+            dad_alpha = True
+            logit_guidance = True
+
+        class _DummySummary:
+            dry_run = True
+            output_name = kwargs["output_name"]
+            bits = 8
+            group_size = 64
+            lora_strength = 1.0
+            signature = _DummySig()
+
+        return _DummySummary()
+
+    monkeypatch.setattr(export_cli, "merge_and_export_mlxfn", _fake_merge)
+    fake_ckpt = tmp_path / "mrt3_base.safetensors"
+    fake_ckpt.write_bytes(b"0")
+
+    assert (
+        export_cli.main(["--base-ckpt", str(fake_ckpt), "--output-name", "goose_demo", "--dry-run"])
+        == 0
+    )
+    assert (
+        export_cli.main(
+            [
+                "--base-ckpt",
+                str(fake_ckpt),
+                "--output-name",
+                "goose_raw",
+                "--exact-name",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    assert seen_names == ["mrt3_goose_demo", "goose_raw"]

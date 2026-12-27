@@ -28,8 +28,10 @@ from magenta_rt.jax import spectrostream as jax_ss
 from mrt3_goose.audio import write_pcm_48k
 from mrt3_goose.export.musiccoca_gates import (
     DEFAULT_G3_GOOSE_PROMPTS,
+    AudioHealthStats,
     MusicCoCaEmbeddingBackend,
     compute_audio_health_stats,
+    is_drone_vs_reference,
     score_g2_guitar_accompaniment,
     score_g3_prompt_steerability,
 )
@@ -220,9 +222,11 @@ def main() -> int:
     # Load held-out shards and decode real reference accompaniment + guitar WAVs
     heldout = [load_token_shard(p) for p in args.heldout_shards]
     ref_accomp: dict[str, np.ndarray] = {}
+    ref_stats: dict[str, AudioHealthStats] = {}
+    ref_role_stats: dict[str, AudioHealthStats] = {}
     guitar_in: dict[str, np.ndarray] = {}
     guitar_wav: dict[str, np.ndarray] = {}
-    for sh in heldout:
+    for sh_idx, sh in enumerate(heldout):
         cid = sh.slice_id[-36:]
         n_use = min(n_g2, sh.guitar_tokens.shape[0] - 8)
         guitar_in[cid] = sh.guitar_tokens[:n_use]
@@ -230,6 +234,19 @@ def main() -> int:
         ref_accomp[cid] = np.asarray(
             decode_codes(jnp.asarray(real_bdo, dtype=jnp.int32)), dtype=np.float32
         )
+        ref_st = compute_audio_health_stats(ref_accomp[cid], raw_q0=real_bdo[:, 0])
+        ref_stats[cid] = ref_st
+        print(f"[REF] REAL_GOOSE  {cid:42s} | {ref_st.summary_str()}", flush=True)
+        if sh_idx == 0:
+            for role in args.extra_roles:
+                if role in sh.role_tokens:
+                    real_r = sh.role_tokens[role][8 : 8 + n_use]
+                    r_wav = np.asarray(
+                        decode_codes(jnp.asarray(real_r, dtype=jnp.int32)), dtype=np.float32
+                    )
+                    r_st = compute_audio_health_stats(r_wav, raw_q0=real_r[:, 0])
+                    ref_role_stats[role] = r_st
+                    print(f"[REF] REAL_GOOSE  {role:42s} | {r_st.summary_str()}", flush=True)
         guitar_wav[cid] = np.asarray(
             decode_codes(jnp.asarray(sh.guitar_tokens[:n_use], dtype=jnp.int32)), dtype=np.float32
         )
@@ -322,12 +339,10 @@ def main() -> int:
                     _mix_guitar_and_accomp(guitar_wav[cid], wav),
                     subtype="PCM_16",
                 )
-                flag = (
-                    " [DRONE!]"
-                    if (st.top1_q0_pct is not None and st.top1_q0_pct >= 15.0)
-                    or (st.unique_q0 is not None and st.unique_q0 < 80)
-                    else ""
-                )
+                is_dr, dr_reason = is_drone_vs_reference(st, ref_stats.get(cid))
+                st_dict["drone_flagged"] = is_dr
+                st_dict["drone_reason"] = dr_reason
+                flag = f" [DRONE:{dr_reason}]" if is_dr else ""
                 print(
                     f"[G2] {label:12s} {key:42s} | {st.summary_str()}{drift_str}{flag}",
                     flush=True,
@@ -349,16 +364,15 @@ def main() -> int:
             seed0 = args.seeds[0]
             wav, raw = run_stream(params, src, seed=seed0 + 50 + role_idx)
             st = compute_audio_health_stats(wav, raw_q0=raw[:, 0])
-            dsp_summary[label][f"ROLE_{role}__{first_cid}"] = st.to_dict()
+            is_dr, dr_reason = is_drone_vs_reference(st, ref_role_stats.get(role))
+            r_dict: dict[str, object] = dict(st.to_dict())
+            r_dict["drone_flagged"] = is_dr
+            r_dict["drone_reason"] = dr_reason
+            dsp_summary[label][f"ROLE_{role}__{first_cid}"] = r_dict
             write_pcm_48k(
                 wav_dir / f"{label}__ROLE_{role}__{first_cid}.wav", wav, subtype="PCM_16"
             )
-            flag = (
-                " [DRONE!]"
-                if (st.top1_q0_pct is not None and st.top1_q0_pct >= 15.0)
-                or (st.unique_q0 is not None and st.unique_q0 < 80)
-                else ""
-            )
+            flag = f" [DRONE:{dr_reason}]" if is_dr else ""
             print(f"[RL] {label:12s} {role:16s} | {st.summary_str()}{flag}", flush=True)
 
         # G3: Text-prompt steerability (no input audio, matching LvW-Music-RT G3)
@@ -387,6 +401,10 @@ def main() -> int:
         "seeds": list(args.seeds),
         "prompts": list(DEFAULT_G3_GOOSE_PROMPTS),
         "heldout_clips": sorted(guitar_in.keys()),
+        "reference_dsp_health": {
+            "G2": {cid: st.to_dict() for cid, st in ref_stats.items()},
+            "ROLES": {r: st.to_dict() for r, st in ref_role_stats.items()},
+        },
         "dsp_health": dsp_summary,
         "gates": {},
     }

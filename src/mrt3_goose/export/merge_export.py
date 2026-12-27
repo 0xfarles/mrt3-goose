@@ -206,6 +206,12 @@ def merge_and_export_mlxfn(
     """
     if not output_name or not output_name.strip():
         raise ValueError("output_name cannot be empty.")
+    if not output_name.startswith("mrt3_"):
+        logger.warning(
+            "output_name='%s' does not start with 'mrt3_'; Hello A2A hides folders without "
+            "the 'mrt3_' prefix in its model picker.",
+            output_name,
+        )
     if bits not in (2, 3, 4, 5, 6, 8, 16, 32):
         raise ValueError(f"Unsupported quantization bits={bits}.")
     strength_val = float(lora_strength)

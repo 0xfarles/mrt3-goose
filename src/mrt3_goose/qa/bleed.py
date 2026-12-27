@@ -45,7 +45,7 @@ class BleedReport:
     other_active_ratio: float
     other_rms_dbfs: float
     guitar_rms_dbfs: float
-    bleed_direction: str  # "guitar->other" | "other->guitar" | "silent_other"
+    bleed_direction: str  # "guitar->other" | "other->guitar" | "silent_other" | "quiet_other"
     worst_5s_start_sec: float
     worst_5s_end_sec: float
     worst_5s_coherence: float
@@ -53,6 +53,14 @@ class BleedReport:
     worst_5s_score: float
     composite_score: float
     bucket: str  # "green" | "yellow" | "red"
+    max_5s_coherence: float | None = None
+    drums_rms_dbfs: float | None = None
+    bass_rms_dbfs: float | None = None
+    target_sum_rms_dbfs: float | None = None
+    target_other_to_sum_db: float | None = None
+    target_bass_db: float | None = None
+    target_mid_db: float | None = None
+    target_high_db: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -130,15 +138,18 @@ def classify_bucket(
     *,
     reverse_stft_coherence: float = 0.0,
     other_rms_dbfs: float | None = None,
+    worst_5s_coherence: float | None = None,
 ) -> str:
     """Bucket slice into green (auto-keep), yellow (review), or red (auto-drop).
 
-    Checks BOTH guitar->other bleed, reverse other->guitar bleed (keys/clav/organ
-    leaking into the guitar input stem), and a dead-stem guardrail preventing silent
-    `other.wav` stems (< `min_other_rms_dbfs`) from falsely passing as `green`.
-    High silent_leakage_dbfs alone (with low spectral coherence) often means continuous
-    organ/synth chords without rests during a peak, so it routes to `yellow` (ear-check)
-    rather than auto-dropping as `red`.
+    Checks:
+    - Whole-slice forward (`guitar->other`) and reverse (`other->guitar`) fine-bin coherence.
+    - Worst 5-second window coherence (`worst_5s_coherence`) so localized ghosts cannot pass green.
+    - Dead-stem guardrail (`other_rms_dbfs < min_other_rms_dbfs` -> `red`) and keys-presence
+      guardrail (`other_rms_dbfs < green_min_other_rms_dbfs` -> `yellow`).
+    - High silent_leakage_dbfs alone (with low spectral coherence) often means continuous
+      organ/synth chords without rests during a peak, so it routes to `yellow` (ear-check)
+      rather than auto-dropping as `red`.
     """
     if other_rms_dbfs is not None and other_rms_dbfs < buckets.min_other_rms_dbfs:
         return "red"
@@ -149,8 +160,19 @@ def classify_bucket(
             and stft_coherence >= buckets.green_max_coherence
         )
         or reverse_stft_coherence >= buckets.red_min_reverse_coherence
+        or (
+            worst_5s_coherence is not None
+            and worst_5s_coherence >= buckets.red_min_worst_5s_coherence
+        )
     ):
         return "red"
+    if other_rms_dbfs is not None and other_rms_dbfs < buckets.green_min_other_rms_dbfs:
+        return "yellow"
+    if (
+        worst_5s_coherence is not None
+        and worst_5s_coherence > buckets.green_max_worst_5s_coherence
+    ):
+        return "yellow"
     # Continuous clean keys (Rhodes/organ/synth pads under a guitar solo) often sit
     # around -30..-40 dBFS without resting below -42 dBFS. When fine-bin spectral
     # coherence is very low (<= 0.15) and leakage stays below the red ceiling,
@@ -186,12 +208,32 @@ def _composite_bleed_score(
     return fwd_score, "guitar->other"
 
 
+def _compute_band_rel_db(
+    audio_48k_stereo: np.ndarray,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+) -> tuple[float, float, float]:
+    """Return relative energy in dB for (<250 Hz, 250-2000 Hz, >=2000 Hz) vs total power."""
+    mono = np.mean(audio_48k_stereo.astype(np.float64), axis=1)
+    spec = np.abs(np.fft.rfft(mono)) ** 2
+    freqs = np.fft.rfftfreq(len(mono), d=1.0 / float(sample_rate))
+    total = float(np.sum(spec)) + 1e-18
+    bass_db = float(10.0 * np.log10(float(np.sum(spec[freqs < 250.0])) / total + 1e-12))
+    mid_db = float(
+        10.0 * np.log10(float(np.sum(spec[(freqs >= 250.0) & (freqs < 2000.0)])) / total + 1e-12)
+    )
+    high_db = float(10.0 * np.log10(float(np.sum(spec[freqs >= 2000.0])) / total + 1e-12))
+    return round(bass_db, 2), round(mid_db, 2), round(high_db, 2)
+
+
 def score_slice_bleed(
     segment: SliceSegment,
     guitar_slice: np.ndarray,
     other_slice: np.ndarray,
     cfg: BleedConfig,
     sample_rate: int = TARGET_SAMPLE_RATE,
+    *,
+    drums_slice: np.ndarray | None = None,
+    bass_slice: np.ndarray | None = None,
 ) -> BleedReport:
     """Score guitar-to-keys bleed on a 48 kHz stereo slice and locate the worst 5s window."""
     assert sample_rate == TARGET_SAMPLE_RATE, (
@@ -277,6 +319,8 @@ def score_slice_bleed(
     best_start_sec = 0.0
     best_end_sec = min(cfg.worst_window_sec, slice_dur_sec)
     best_coh = max(coherence, rev_coherence)
+    max_fwd_5s_coh = coherence
+    max_rev_5s_coh = rev_coherence
     best_leak_db = silent_leak_db
     best_score = -1.0
 
@@ -290,6 +334,8 @@ def score_slice_bleed(
         if candidates[-1] != max_start_frame:
             candidates.append(max_start_frame)
 
+        max_fwd_5s_coh = 0.0
+        max_rev_5s_coh = 0.0
         for f0 in candidates:
             f1 = f0 + win_frames
             w_coh = _compute_band_coherence(
@@ -314,6 +360,12 @@ def score_slice_bleed(
                 guitar_active_dbfs=cfg.other_active_dbfs,
                 quantile=cfg.silent_region_quantile,
             )
+            # Only gate peak 5s coherence on windows where the leaking source is actually active
+            # (prevents silent-keys windows containing faint guitar residue from spiking w_rev_coh)
+            if w_active >= 0.10:
+                max_fwd_5s_coh = max(max_fwd_5s_coh, w_coh)
+            if w_other_active >= 0.20:
+                max_rev_5s_coh = max(max_rev_5s_coh, w_rev_coh)
             w_score, w_dir = _composite_bleed_score(
                 w_coh, w_leak, cfg.buckets, reverse_coherence=w_rev_coh
             )
@@ -332,19 +384,59 @@ def score_slice_bleed(
                 )
                 best_end_sec = min(best_start_sec + cfg.worst_window_sec, slice_dur_sec)
 
+    # Peak 5s coherence used for bucket gating: forward guitar->other ghosts plus
+    # severe localized reverse bursts (above red_min_reverse_coherence).
+    max_window_coh = (
+        max(max_fwd_5s_coh, max_rev_5s_coh)
+        if max_rev_5s_coh >= cfg.buckets.red_min_reverse_coherence
+        else max_fwd_5s_coh
+    )
+
     other_rms = rms_dbfs(other_slice)
     guitar_rms = rms_dbfs(guitar_slice)
+
+    drums_rms: float | None = None
+    bass_rms: float | None = None
+    target_sum_rms: float | None = None
+    target_other_to_sum: float | None = None
+    target_bass_db: float | None = None
+    target_mid_db: float | None = None
+    target_high_db: float | None = None
+    if drums_slice is not None and bass_slice is not None:
+        assert drums_slice.shape == guitar_slice.shape and bass_slice.shape == guitar_slice.shape, (
+            f"Sample-count parity required for target sum: "
+            f"drums={drums_slice.shape} bass={bass_slice.shape} guitar={guitar_slice.shape}"
+        )
+        drums_rms = round(rms_dbfs(drums_slice), 2)
+        bass_rms = round(rms_dbfs(bass_slice), 2)
+        target_sum = (
+            drums_slice.astype(np.float64)
+            + bass_slice.astype(np.float64)
+            + other_slice.astype(np.float64)
+        ).astype(np.float32)
+        target_sum_rms = round(rms_dbfs(target_sum), 2)
+        target_other_to_sum = round(other_rms - target_sum_rms, 2)
+        target_bass_db, target_mid_db, target_high_db = _compute_band_rel_db(
+            target_sum, sample_rate=sample_rate
+        )
+
     composite, bleed_direction = _composite_bleed_score(
         coherence, silent_leak_db, cfg.buckets, reverse_coherence=rev_coherence
     )
     if other_rms < cfg.buckets.min_other_rms_dbfs:
         bleed_direction = "silent_other"
+    elif (
+        other_rms < cfg.buckets.green_min_other_rms_dbfs
+        and max_window_coh <= cfg.buckets.green_max_worst_5s_coherence
+    ):
+        bleed_direction = "quiet_other"
     bucket = classify_bucket(
         coherence,
         silent_leak_db,
         cfg.buckets,
         reverse_stft_coherence=rev_coherence,
         other_rms_dbfs=other_rms,
+        worst_5s_coherence=max_window_coh,
     )
 
     return BleedReport(
@@ -376,6 +468,14 @@ def score_slice_bleed(
         worst_5s_score=round(max(best_score, 0.0), 4),
         composite_score=round(composite, 4),
         bucket=bucket,
+        max_5s_coherence=round(max_window_coh, 4),
+        drums_rms_dbfs=drums_rms,
+        bass_rms_dbfs=bass_rms,
+        target_sum_rms_dbfs=target_sum_rms,
+        target_other_to_sum_db=target_other_to_sum,
+        target_bass_db=target_bass_db,
+        target_mid_db=target_mid_db,
+        target_high_db=target_high_db,
     )
 
 

@@ -24,7 +24,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-name",
         required=True,
         type=str,
-        help="Exported model name (writes <output-dir>/<output-name>/<output-name>.mlxfn).",
+        help=(
+            "Exported model name (writes <output-dir>/<output-name>/<output-name>.mlxfn). "
+            "Auto-prefixed with 'mrt3_' for Hello A2A discovery unless --exact-name is passed."
+        ),
+    )
+    parser.add_argument(
+        "--exact-name",
+        action="store_true",
+        help="Do not auto-prepend 'mrt3_' to --output-name (note: Hello A2A hides non-mrt3_ dirs).",
     )
     parser.add_argument(
         "--base-ckpt",
@@ -148,10 +156,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         base_ckpt = Path(mrt_paths.checkpoints_dir()) / "mrt3_base.safetensors"
 
+    output_name = args.output_name.strip()
+    if not args.exact_name and output_name and not output_name.startswith("mrt3_"):
+        prefixed = f"mrt3_{output_name}"
+        logger.warning(
+            "Hello A2A filters models to 'mrt3_*' (MagentaModelDownloader.mm); "
+            "prefixing --output-name '%s' -> '%s' (pass --exact-name to override).",
+            output_name,
+            prefixed,
+        )
+        output_name = prefixed
+
     summary = merge_and_export_mlxfn(
         base_ckpt_path=base_ckpt,
         lora_adapter_path=args.lora,
-        output_name=args.output_name,
+        output_name=output_name,
         lora_strength=args.lora_strength,
         output_dir=args.output_dir,
         magenta_home=args.magenta_home,

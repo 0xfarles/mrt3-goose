@@ -7,8 +7,10 @@ import pytest
 
 from mrt3_goose.audio import TARGET_SAMPLE_RATE
 from mrt3_goose.export.musiccoca_gates import (
+    AudioHealthStats,
     compute_audio_health_stats,
     cosine_similarity,
+    is_drone_vs_reference,
     score_g2_guitar_accompaniment,
     score_g3_prompt_steerability,
 )
@@ -45,7 +47,51 @@ def test_audio_health_stats_and_cosine_similarity() -> None:
     assert s_keys.mid_pct > 95.0
     assert s_bass.unique_q0 == 8
     assert s_bass.top1_q0_pct == pytest.approx(30.0, abs=1e-3)
+    assert s_bass.repeat_q0_pct == pytest.approx(22.22, abs=0.05)
+    assert s_bass.max_repeat_run == 3
+    assert s_bass.bass_db is not None and s_bass.bass_db > -0.5
+    assert s_keys.mid_db is not None and s_keys.mid_db > -0.5
     assert "uq0=" in s_bass.summary_str()
+    assert "rep=" in s_bass.summary_str()
+    assert "run=" in s_bass.summary_str()
+
+    # Calibrated drone detector: real-music range does not false-flag, stuck run/collapse does
+    ref_real = AudioHealthStats(
+        rms_dbfs=-17.5,
+        bass_pct=90.0,
+        mid_pct=8.0,
+        high_pct=2.0,
+        unique_q0=91,
+        top1_q0_pct=14.7,
+        repeat_q0_pct=25.0,
+        max_repeat_run=8,
+    )
+    healthy_cand = AudioHealthStats(
+        rms_dbfs=-16.5,
+        bass_pct=88.0,
+        mid_pct=10.0,
+        high_pct=2.0,
+        unique_q0=85,
+        top1_q0_pct=18.5,
+        repeat_q0_pct=22.0,
+        max_repeat_run=7,
+    )
+    flagged_ok, _ = is_drone_vs_reference(healthy_cand, ref_real)
+    assert flagged_ok is False
+
+    stalled_cand = AudioHealthStats(
+        rms_dbfs=-15.0,
+        bass_pct=96.0,
+        mid_pct=3.0,
+        high_pct=1.0,
+        unique_q0=30,
+        top1_q0_pct=52.0,
+        repeat_q0_pct=75.0,
+        max_repeat_run=30,
+    )
+    flagged_bad, reason = is_drone_vs_reference(stalled_cand, ref_real)
+    assert flagged_bad is True
+    assert "top1" in reason and "run" in reason
 
     assert cosine_similarity(np.array([1.0, 0.0]), np.array([1.0, 0.0])) == pytest.approx(1.0)
     assert cosine_similarity(np.array([1.0, 0.0]), np.array([0.0, 1.0])) == pytest.approx(0.0)
