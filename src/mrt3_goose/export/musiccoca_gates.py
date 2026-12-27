@@ -22,6 +22,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 import soxr
+from scipy.signal import stft
 
 from mrt3_goose.audio import TARGET_CHANNELS, TARGET_SAMPLE_RATE, rms_dbfs
 from mrt3_goose.tokenize.codecs import MUSICCOCA_SAMPLE_RATE
@@ -117,6 +118,8 @@ class AudioHealthStats:
     high_db: float | None = None
     repeat_q0_pct: float | None = None
     max_repeat_run: int | None = None
+    tonal_peak_hi_pct: float | None = None
+    tonal_peak_hi_freq_hz: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -129,23 +132,115 @@ class AudioHealthStats:
             f"rms={self.rms_dbfs:5.1f}dB "
             f"b/m/h={self.bass_pct:4.1f}/{self.mid_pct:4.1f}/{self.high_pct:4.1f}%{band_db}"
         )
+        sq = ""
+        if self.tonal_peak_hi_pct is not None and self.tonal_peak_hi_pct >= 15.0:
+            hz = f"@{self.tonal_peak_hi_freq_hz:.0f}Hz" if self.tonal_peak_hi_freq_hz else ""
+            sq = f" sq={self.tonal_peak_hi_pct:4.1f}%{hz}"
         if self.unique_q0 is not None and self.top1_q0_pct is not None:
             rep = ""
             if self.repeat_q0_pct is not None and self.max_repeat_run is not None:
                 rep = f" rep={self.repeat_q0_pct:4.1f}% run={self.max_repeat_run:2d}"
-            return f"{base} uq0={self.unique_q0:3d} top1={self.top1_q0_pct:4.1f}%{rep}"
-        return base
+            return f"{base} uq0={self.unique_q0:3d} top1={self.top1_q0_pct:4.1f}%{rep}{sq}"
+        return f"{base}{sq}"
+
+
+def compute_tonal_peak_hi(
+    audio_48k_stereo: np.ndarray,
+    *,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+    min_freq_hz: float = 1500.0,
+    energy_thresh: float = 0.25,
+    n_fft: int = 2048,
+    hop_length: int = 1024,
+) -> tuple[float, float | None]:
+    """Measure % of active STFT frames dominated by one narrowband peak above `min_freq_hz`.
+
+    Catches drifting high-pitched synth/whistle squeals that evade RVQ-0 repeat-token checks
+    because their pitch moves across codebooks. With `n_fft=2048` at 48 kHz (23.4 Hz/bin),
+    a ±1 bin window covers ~±23 Hz around the peak bin. Real live keys typically sit at 0–8%.
+    """
+    arr = _validate_audio_48k(audio_48k_stereo)
+    mono = np.mean(arr.astype(np.float64), axis=1)
+    if mono.shape[0] < n_fft:
+        return 0.0, None
+    freqs, _, z = stft(
+        mono,
+        fs=sample_rate,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop_length,
+        boundary=None,
+        padded=False,
+    )
+    pow_ft = np.abs(z) ** 2
+    tot_t = np.sum(pow_ft, axis=0)
+    active_mask = tot_t > 1e-10
+    if not np.any(active_mask):
+        return 0.0, None
+
+    hi_idx = np.where(freqs >= min_freq_hz)[0]
+    if hi_idx.size == 0:
+        return 0.0, None
+    hi_pow = pow_ft[hi_idx, :]
+    peak_local = np.argmax(hi_pow, axis=0)
+    peak_global = hi_idx[peak_local]
+
+    squeal_count = 0
+    active_count = 0
+    peak_freqs: list[float] = []
+    hi_start = int(hi_idx[0])
+    max_bin = pow_ft.shape[0] - 1
+    for t_i in range(pow_ft.shape[1]):
+        if not bool(active_mask[t_i]):
+            continue
+        active_count += 1
+        k = int(peak_global[t_i])
+        lo = max(hi_start, k - 1)
+        hi = min(max_bin, k + 1)
+        frac = float(np.sum(pow_ft[lo : hi + 1, t_i])) / float(tot_t[t_i])
+        if frac > energy_thresh:
+            squeal_count += 1
+            peak_freqs.append(float(freqs[k]))
+
+    pct = round(100.0 * squeal_count / max(1, active_count), 2)
+    med_hz = round(float(np.median(peak_freqs)), 1) if peak_freqs else None
+    return pct, med_hz
+
+
+def select_active_role_clips(
+    ref_stats_by_clip: Mapping[str, AudioHealthStats],
+    *,
+    min_rms_dbfs: float = -28.0,
+    max_clips: int = 4,
+) -> tuple[list[str], bool]:
+    """Pick up to `max_clips` held-out clips where the real role stem is genuinely active.
+
+    Returns `(selected_clip_ids, met_threshold)` sorted loudest-first so solo-role probes
+    (e.g. `other`) never test exclusively on passages where the real player is resting.
+    """
+    if not ref_stats_by_clip or max_clips <= 0:
+        return [], False
+    ranked = sorted(
+        ref_stats_by_clip.items(),
+        key=lambda kv: (-kv[1].rms_dbfs, kv[0]),
+    )
+    active = [cid for cid, st in ranked if st.rms_dbfs >= min_rms_dbfs]
+    if active:
+        return active[:max_clips], True
+    return [cid for cid, _ in ranked[:max_clips]], False
 
 
 def is_drone_vs_reference(
     cand: AudioHealthStats,
     ref: AudioHealthStats | None = None,
+    *,
+    squeal_threshold_pct: float = 30.0,
 ) -> tuple[bool, str]:
-    """Calibrated drone/collapse detector comparing candidate stats against real reference music.
+    """Calibrated drone/collapse/squeal detector comparing candidate stats vs real reference.
 
     Avoids false-flagging real jam-band grooves (which legitimately sit at top1=14-23%,
-    repeat=25%, max_run=6-10 frames) while catching true autoregressive stalls, dead stems,
-    and excess repetition beyond the real reference.
+    repeat=25%, max_run=6-10 frames, tonal_peak_hi=0-8%) while catching autoregressive
+    stalls, dead stems, excess repetition, and drifting high-frequency synth squeals.
     """
     reasons: list[str] = []
     if cand.rms_dbfs < -40.0:
@@ -170,6 +265,15 @@ def is_drone_vs_reference(
             cand.max_repeat_run >= 25 or cand.max_repeat_run >= run_lim
         ):
             reasons.append(f"run>={run_lim}")
+    if cand.tonal_peak_hi_pct is not None:
+        ref_sq = (
+            ref.tonal_peak_hi_pct
+            if (ref is not None and ref.tonal_peak_hi_pct is not None)
+            else 0.0
+        )
+        sq_lim = max(squeal_threshold_pct, ref_sq + 20.0)
+        if cand.tonal_peak_hi_pct >= sq_lim:
+            reasons.append(f"squeal>={sq_lim:.0f}%")
     return (bool(reasons), ",".join(reasons))
 
 
@@ -323,6 +427,8 @@ def compute_audio_health_stats(
             repeat_q0_pct = 0.0
             max_repeat_run = 1
 
+    tonal_hi_pct, tonal_hi_hz = compute_tonal_peak_hi(arr, sample_rate=sample_rate)
+
     return AudioHealthStats(
         rms_dbfs=round(level_db, 2),
         bass_pct=round(bass_pct, 2),
@@ -335,6 +441,8 @@ def compute_audio_health_stats(
         high_db=round(high_db, 2),
         repeat_q0_pct=repeat_q0_pct,
         max_repeat_run=max_repeat_run,
+        tonal_peak_hi_pct=tonal_hi_pct,
+        tonal_peak_hi_freq_hz=tonal_hi_hz,
     )
 
 

@@ -126,6 +126,7 @@ def load_shards(
     *,
     trim_edge_frames: int = 0,
     allowed_roles: Sequence[str] | None = None,
+    respect_excluded_roles: bool = True,
 ) -> list[LoadedShard]:
     """Load pre-tokenized `.npz` shards into RAM and validate frame alignment & roles."""
     shard_paths = discover_shard_paths(shard_inputs)
@@ -145,16 +146,27 @@ def load_shards(
                 f"lookahead_frames={shard.lookahead_frames}."
             )
 
+        meta = shard.metadata
+        excluded_set: set[str] = set()
+        if respect_excluded_roles:
+            raw_excl = meta.get("excluded_roles") or ()
+            if isinstance(raw_excl, str):
+                raw_excl = [r.strip() for r in raw_excl.split(",") if r.strip()]
+            # Full-band accompaniment sums all three stems so rhythm->other bleed is harmless there
+            excluded_set = {str(r) for r in raw_excl if str(r) != "bass+drums+other"}
+
         avail_roles = tuple(
-            r for r in shard.role_tokens if (allowed_set is None or r in allowed_set)
+            r
+            for r in shard.role_tokens
+            if (allowed_set is None or r in allowed_set) and r not in excluded_set
         )
         if not avail_roles:
             raise ValueError(
                 f"Shard '{shard.slice_id}' ({sp}) has none of the requested roles "
-                f"{sorted(allowed_set or [])}; available: {sorted(shard.role_tokens.keys())}"
+                f"{sorted(allowed_set or [])} after excluding {sorted(excluded_set)}; "
+                f"available: {sorted(shard.role_tokens.keys())}"
             )
 
-        meta = shard.metadata
         track_id = canonical_track_id(
             shard.slice_id,
             str(meta["track_id"]) if meta.get("track_id") else None,

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Fast post-train diagnostic suite addressing REVIEW.md Findings #1, #2, and #6.
+"""Post-train diagnostic suite (fp32, full-length validation, logit-space knob deltas).
 
-Runs forward-only checks in **float32** (~1-2 GPU minutes on 80 GB A100, zero bf16 logit
-quantization noise) against `mrt3_base` and candidate LoRAs:
-1. Finding #1 (Guidance Knob Sensitivity KL): Computes mean token-level KL divergence
-   between teacher-forced logits across BOTH in-range trained sweeps (`role 2.0 vs 4.0`,
-   `audio 0.3 vs 1.4`, `style 0.6 vs 2.6`) AND plain-vs-guided sweeps (`(0,0,0) vs
-   (1.4,0.6,3.6)`, `audio 0 vs 2`), plus an adjacent-bin sanity control (`audio 0.6 vs 0.7`).
-2. Finding #6 (PAIRED Original vs Rubber Band ±1/±2 Pitch-Shift Base Loss): Groups val
-   shards strictly by parent `slice_id` so `orig`, `±1`, and `±2` are evaluated on the
-   exact same parent slices across `bass+drums+other`, `drums`, `bass`, and `other`.
-3. Finding #2 (`dad_alpha` Sensitivity): Compares val loss (overall, coarse, fine) at
-   `dad_alpha=1.0` (Hello A2A default) vs `dad_alpha=0.9` (training eval default).
+Runs forward-only checks in **float32** against `mrt3_base` and candidate LoRAs:
+1. Finding #1 (Guidance Knob Sensitivity — KL + Logit-Space L2/RMS/MAE + Entropy):
+   Computes both token-level KL divergence AND mean-centered logit-space deltas + predictive
+   entropy across all validation shards, separating probability sharpening from true
+   hidden-state knob attenuation.
+2. Finding #2 (`dad_alpha` Sensitivity): Compares val loss (overall, coarse, fine) at
+   `dad_alpha=1.0` (Hello A2A default) vs `dad_alpha=0.9`.
+3. Finding #4 (Full-Length Validation CE + Guitar Listening vs Style-Swap):
+   Scores **ALL validation shards at full length** (frame-weighted across tiled chunks with
+   fixed padded length for single-compile speed) across `plain0` & `guided` CE, Holdout A
+   vs Holdout B, and optionally frozen slice-ID set (`val_v1_frozen`) vs newly recovered
+   validation slices (`val_v2_extra`).
+4. Finding #6 (PAIRED Original vs Rubber Band ±1/±2 Pitch-Shift Base Loss): Groups val
+   shards strictly by parent `slice_id`.
 """
 
 from __future__ import annotations
@@ -20,24 +23,26 @@ import argparse
 import gc
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mrt3_goose.tokenize.alignment import (
-    MASK_TOKEN_RAW,
-    align_input_and_target,
-    encode_target_unique_tokens,
-    expand_style_windows_to_frames,
-    pack_encoder_inputs,
-)
+from mrt3_goose.tokenize.alignment import expand_style_windows_to_frames
 from mrt3_goose.train.dataset import (
+    LoadedShard,
     is_pitch_shifted_shard,
     load_holdout_manifest,
     load_shards,
     split_shards_by_track,
+)
+from mrt3_goose.train.diagnostics import (
+    build_shard_chunks,
+    compute_logit_knob_metrics_jax,
+    load_frozen_val_slices,
+    summarize_val_coverage,
 )
 from mrt3_goose.train.forward import (
     build_a2a_encoder_decoder,
@@ -51,49 +56,6 @@ from mrt3_goose.train.lora import (
 )
 
 _PITCH_SUFFIX_RE = re.compile(r"__p[+-]\d+(?:d\d+)?$")
-
-
-def _kl_logits(logits_p: jax.Array, logits_q: jax.Array) -> float:
-    """Mean KL(softmax(p) || softmax(q)) across (B, T, 12) codebooks in nats."""
-    lp = jax.nn.log_softmax(logits_p.astype(jnp.float32), axis=-1)
-    lq = jax.nn.log_softmax(logits_q.astype(jnp.float32), axis=-1)
-    p = jnp.exp(lp)
-    kl = jnp.sum(p * (lp - lq), axis=-1)
-    return float(jnp.mean(kl))
-
-
-def _make_window(
-    loaded,
-    role: str,
-    window_frames: int,
-    cfg_tuple: tuple[float, float, float],
-    *,
-    mask_guitar: bool = False,
-    override_guitar_tokens: np.ndarray | None = None,
-    override_style_tokens: np.ndarray | None = None,
-):
-    sh = loaded.shard
-    ga, ta = align_input_and_target(sh.guitar_tokens, sh.role_tokens[role], lookahead_frames=8)
-    w = min(window_frames, ga.shape[0])
-    g_in = override_guitar_tokens[:w] if override_guitar_tokens is not None else ga[:w]
-    if override_style_tokens is not None:
-        st = override_style_tokens[:w].copy()
-    else:
-        st = expand_style_windows_to_frames(
-            sh.style_tokens, num_frames=w, style_hop_frames=sh.style_hop_frames
-        ).copy()
-    st[:, 4:] = MASK_TOKEN_RAW  # Match Hello A2A default 4 style tokens
-    src = pack_encoder_inputs(
-        style_tokens=st,
-        guitar_tokens=g_in,
-        role_id=role,
-        cfg_musiccoca=cfg_tuple[0],
-        cfg_audio=cfg_tuple[1],
-        cfg_role=cfg_tuple[2],
-        mask_guitar=mask_guitar,
-    )
-    tgt = encode_target_unique_tokens(ta[:w])
-    return jnp.asarray(src[None], dtype=jnp.int32), jnp.asarray(tgt[None], dtype=jnp.int32)
 
 
 def _pitch_bucket(slice_id: str) -> str:
@@ -112,12 +74,19 @@ def _parent_slice_id(slice_id: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Post-train REVIEW.md Findings #1, #2, #6 diagnostics (fp32, paired)."
+        description="Post-train diagnostics (fp32, full-length val, logit-space knob deltas)."
     )
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--shards-dir", type=Path, nargs="+", required=True)
     ap.add_argument("--explicit-val-tracks", nargs="+", type=str, default=None)
     ap.add_argument("--holdout-manifest", type=Path, default=None)
+    ap.add_argument(
+        "--frozen-val-slices",
+        type=Path,
+        default=None,
+        help="Optional YAML of frozen slice IDs (e.g. configs/val_v1_frozen.yaml) so v1 "
+        "slices and any newly added val slices (v2_extra) are reported separately.",
+    )
     ap.add_argument("--adapters", nargs="*", default=[], help="label=path/to/lora.safetensors")
     ap.add_argument(
         "--strengths",
@@ -126,8 +95,24 @@ def main() -> int:
         default=[1.0],
         help="LoRA strength multipliers in (0, 2] to sweep per adapter (default: 1.0).",
     )
-    ap.add_argument("--window-frames", type=int, default=250, help="Frames per probe window (10s)")
-    ap.add_argument("--max-val-windows", type=int, default=8)
+    ap.add_argument("--window-frames", type=int, default=250, help="Frames per tiled chunk (10s)")
+    ap.add_argument(
+        "--max-val-windows",
+        type=int,
+        default=0,
+        help="Optional cap on validation shards (0 = ALL validation shards, default: 0).",
+    )
+    ap.add_argument(
+        "--first-window-only",
+        action="store_true",
+        help="Only evaluate first chunk of each shard (smoke mode; default tiles full length).",
+    )
+    ap.add_argument(
+        "--full-length-all-probes",
+        action="store_true",
+        help="Also tile full length on knob-KL/dad_alpha/shuffle sweeps (default uses 1st chunk "
+        "across ALL val shards for fast knob sweeps and full length for val CE & holdouts).",
+    )
     ap.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
@@ -137,13 +122,23 @@ def main() -> int:
     model = build_a2a_encoder_decoder(compute_dtype=dtype, param_dtype=dtype)
 
     @jax.jit
-    def fwd_logits(params, src, tgt, dad_alpha_val):
+    def fwd_loss(params, src, tgt, valid_mask, dad_alpha_val):
         out = teacher_forced_forward(
-            model, params, src, tgt, training=False, dad_alpha=dad_alpha_val
+            model, params, src, tgt, training=False, valid_mask=valid_mask, dad_alpha=dad_alpha_val
         )
-        return out.loss, out.per_rvq_loss, out.depth_logits
+        return out.loss, out.per_rvq_loss
 
-    all_shards = load_shards(args.shards_dir)
+    @jax.jit
+    def fwd_knob_pair(params, src0, src1, tgt, valid_mask):
+        out0 = teacher_forced_forward(
+            model, params, src0, tgt, training=False, valid_mask=valid_mask, dad_alpha=1.0
+        )
+        out1 = teacher_forced_forward(
+            model, params, src1, tgt, training=False, valid_mask=valid_mask, dad_alpha=1.0
+        )
+        return compute_logit_knob_metrics_jax(out1.depth_logits, out0.depth_logits, valid_mask)
+
+    all_shards = load_shards(args.shards_dir, respect_excluded_roles=False)
     explicit_val: tuple[str, ...] = ()
     holdout_buckets: dict[str, set[str]] = {}
     if args.holdout_manifest is not None:
@@ -163,7 +158,141 @@ def main() -> int:
         allow_missing_explicit_val=bool(args.holdout_manifest is not None),
     )
     val_orig = [s for s in val_shards if not is_pitch_shifted_shard(s.slice_id)]
-    probe_shards = (val_orig or val_shards)[: args.max_val_windows]
+    full_val_shards = list(val_orig or val_shards)
+    probe_shards = (
+        full_val_shards[: args.max_val_windows]
+        if args.max_val_windows > 0
+        else list(full_val_shards)
+    )
+    full_val_len = not bool(args.first_window_only)
+    full_probe_len = bool(args.full_length_all_probes) and full_val_len
+
+    for bname, bset in holdout_buckets.items():
+        matched = [s for s in full_val_shards if s.track_id in bset]
+        if not matched:
+            raise ValueError(
+                f"Holdout bucket '{bname}' matched 0 validation shards "
+                f"(expected tracks from {args.holdout_manifest})."
+            )
+
+    frozen_sets: dict[str, set[str]] | None = None
+    if args.frozen_val_slices is not None:
+        frozen_sets = load_frozen_val_slices(args.frozen_val_slices)
+
+    def _eval_per_shard_ce(
+        params,
+        shards_seq: Sequence[LoadedShard],
+        role: str,
+        cfg_tuple: tuple[float, float, float],
+        *,
+        full_length: bool,
+        dad_alpha_val: float = 1.0,
+        mask_guitar: bool = False,
+        override_guitar_by_idx: dict[int, np.ndarray] | None = None,
+        override_style_by_idx: dict[int, np.ndarray] | None = None,
+    ) -> dict[str, tuple[float, float, float, float]]:
+        """Return `{slice_id: (loss, coarse, fine, n_frames)}` in one pass over `shards_seq`."""
+        per_shard: dict[str, tuple[float, float, float, float]] = {}
+        for idx_s, sh in enumerate(shards_seq):
+            og = override_guitar_by_idx.get(idx_s) if override_guitar_by_idx else None
+            os_tok = override_style_by_idx.get(idx_s) if override_style_by_idx else None
+            chunks = build_shard_chunks(
+                sh,
+                role,
+                args.window_frames,
+                cfg_tuple,
+                full_length=full_length,
+                mask_guitar=mask_guitar,
+                override_guitar_tokens=og,
+                override_style_tokens=os_tok,
+            )
+            tot_w = 0.0
+            sum_l = 0.0
+            sum_c = 0.0
+            sum_f = 0.0
+            for src, tgt, mask, n_valid in chunks:
+                l_val, rvq = fwd_loss(
+                    params,
+                    jnp.asarray(src, dtype=jnp.int32),
+                    jnp.asarray(tgt, dtype=jnp.int32),
+                    jnp.asarray(mask, dtype=jnp.bool_),
+                    dad_alpha_val,
+                )
+                w = float(n_valid)
+                sum_l += float(l_val) * w
+                sum_c += float(jnp.mean(rvq[:4])) * w
+                sum_f += float(jnp.mean(rvq[4:])) * w
+                tot_w += w
+            if tot_w > 0.0:
+                per_shard[sh.slice_id] = (sum_l / tot_w, sum_c / tot_w, sum_f / tot_w, tot_w)
+        return per_shard
+
+    def _agg_ce(
+        per_shard: dict[str, tuple[float, float, float, float]],
+        subset: Sequence[LoadedShard],
+    ) -> tuple[float, float, float]:
+        tot_w = 0.0
+        sum_l = 0.0
+        sum_c = 0.0
+        sum_f = 0.0
+        for sh in subset:
+            rec = per_shard.get(sh.slice_id)
+            if rec is None:
+                continue
+            l_v, c_v, f_v, w = rec
+            sum_l += l_v * w
+            sum_c += c_v * w
+            sum_f += f_v * w
+            tot_w += w
+        if tot_w <= 0.0:
+            return 0.0, 0.0, 0.0
+        return sum_l / tot_w, sum_c / tot_w, sum_f / tot_w
+
+    def _eval_weighted_ce(
+        params,
+        shards_seq: Sequence[LoadedShard],
+        role: str,
+        cfg_tuple: tuple[float, float, float],
+        *,
+        full_length: bool,
+        dad_alpha_val: float = 1.0,
+        mask_guitar: bool = False,
+        override_guitar_by_idx: dict[int, np.ndarray] | None = None,
+        override_style_by_idx: dict[int, np.ndarray] | None = None,
+    ) -> tuple[float, float, float]:
+        ps = _eval_per_shard_ce(
+            params,
+            shards_seq,
+            role,
+            cfg_tuple,
+            full_length=full_length,
+            dad_alpha_val=dad_alpha_val,
+            mask_guitar=mask_guitar,
+            override_guitar_by_idx=override_guitar_by_idx,
+            override_style_by_idx=override_style_by_idx,
+        )
+        return _agg_ce(ps, shards_seq)
+
+    # Pre-build cyclic donor maps (strictly from a DIFFERENT track when possible)
+    n_probe = len(probe_shards)
+    donor_guitar: dict[int, np.ndarray] = {}
+    donor_style: dict[int, np.ndarray] = {}
+    if n_probe >= 2:
+        for idx_s, sh in enumerate(probe_shards):
+            donor = None
+            for step in range(1, n_probe):
+                cand = probe_shards[(idx_s + step) % n_probe]
+                if cand.track_id != sh.track_id:
+                    donor = cand.shard
+                    break
+            if donor is None:
+                donor = probe_shards[(idx_s + 1) % n_probe].shard
+            donor_guitar[idx_s] = donor.guitar_tokens
+            donor_style[idx_s] = expand_style_windows_to_frames(
+                donor.style_tokens,
+                num_frames=donor.guitar_tokens.shape[0],
+                style_hop_frames=donor.style_hop_frames,
+            )
 
     specs: list[tuple[str, Path | None, float]] = [("BASE", None, 1.0)]
     show_strength_tag = len(args.strengths) > 1 or any(abs(s - 1.0) > 1e-9 for s in args.strengths)
@@ -173,30 +302,54 @@ def main() -> int:
             tag = f"{label.strip()}@{strength:.2f}" if show_strength_tag else label.strip()
             specs.append((tag, Path(path_str.strip()), float(strength)))
 
+    # Coverage metadata so every report clearly documents exact validation audio evaluated
+    val_coverage: dict[str, object] = {
+        "full_length_val_ce": full_val_len,
+        "full_length_all_probes": full_probe_len,
+        "chunk_frames": args.window_frames,
+        "all_val_orig": summarize_val_coverage(full_val_shards),
+        "probe_shards": summarize_val_coverage(probe_shards),
+    }
+    for bname, bset in holdout_buckets.items():
+        val_coverage[bname] = summarize_val_coverage(
+            [s for s in full_val_shards if s.track_id in bset]
+        )
+    if frozen_sets is not None:
+        v1_shards = [s for s in full_val_shards if s.slice_id in frozen_sets["all"]]
+        v2_extra = [s for s in full_val_shards if s.slice_id not in frozen_sets["all"]]
+        val_coverage["val_v1_frozen"] = summarize_val_coverage(v1_shards)
+        if v2_extra:
+            val_coverage["val_v2_extra"] = summarize_val_coverage(v2_extra)
+    else:
+        v1_shards = []
+        v2_extra = []
+
     results: dict[str, object] = {
         "dtype": args.dtype,
+        "val_coverage": val_coverage,
         "finding1_knob_kl": {},
+        "finding1_knob_logit_delta": {},
+        "finding1_knob_entropy": {},
         "finding2_dad_alpha": {},
         "finding4_input_listening": {},
         "finding6_pitch_shift_paired": {},
     }
 
     sweeps = {
-        # In-range trained sweeps (tests flattening directly inside the trained manifold)
         "in_role_2.0_4.0": ((1.4, 0.6, 2.0), (1.4, 0.6, 4.0)),
         "in_audio_0.3_1.4": ((1.4, 0.3, 3.6), (1.4, 1.4, 3.6)),
         "in_audio_0.3_1.6": ((1.4, 0.3, 3.6), (1.4, 1.6, 3.6)),
         "in_style_0.6_2.6": ((0.6, 0.6, 3.6), (2.6, 0.6, 3.6)),
-        # Plain conditional vs guided defaults
         "all_0_vs_def": ((0.0, 0.0, 0.0), (1.4, 0.6, 3.6)),
         "audio_0_vs_2": ((1.4, 0.0, 3.6), (1.4, 2.0, 3.6)),
-        # Adjacent-bin noise-floor control
         "ctrl_audio_adj": ((1.4, 0.6, 3.6), (1.4, 0.7, 3.6)),
     }
 
-    # Evaluate one candidate at a time so GPU VRAM stays O(1) across any number of adapters
-    n_probe = len(probe_shards)
-    print(f"Probing {len(specs)} models ({args.dtype}, {n_probe} val windows)...", flush=True)
+    print(
+        f"Probing {len(specs)} models ({args.dtype}, {n_probe} val shards, "
+        f"{val_coverage['all_val_orig']['total_sec']}s aligned, full_val={full_val_len})...",
+        flush=True,
+    )
     for idx_m, (label, adapter_path, strength) in enumerate(specs, start=1):
         if adapter_path is None:
             params = bp
@@ -205,101 +358,161 @@ def main() -> int:
             eff_cfg = scaled_lora_config(lcfg, strength)
             params = apply_lora_deltas(bp, lp, eff_cfg)
 
-        # Finding #1: Distilled CFG Knob Sensitivity KL
+        # Finding #1: Distilled CFG Knob Sensitivity (KL + Logit L2/RMS/MAE + Entropy)
         kl_res: dict[str, float] = {}
+        logit_res: dict[str, dict[str, float]] = {}
+        ent_res: dict[str, dict[str, float]] = {}
         for sname, (c0, c1) in sweeps.items():
-            kls = []
+            w_tot = 0.0
+            sums = {
+                k: 0.0
+                for k in ("kl", "logit_rms", "logit_l2", "logit_mae", "entropy_p", "entropy_q")
+            }
             for sh in probe_shards:
-                src0, tgt = _make_window(sh, "bass+drums+other", args.window_frames, c0)
-                src1, _ = _make_window(sh, "bass+drums+other", args.window_frames, c1)
-                _, _, lg0 = fwd_logits(params, src0, tgt, 1.0)
-                _, _, lg1 = fwd_logits(params, src1, tgt, 1.0)
-                kls.append(_kl_logits(lg1, lg0))
-            kl_res[sname] = round(float(np.mean(kls)), 5)
+                ch0 = build_shard_chunks(
+                    sh, "bass+drums+other", args.window_frames, c0, full_length=full_probe_len
+                )
+                ch1 = build_shard_chunks(
+                    sh, "bass+drums+other", args.window_frames, c1, full_length=full_probe_len
+                )
+                for (src0, tgt, mask, nv), (src1, _, _, _) in zip(ch0, ch1, strict=True):
+                    m_out = fwd_knob_pair(
+                        params,
+                        jnp.asarray(src0, dtype=jnp.int32),
+                        jnp.asarray(src1, dtype=jnp.int32),
+                        jnp.asarray(tgt, dtype=jnp.int32),
+                        jnp.asarray(mask, dtype=jnp.bool_),
+                    )
+                    fw = float(nv)
+                    for k in sums:
+                        sums[k] += float(m_out[k]) * fw
+                    w_tot += fw
+            inv = 1.0 / max(w_tot, 1.0)
+            kl_res[sname] = round(sums["kl"] * inv, 5)
+            logit_res[sname] = {
+                "rms": round(sums["logit_rms"] * inv, 5),
+                "l2": round(sums["logit_l2"] * inv, 4),
+                "mae": round(sums["logit_mae"] * inv, 5),
+            }
+            ent_res[sname] = {
+                "ent_hi": round(sums["entropy_p"] * inv, 4),
+                "ent_lo": round(sums["entropy_q"] * inv, 4),
+            }
         results["finding1_knob_kl"][label] = kl_res
+        results["finding1_knob_logit_delta"][label] = logit_res
+        results["finding1_knob_entropy"][label] = ent_res
 
-        # Finding #2: dad_alpha 1.0 vs 0.9
+        # Finding #2: dad_alpha 1.0 vs 0.9 across ALL val shards
         alpha_res: dict[str, dict[str, float]] = {}
         for alpha in (1.0, 0.9):
-            ls, cs, fs = [], [], []
-            for sh in probe_shards:
-                src, tgt = _make_window(sh, "bass+drums+other", args.window_frames, (1.4, 0.6, 3.6))
-                l_val, rvq, _ = fwd_logits(params, src, tgt, alpha)
-                ls.append(float(l_val))
-                cs.append(float(jnp.mean(rvq[:4])))
-                fs.append(float(jnp.mean(rvq[4:])))
+            l_val, c_val, f_val = _eval_weighted_ce(
+                params,
+                probe_shards,
+                "bass+drums+other",
+                (1.4, 0.6, 3.6),
+                full_length=full_probe_len,
+                dad_alpha_val=alpha,
+            )
             alpha_res[f"alpha_{alpha:.1f}"] = {
-                "loss": round(float(np.mean(ls)), 4),
-                "coarse": round(float(np.mean(cs)), 4),
-                "fine": round(float(np.mean(fs)), 4),
+                "loss": round(l_val, 4),
+                "coarse": round(c_val, 4),
+                "fine": round(f_val, 4),
             }
         results["finding2_dad_alpha"][label] = alpha_res
 
-        # Finding #4: Input-Listening Delta + Style-Swap Delta + plain0/guided CE
+        # Finding #4: Full-Length Validation CE (computed ONCE per shard!) + Listening Deltas
         listen_res: dict[str, float] = {}
-        for cfg_name, cfg_tup in (("plain0", (0.0, 0.0, 0.0)), ("guided", (1.4, 0.6, 3.6))):
-            real_ces, d_mask, d_shuf, d_style_swap = [], [], [], []
-            for idx, sh in enumerate(probe_shards):
-                src_real, tgt = _make_window(sh, "bass+drums+other", args.window_frames, cfg_tup)
-                src_mask, _ = _make_window(
-                    sh, "bass+drums+other", args.window_frames, cfg_tup, mask_guitar=True
+        p0_per_shard = _eval_per_shard_ce(
+            params,
+            full_val_shards,
+            "bass+drums+other",
+            (0.0, 0.0, 0.0),
+            full_length=full_val_len,
+        )
+        g_per_shard = _eval_per_shard_ce(
+            params,
+            full_val_shards,
+            "bass+drums+other",
+            (1.4, 0.6, 3.6),
+            full_length=full_val_len,
+        )
+        for cfg_name, cfg_tup, cached_ps in (
+            ("plain0", (0.0, 0.0, 0.0), p0_per_shard),
+            ("guided", (1.4, 0.6, 3.6), g_per_shard),
+        ):
+            l_real_full, _, _ = _agg_ce(cached_ps, full_val_shards)
+            listen_res[f"{cfg_name}_real_ce"] = round(l_real_full, 4)
+
+            # Mask / shuffle / style-swap deltas on matched probe length across probe shards
+            l_real_probe = (
+                _agg_ce(cached_ps, probe_shards)[0]
+                if full_probe_len == full_val_len
+                else _eval_weighted_ce(
+                    params, probe_shards, "bass+drums+other", cfg_tup, full_length=full_probe_len
+                )[0]
+            )
+            l_mask, _, _ = _eval_weighted_ce(
+                params,
+                probe_shards,
+                "bass+drums+other",
+                cfg_tup,
+                full_length=full_probe_len,
+                mask_guitar=True,
+            )
+            listen_res[f"{cfg_name}_mask_delta"] = round(l_mask - l_real_probe, 4)
+            if n_probe >= 2:
+                l_shuf, _, _ = _eval_weighted_ce(
+                    params,
+                    probe_shards,
+                    "bass+drums+other",
+                    cfg_tup,
+                    full_length=full_probe_len,
+                    override_guitar_by_idx=donor_guitar,
                 )
-                l_real, _, _ = fwd_logits(params, src_real, tgt, 1.0)
-                l_mask, _, _ = fwd_logits(params, src_mask, tgt, 1.0)
-                real_ces.append(float(l_real))
-                d_mask.append(float(l_mask) - float(l_real))
-                if n_probe >= 2:
-                    other_sh = probe_shards[(idx + 1) % n_probe].shard
-                    w_cur = int(src_real.shape[1])
-                    if other_sh.guitar_tokens.shape[0] >= w_cur:
-                        src_shuf, _ = _make_window(
-                            sh,
-                            "bass+drums+other",
-                            args.window_frames,
-                            cfg_tup,
-                            override_guitar_tokens=other_sh.guitar_tokens,
-                        )
-                        l_shuf, _, _ = fwd_logits(params, src_shuf, tgt, 1.0)
-                        d_shuf.append(float(l_shuf) - float(l_real))
-                    other_st = expand_style_windows_to_frames(
-                        other_sh.style_tokens,
-                        num_frames=w_cur,
-                        style_hop_frames=other_sh.style_hop_frames,
-                    )
-                    src_sswap, _ = _make_window(
-                        sh,
-                        "bass+drums+other",
-                        args.window_frames,
-                        cfg_tup,
-                        override_style_tokens=other_st,
-                    )
-                    l_sswap, _, _ = fwd_logits(params, src_sswap, tgt, 1.0)
-                    d_style_swap.append(float(l_sswap) - float(l_real))
-            listen_res[f"{cfg_name}_real_ce"] = round(float(np.mean(real_ces)), 4)
-            listen_res[f"{cfg_name}_mask_delta"] = round(float(np.mean(d_mask)), 4)
-            listen_res[f"{cfg_name}_shuf_delta"] = (
-                round(float(np.mean(d_shuf)), 4) if d_shuf else 0.0
-            )
-            listen_res[f"{cfg_name}_style_swap_delta"] = (
-                round(float(np.mean(d_style_swap)), 4) if d_style_swap else 0.0
-            )
-        # Optional two-way holdout breakdown (Holdout A unseen titles vs Holdout B unseen dates)
-        if holdout_buckets:
-            for bname, bset in holdout_buckets.items():
-                b_shards = [s for s in val_orig if s.track_id in bset][: args.max_val_windows]
-                if b_shards:
-                    b_ls = []
-                    for sh in b_shards:
-                        src_b, tgt_b = _make_window(
-                            sh, "bass+drums+other", args.window_frames, (0.0, 0.0, 0.0)
-                        )
-                        lb, _, _ = fwd_logits(params, src_b, tgt_b, 1.0)
-                        b_ls.append(float(lb))
-                    listen_res[f"{bname}_p0_ce"] = round(float(np.mean(b_ls)), 4)
+                l_sswap, _, _ = _eval_weighted_ce(
+                    params,
+                    probe_shards,
+                    "bass+drums+other",
+                    cfg_tup,
+                    full_length=full_probe_len,
+                    override_style_by_idx=donor_style,
+                )
+                listen_res[f"{cfg_name}_shuf_delta"] = round(l_shuf - l_real_probe, 4)
+                listen_res[f"{cfg_name}_style_swap_delta"] = round(l_sswap - l_real_probe, 4)
+            else:
+                listen_res[f"{cfg_name}_shuf_delta"] = 0.0
+                listen_res[f"{cfg_name}_style_swap_delta"] = 0.0
+
+        # Aggregate full-length Holdout A vs Holdout B from single cached pass (0 extra passes!)
+        for bname, bset in holdout_buckets.items():
+            b_shards = [s for s in full_val_shards if s.track_id in bset]
+            if b_shards:
+                lb, _, _ = _agg_ce(p0_per_shard, b_shards)
+                listen_res[f"{bname}_p0_ce"] = round(lb, 4)
+
+        # Aggregate frozen v1 vs newly recovered v2_extra from single cached pass (0 extra passes!)
+        if frozen_sets is not None:
+            if v1_shards:
+                lv1, _, _ = _agg_ce(p0_per_shard, v1_shards)
+                listen_res["val_v1_frozen_p0_ce"] = round(lv1, 4)
+                for sub_k, sub_name in (
+                    ("holdout_a", "v1_holdout_a"),
+                    ("holdout_b", "v1_holdout_b"),
+                ):
+                    sub_s = [s for s in v1_shards if s.slice_id in frozen_sets[sub_k]]
+                    if sub_s:
+                        lsub, _, _ = _agg_ce(p0_per_shard, sub_s)
+                        listen_res[f"{sub_name}_p0_ce"] = round(lsub, 4)
+            if v2_extra:
+                lv2, _, _ = _agg_ce(p0_per_shard, v2_extra)
+                listen_res["val_v2_extra_p0_ce"] = round(lv2, 4)
+
         results["finding4_input_listening"][label] = listen_res
+        aud_rms = logit_res["in_audio_0.3_1.4"]["rms"]
+        aud_ent = ent_res["in_audio_0.3_1.4"]["ent_hi"]
         print(
             f"  [{idx_m:2d}/{len(specs)}] {label:22s} | aud_KL={kl_res['in_audio_0.3_1.4']:.4f} "
-            f"aud16_KL={kl_res['in_audio_0.3_1.6']:.4f} sty_KL={kl_res['in_style_0.6_2.6']:.4f} | "
+            f"aud_lgRMS={aud_rms:.4f} H={aud_ent:.3f} | "
             f"p0_ce={listen_res['plain0_real_ce']:.4f} "
             f"g_shuf={listen_res['guided_shuf_delta']:+.4f} "
             f"g_sswap={listen_res['guided_style_swap_delta']:+.4f}",
@@ -311,16 +524,21 @@ def main() -> int:
             gc.collect()
 
     print(
-        f"\n=== [FINDING #1] DISTILLED CFG KNOB SENSITIVITY KL ({args.dtype}, nats) ===",
+        f"\n=== [FINDING #1] KNOB SENSITIVITY KL & LOGIT-SPACE RMS ({args.dtype}) ===",
         flush=True,
     )
     for label, _, _ in specs:
         kl_res = results["finding1_knob_kl"][label]
+        lg_res = results["finding1_knob_logit_delta"][label]
+        en_res = results["finding1_knob_entropy"][label]
         print(
-            f"  {label:22s} | IN-RANGE role={kl_res['in_role_2.0_4.0']:.4f} "
-            f"aud={kl_res['in_audio_0.3_1.4']:.4f} sty={kl_res['in_style_0.6_2.6']:.4f} "
-            f"| 0->def={kl_res['all_0_vs_def']:.4f} aud0->2={kl_res['audio_0_vs_2']:.4f} "
-            f"| ctrl={kl_res['ctrl_audio_adj']:.5f}",
+            f"  {label:22s} | KL: role={kl_res['in_role_2.0_4.0']:.4f} "
+            f"aud={kl_res['in_audio_0.3_1.4']:.4f} aud16={kl_res['in_audio_0.3_1.6']:.4f} "
+            f"sty={kl_res['in_style_0.6_2.6']:.4f} | "
+            f"lgRMS: role={lg_res['in_role_2.0_4.0']['rms']:.4f} "
+            f"aud={lg_res['in_audio_0.3_1.4']['rms']:.4f} "
+            f"sty={lg_res['in_style_0.6_2.6']['rms']:.4f} | "
+            f"H={en_res['in_audio_0.3_1.4']['ent_hi']:.3f}",
             flush=True,
         )
 
@@ -337,7 +555,7 @@ def main() -> int:
         )
 
     print(
-        "\n=== [FINDING #4] GUITAR LISTENING vs STYLE-SWAP DELTA (CE_mod - CE_real) ===",
+        "\n=== [FINDING #4] FULL-LENGTH VAL CE & GUITAR LISTENING vs STYLE-SWAP ===",
         flush=True,
     )
     for label, _, _ in specs:
@@ -347,6 +565,10 @@ def main() -> int:
             extra_h += f" | HA={listen_res['holdout_a_unseen_titles_p0_ce']:.4f}"
         if "holdout_b_seen_titles_unseen_dates_p0_ce" in listen_res:
             extra_h += f" HB={listen_res['holdout_b_seen_titles_unseen_dates_p0_ce']:.4f}"
+        if "val_v1_frozen_p0_ce" in listen_res:
+            extra_h += f" | v1={listen_res['val_v1_frozen_p0_ce']:.4f}"
+        if "val_v2_extra_p0_ce" in listen_res:
+            extra_h += f" v2+={listen_res['val_v2_extra_p0_ce']:.4f}"
         print(
             f"  {label:22s} | plain0: ce={listen_res['plain0_real_ce']:.4f} "
             f"g_shuf={listen_res['plain0_shuf_delta']:+.4f} "
@@ -362,7 +584,7 @@ def main() -> int:
         "\n=== [FINDING #6] PAIRED BASE LOSS BY PITCH VARIANT (same parent slices) ===",
         flush=True,
     )
-    grouped: dict[str, dict[str, list]] = {}
+    grouped: dict[str, dict[str, list[LoadedShard]]] = {}
     for s in val_shards:
         pid = _parent_slice_id(s.slice_id)
         b = _pitch_bucket(s.slice_id)
@@ -373,7 +595,9 @@ def main() -> int:
         pid
         for pid, bmap in sorted(grouped.items())
         if all(k in bmap for k in ("orig", "pm1", "pm2"))
-    ][: args.max_val_windows]
+    ]
+    if args.max_val_windows > 0:
+        paired_parents = paired_parents[: args.max_val_windows]
     print(f"  Paired validation parent slices: {len(paired_parents)}", flush=True)
 
     for role in ("bass+drums+other", "drums", "bass", "other"):
@@ -384,12 +608,14 @@ def main() -> int:
                 continue
             parent_means = []
             for pid in paired_parents:
-                ls = []
-                for sh in grouped[pid][b]:
-                    src, tgt = _make_window(sh, role, args.window_frames, (0.0, 0.0, 0.0))
-                    l_val, _, _ = fwd_logits(bp, src, tgt, 1.0)
-                    ls.append(float(l_val))
-                parent_means.append(float(np.mean(ls)))
+                l_b, _, _ = _eval_weighted_ce(
+                    bp,
+                    grouped[pid][b],
+                    role,
+                    (0.0, 0.0, 0.0),
+                    full_length=full_probe_len,
+                )
+                parent_means.append(l_b)
             row[b] = round(float(np.mean(parent_means)), 4)
             parts.append(f"{b}={row[b]:.4f}")
         results["finding6_pitch_shift_paired"][role] = row

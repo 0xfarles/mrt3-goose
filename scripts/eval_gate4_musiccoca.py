@@ -34,6 +34,7 @@ from mrt3_goose.export.musiccoca_gates import (
     is_drone_vs_reference,
     score_g2_guitar_accompaniment,
     score_g3_prompt_steerability,
+    select_active_role_clips,
 )
 from mrt3_goose.tokenize.alignment import (
     ENCODER_NUM_CHANNELS,
@@ -87,6 +88,14 @@ def main() -> int:
         help="One or more held-out .npz shards containing guitar_tokens & role_bass_drums_other.",
     )
     ap.add_argument(
+        "--role-shards",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Optional held-out .npz shards for solo-role probes (e.g. active-keys val shards; "
+        "defaults to --heldout-shards when omitted).",
+    )
+    ap.add_argument(
         "--adapters",
         nargs="+",
         required=True,
@@ -132,7 +141,25 @@ def main() -> int:
         "--extra-roles",
         nargs="*",
         default=["other", "drums"],
-        help="Extra solo roles to render on the first held-out clip for drone/silence triage.",
+        help="Extra solo roles to render across active held-out clips and all seeds.",
+    )
+    ap.add_argument(
+        "--max-role-clips",
+        type=int,
+        default=4,
+        help="Max active held-out clips per extra solo role (default: 4, across all seeds).",
+    )
+    ap.add_argument(
+        "--role-min-other-rms-dbfs",
+        type=float,
+        default=-28.0,
+        help="Min real `other` stem RMS dBFS for solo-keys clip selection (skips resting keys).",
+    )
+    ap.add_argument(
+        "--role-min-drums-rms-dbfs",
+        type=float,
+        default=-30.0,
+        help="Minimum real `drums` stem RMS dBFS for solo-drums clip selection.",
     )
     ap.add_argument(
         "--accomp-delay-frames",
@@ -219,14 +246,16 @@ def main() -> int:
     n_g2 = int(round(args.seconds * 25))
     n_g3 = int(round(args.g3_seconds * 25))
 
-    # Load held-out shards and decode real reference accompaniment + guitar WAVs
+    # Load held-out shards (for G2) and optional separate role shards (for active solo-role probes)
     heldout = [load_token_shard(p) for p in args.heldout_shards]
+    role_pool = [load_token_shard(p) for p in args.role_shards] if args.role_shards else heldout
     ref_accomp: dict[str, np.ndarray] = {}
     ref_stats: dict[str, AudioHealthStats] = {}
-    ref_role_stats: dict[str, AudioHealthStats] = {}
+    ref_role_stats: dict[str, dict[str, AudioHealthStats]] = {r: {} for r in args.extra_roles}
     guitar_in: dict[str, np.ndarray] = {}
+    role_guitar_in: dict[str, np.ndarray] = {}
     guitar_wav: dict[str, np.ndarray] = {}
-    for sh_idx, sh in enumerate(heldout):
+    for sh in heldout:
         cid = sh.slice_id[-36:]
         n_use = min(n_g2, sh.guitar_tokens.shape[0] - 8)
         guitar_in[cid] = sh.guitar_tokens[:n_use]
@@ -237,18 +266,54 @@ def main() -> int:
         ref_st = compute_audio_health_stats(ref_accomp[cid], raw_q0=real_bdo[:, 0])
         ref_stats[cid] = ref_st
         print(f"[REF] REAL_GOOSE  {cid:42s} | {ref_st.summary_str()}", flush=True)
-        if sh_idx == 0:
-            for role in args.extra_roles:
-                if role in sh.role_tokens:
-                    real_r = sh.role_tokens[role][8 : 8 + n_use]
-                    r_wav = np.asarray(
-                        decode_codes(jnp.asarray(real_r, dtype=jnp.int32)), dtype=np.float32
-                    )
-                    r_st = compute_audio_health_stats(r_wav, raw_q0=real_r[:, 0])
-                    ref_role_stats[role] = r_st
-                    print(f"[REF] REAL_GOOSE  {role:42s} | {r_st.summary_str()}", flush=True)
         guitar_wav[cid] = np.asarray(
             decode_codes(jnp.asarray(sh.guitar_tokens[:n_use], dtype=jnp.int32)), dtype=np.float32
+        )
+
+    for sh in role_pool:
+        cid = sh.slice_id[-36:]
+        n_use = min(n_g2, sh.guitar_tokens.shape[0] - 8)
+        role_guitar_in[cid] = sh.guitar_tokens[:n_use]
+        for role in args.extra_roles:
+            if role in sh.role_tokens:
+                real_r = sh.role_tokens[role][8 : 8 + n_use]
+                r_wav = np.asarray(
+                    decode_codes(jnp.asarray(real_r, dtype=jnp.int32)), dtype=np.float32
+                )
+                r_st = compute_audio_health_stats(r_wav, raw_q0=real_r[:, 0])
+                ref_role_stats[role][cid] = r_st
+                print(
+                    f"[REF] REAL_GOOSE  {role}:{cid:36s} | {r_st.summary_str()}",
+                    flush=True,
+                )
+
+    role_min_rms = {
+        "other": float(args.role_min_other_rms_dbfs),
+        "drums": float(args.role_min_drums_rms_dbfs),
+    }
+    role_clips_selected: dict[str, list[str]] = {}
+    role_clips_met_threshold: dict[str, bool] = {}
+    for role in args.extra_roles:
+        min_db = role_min_rms.get(role, -30.0)
+        selected_cids, met_thresh = select_active_role_clips(
+            ref_role_stats.get(role, {}),
+            min_rms_dbfs=min_db,
+            max_clips=int(args.max_role_clips),
+        )
+        if not selected_cids and role_guitar_in:
+            selected_cids = list(role_guitar_in.keys())[: int(args.max_role_clips)]
+        role_clips_selected[role] = selected_cids
+        role_clips_met_threshold[role] = bool(met_thresh)
+        status_note = "" if met_thresh else f" (WARN: none >= {min_db:.1f} dBFS, using loudest)"
+        rms_str = ", ".join(
+            f"{c}({ref_role_stats[role][c].rms_dbfs:.1f}dB)"
+            for c in selected_cids
+            if c in ref_role_stats.get(role, {})
+        )
+        print(
+            f"[ROLE_CLIPS] {role:8s} ({len(selected_cids)} clips x {len(args.seeds)} seeds)"
+            f"{status_note}: {rms_str}",
+            flush=True,
         )
 
     def _mix_guitar_and_accomp(g_w: np.ndarray, a_w: np.ndarray) -> np.ndarray:
@@ -286,8 +351,8 @@ def main() -> int:
     g2_by_model: dict[str, dict[str, np.ndarray]] = {}
     g3_by_model: dict[str, dict[str, np.ndarray]] = {}
     dsp_summary: dict[str, dict[str, dict[str, object]]] = {}
+    role_summary: dict[str, dict[str, dict[str, object]]] = {}
     ref_accomp_seeded: dict[str, np.ndarray] = {}
-    first_cid = next(iter(guitar_in))
     for cid, rw in ref_accomp.items():
         for seed in args.seeds:
             ref_accomp_seeded[f"{cid}__s{seed}"] = rw
@@ -303,6 +368,7 @@ def main() -> int:
         g2_by_model[label] = {}
         g3_by_model[label] = {}
         dsp_summary[label] = {}
+        role_summary[label] = {}
 
         # G2: Style-masked guitar-only accompaniment across every seed
         for idx, (cid, g_tok) in enumerate(guitar_in.items()):
@@ -348,32 +414,62 @@ def main() -> int:
                     flush=True,
                 )
 
-        # Extra solo roles on the first held-out clip (catches siren/drone keys & dead drums)
+        # Extra solo roles across active held-out clips & all seeds (squeals/drones/dead stems)
         for role_idx, role in enumerate(args.extra_roles):
-            g_tok = guitar_in[first_cid]
-            st_masked = np.full((g_tok.shape[0], 12), MASK_TOKEN_RAW, dtype=np.int32)
-            src = pack_encoder_inputs(
-                style_tokens=st_masked,
-                guitar_tokens=g_tok,
-                role_id=role,
-                cfg_musiccoca=1.4,
-                cfg_audio=0.6,
-                cfg_role=3.6,
-                mask_style=True,
-            )
-            seed0 = args.seeds[0]
-            wav, raw = run_stream(params, src, seed=seed0 + 50 + role_idx)
-            st = compute_audio_health_stats(wav, raw_q0=raw[:, 0])
-            is_dr, dr_reason = is_drone_vs_reference(st, ref_role_stats.get(role))
-            r_dict: dict[str, object] = dict(st.to_dict())
-            r_dict["drone_flagged"] = is_dr
-            r_dict["drone_reason"] = dr_reason
-            dsp_summary[label][f"ROLE_{role}__{first_cid}"] = r_dict
-            write_pcm_48k(
-                wav_dir / f"{label}__ROLE_{role}__{first_cid}.wav", wav, subtype="PCM_16"
-            )
-            flag = f" [DRONE:{dr_reason}]" if is_dr else ""
-            print(f"[RL] {label:12s} {role:16s} | {st.summary_str()}{flag}", flush=True)
+            sel_cids = role_clips_selected.get(role, [])
+            flagged_cnt = 0
+            squeal_cnt = 0
+            sq_vals: list[float] = []
+            rms_vals: list[float] = []
+            uq0_vals: list[int] = []
+            for clip_idx, cid in enumerate(sel_cids):
+                g_tok = role_guitar_in[cid]
+                st_masked = np.full((g_tok.shape[0], 12), MASK_TOKEN_RAW, dtype=np.int32)
+                src = pack_encoder_inputs(
+                    style_tokens=st_masked,
+                    guitar_tokens=g_tok,
+                    role_id=role,
+                    cfg_musiccoca=1.4,
+                    cfg_audio=0.6,
+                    cfg_role=3.6,
+                    mask_style=True,
+                )
+                ref_r = ref_role_stats.get(role, {}).get(cid)
+                for seed in args.seeds:
+                    rkey = f"{cid}__s{seed}"
+                    wav, raw = run_stream(params, src, seed=seed + 50 + role_idx * 17 + clip_idx)
+                    st = compute_audio_health_stats(wav, raw_q0=raw[:, 0])
+                    is_dr, dr_reason = is_drone_vs_reference(st, ref_r)
+                    r_dict: dict[str, object] = dict(st.to_dict())
+                    r_dict["drone_flagged"] = is_dr
+                    r_dict["drone_reason"] = dr_reason
+                    dsp_summary[label][f"ROLE_{role}__{rkey}"] = r_dict
+                    write_pcm_48k(
+                        wav_dir / f"{label}__ROLE_{role}__{rkey}.wav", wav, subtype="PCM_16"
+                    )
+                    if is_dr:
+                        flagged_cnt += 1
+                    if "squeal" in dr_reason:
+                        squeal_cnt += 1
+                    if st.tonal_peak_hi_pct is not None:
+                        sq_vals.append(st.tonal_peak_hi_pct)
+                    rms_vals.append(st.rms_dbfs)
+                    if st.unique_q0 is not None:
+                        uq0_vals.append(st.unique_q0)
+                    flag = f" [DRONE:{dr_reason}]" if is_dr else ""
+                    print(
+                        f"[RL] {label:12s} {role}:{rkey:36s} | {st.summary_str()}{flag}",
+                        flush=True,
+                    )
+            tot_r = len(sel_cids) * len(args.seeds)
+            role_summary[label][role] = {
+                "total": tot_r,
+                "flagged": flagged_cnt,
+                "squeal_flagged": squeal_cnt,
+                "mean_tonal_peak_hi_pct": round(float(np.mean(sq_vals)), 2) if sq_vals else 0.0,
+                "mean_rms_dbfs": round(float(np.mean(rms_vals)), 2) if rms_vals else -120.0,
+                "min_unique_q0": min(uq0_vals) if uq0_vals else 0,
+            }
 
         # G3: Text-prompt steerability (no input audio, matching LvW-Music-RT G3)
         masked_guitar = np.full((n_g3, INPUT_RVQ_LEVELS), MASK_TOKEN_RAW, dtype=np.int32)
@@ -401,10 +497,16 @@ def main() -> int:
         "seeds": list(args.seeds),
         "prompts": list(DEFAULT_G3_GOOSE_PROMPTS),
         "heldout_clips": sorted(guitar_in.keys()),
+        "role_clips_selected": role_clips_selected,
+        "role_clips_met_threshold": role_clips_met_threshold,
         "reference_dsp_health": {
             "G2": {cid: st.to_dict() for cid, st in ref_stats.items()},
-            "ROLES": {r: st.to_dict() for r, st in ref_role_stats.items()},
+            "ROLES": {
+                r: {cid: st.to_dict() for cid, st in cdict.items()}
+                for r, cdict in ref_role_stats.items()
+            },
         },
+        "role_summary": role_summary,
         "dsp_health": dsp_summary,
         "gates": {},
     }

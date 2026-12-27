@@ -590,6 +590,12 @@ def shard_slices(
             "mix_attenuation_db": float(cfg.mix_attenuation_db),
             "other_rms_dbfs": cand.qa_metrics.get("other_rms_dbfs"),
             "target_other_to_sum_db": cand.qa_metrics.get("target_other_to_sum_db"),
+            "other_bass_coherence": cand.qa_metrics.get("other_bass_coherence"),
+            "other_bass_excess_coherence": cand.qa_metrics.get("other_bass_excess_coherence"),
+            "other_drums_coherence": cand.qa_metrics.get("other_drums_coherence"),
+            "other_drums_excess_coherence": cand.qa_metrics.get("other_drums_excess_coherence"),
+            "other_sub120_pct": cand.qa_metrics.get("other_sub120_pct"),
+            "excluded_roles": list(cand.qa_metrics.get("excluded_roles") or ()),
         }
         arrays["style_tokens"] = np.ascontiguousarray(style_tokens, dtype=np.uint16)
         arrays["style_hop_frames"] = np.asarray(style_hop_frames, dtype=np.int32)

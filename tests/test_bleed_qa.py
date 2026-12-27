@@ -84,8 +84,8 @@ def test_fine_bin_coherence_rejects_broadband_funk_accent_false_positive() -> No
     )
 
 
-def test_continuous_clean_organ_routes_to_yellow_not_red() -> None:
-    """Loud continuous clean keys with low coherence must not be auto-dropped as red."""
+def test_continuous_clean_loud_organ_peak_passes_green() -> None:
+    """Loud continuous clean keys (~-18 dBFS peak, zero spectral bleed) must pass as green."""
     cfg = load_qa_config().bleed
     dur = 12.0
     guitar = make_harmonic_stereo(dur, [587.33, 880.0, 1760.0], amp=0.75)
@@ -93,9 +93,41 @@ def test_continuous_clean_organ_routes_to_yellow_not_red() -> None:
     organ = make_harmonic_stereo(dur, [329.63, 415.30, 493.88, 659.25], amp=0.30)
     rep = score_slice_bleed(_dummy_segment("organ_peak", dur), guitar, organ, cfg)
 
-    assert rep.stft_coherence < cfg.buckets.green_max_coherence
+    assert rep.stft_coherence <= cfg.buckets.green_continuous_keys_max_coherence
     assert rep.silent_leakage_dbfs > cfg.buckets.red_min_leakage_dbfs
-    assert rep.bucket == "yellow"
+    assert rep.silent_leakage_dbfs < cfg.buckets.green_continuous_keys_max_leakage_dbfs
+    assert rep.bucket == "green"
+
+
+def test_continuous_keys_ceiling_and_mid_coherence_still_route_to_yellow() -> None:
+    """Abnormally hot (>= -12 dBFS) wash or mid-coherence (0.15..0.25) keys must route to yellow."""
+    cfg = load_qa_config().bleed
+    from mrt3_goose.qa.bleed import classify_bucket
+
+    # >= -12 dBFS abnormal floor even with low coherence still routes to yellow (not green/red)
+    assert (
+        classify_bucket(
+            stft_coherence=0.10,
+            silent_leakage_dbfs=-10.0,
+            buckets=cfg.buckets,
+            reverse_stft_coherence=0.05,
+            other_rms_dbfs=-9.0,
+            worst_5s_coherence=0.15,
+        )
+        == "yellow"
+    )
+    # Moderate coherence (0.15 < coh <= 0.25) with elevated leakage routes to yellow (not green/red)
+    assert (
+        classify_bucket(
+            stft_coherence=0.20,
+            silent_leakage_dbfs=-22.0,
+            buckets=cfg.buckets,
+            reverse_stft_coherence=0.10,
+            other_rms_dbfs=-19.0,
+            worst_5s_coherence=0.23,
+        )
+        == "yellow"
+    )
 
 
 def test_worst_5s_window_localization_finds_injected_burst() -> None:
@@ -273,3 +305,104 @@ def test_continuous_clean_goose_keys_pad_passes_green() -> None:
     assert rep.stft_coherence < 0.15
     assert -40.0 < rep.silent_leakage_dbfs < -30.0
     assert rep.bucket == "green"
+
+
+def test_rhythm_to_other_bleed_excludes_keys_subset_roles_only() -> None:
+    """Time-locked rhythm bleed raises excess coherence; stationary overlap does not.
+
+    Default thresholds (`1.0`) stay record-only; when enabled (`< 1.0`), only contaminated
+    keys-subset roles are excluded while full-band `bass+drums+other` is always kept.
+    """
+    from dataclasses import replace
+
+    cfg = load_qa_config().bleed
+    sr = TARGET_SAMPLE_RATE
+    dur = 12.0
+    n = int(dur * sr)
+    guitar, clean_keys = make_synthetic_guitar_and_keys(duration_sec=dur)
+    # Time-localized bass and drums bursts in first half only so half-slice shift decouples them
+    half_env = np.zeros((n, 1), dtype=np.float32)
+    half_env[: n // 2] = 1.0
+    bass = make_harmonic_stereo(dur, [82.41, 130.81], amp=0.35) * half_env
+    drums = make_harmonic_stereo(dur, [48.0, 210.0, 1150.0], amp=0.30) * half_env
+
+    # Default config (max_other_*_coherence == 1.0) is strictly record-only
+    assert cfg.buckets.max_other_bass_coherence == 1.0
+    assert cfg.buckets.max_other_drums_coherence == 1.0
+
+    clean_rep = score_slice_bleed(
+        _dummy_segment("clean_rhythm", dur),
+        guitar,
+        clean_keys,
+        cfg,
+        drums_slice=drums,
+        bass_slice=bass,
+    )
+    assert clean_rep.other_bass_excess_coherence is not None
+    assert clean_rep.other_bass_excess_coherence < 0.05
+    assert clean_rep.other_drums_excess_coherence is not None
+    assert clean_rep.other_drums_excess_coherence < 0.05
+    assert clean_rep.other_sub120_pct is not None and clean_rep.other_sub120_pct < 5.0
+    assert clean_rep.excluded_roles == ()
+
+    # Stationary same-frequency keys overlap (constant across full slice) has ~0 excess
+    steady_sub = make_harmonic_stereo(dur, [82.41, 130.81], amp=0.25)
+    steady_rep = score_slice_bleed(
+        _dummy_segment("steady_overlap", dur),
+        guitar,
+        (clean_keys + steady_sub).astype(np.float32),
+        cfg,
+        drums_slice=drums,
+        bass_slice=bass,
+    )
+    assert steady_rep.other_bass_coherence is not None and steady_rep.other_bass_coherence > 0.25
+    assert steady_rep.other_bass_excess_coherence is not None
+    assert steady_rep.other_bass_excess_coherence < 0.05
+
+    # Time-locked bass bleed produces high excess; record-only default keeps excluded_roles empty
+    bass_leaked = (clean_keys + 0.55 * bass).astype(np.float32)
+    b_rec = score_slice_bleed(
+        _dummy_segment("bass_leak_rec", dur),
+        guitar,
+        bass_leaked,
+        cfg,
+        drums_slice=drums,
+        bass_slice=bass,
+    )
+    assert b_rec.other_bass_excess_coherence is not None
+    assert b_rec.other_bass_excess_coherence > 0.25
+    assert b_rec.other_sub120_pct is not None and b_rec.other_sub120_pct > 20.0
+    assert b_rec.excluded_roles == ()
+
+    # When exclusion thresholds are explicitly enabled (< 1.0), contaminated subsets are excluded
+    active_cfg = replace(
+        cfg,
+        buckets=replace(
+            cfg.buckets, max_other_bass_coherence=0.15, max_other_drums_coherence=0.15
+        ),
+    )
+    b_rep = score_slice_bleed(
+        _dummy_segment("bass_leak", dur),
+        guitar,
+        bass_leaked,
+        active_cfg,
+        drums_slice=drums,
+        bass_slice=bass,
+    )
+    assert b_rep.bucket == "green"
+    assert set(b_rep.excluded_roles) == {"other", "drums+other"}
+    assert "bass+drums+other" not in b_rep.excluded_roles
+
+    drums_leaked = (clean_keys + 0.55 * drums).astype(np.float32)
+    d_rep = score_slice_bleed(
+        _dummy_segment("drums_leak", dur),
+        guitar,
+        drums_leaked,
+        active_cfg,
+        drums_slice=drums,
+        bass_slice=bass,
+    )
+    assert d_rep.other_drums_excess_coherence is not None
+    assert d_rep.other_drums_excess_coherence > 0.25
+    assert set(d_rep.excluded_roles) == {"other", "bass+other"}
+    assert "bass+drums+other" not in d_rep.excluded_roles

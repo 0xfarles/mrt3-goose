@@ -109,7 +109,7 @@ echo "================================================================"
   --checkpoint "${BASE_CKPT}" \
   --shards-dir "${SHARDS_DIRS[@]}" \
   --holdout-manifest "${HOLDOUT_MANIFEST}" \
-  --max-val-windows 12 \
+  --frozen-val-slices configs/val_v1_frozen.yaml \
   --dtype float32 \
   --out-json "${EVAL_OUT}/diag_phase1_depth.json" \
   --adapters \
@@ -144,10 +144,11 @@ cands = {
     "sA_d_s1400": "${CKPT_ROOT}/stageA_depth_s42/checkpoints/lora_step_001400.safetensors",
     "sA_d_s1600": "${CKPT_ROOT}/stageA_depth_s42/checkpoints/lora_step_001600.safetensors",
 }
-best_label = min(
-    cands.keys(),
-    key=lambda k: f4[k].get("holdout_a_unseen_titles_p0_ce", f4[k]["plain0_real_ce"]),
-)
+best_key = "v1_holdout_a_p0_ce"
+for k in cands:
+    if best_key not in f4[k]:
+        raise KeyError(f"Missing required selection key '{best_key}' for {k}: {sorted(f4[k])}")
+best_label = min(cands.keys(), key=lambda k: f4[k][best_key])
 best_path = Path(cands[best_label])
 print(f"Selected best Stage 1 checkpoint: {best_label} ({best_path}) -> {f4[best_label]}")
 lora_params, cfg = load_lora_safetensors(best_path)
@@ -187,7 +188,7 @@ echo "================================================================"
   --checkpoint "${MERGED_S1}" \
   --shards-dir "${SHARDS_DIRS[@]}" \
   --holdout-manifest "${HOLDOUT_MANIFEST}" \
-  --max-val-windows 12 \
+  --frozen-val-slices configs/val_v1_frozen.yaml \
   --dtype float32 \
   --strengths 0.25 0.50 0.75 \
   --out-json "${EVAL_OUT}/diag_phase2_seq.json" \
@@ -208,6 +209,13 @@ HELDOUT_G4=(
   data/shards_stageA/raw_flac_stagea__2023_06_21_04_elizabeth__s001.npz
   data/shards_stageA/raw_flac_stagea__2023_06_27_06_jive_lee__s001.npz
 )
+# Active-keys validation slices (-20.0 to -25.5 dBFS in first 15s, 2 Holdout A + 2 Holdout B)
+ROLE_SHARDS_G4=(
+  data/shards_stageA/raw_flac_stagea__2023_07_01_07_so_ready__s002.npz
+  data/shards_stageA/raw_flac_stagea__2023_04_01_07_madhuvan__s001.npz
+  data/shards_stageA/raw_flac_stagea__2023_06_21_04_elizabeth__s003.npz
+  data/shards_stageA/raw_flac_stagea__2023_03_26_01_all_i_need__s004.npz
+)
 
 echo ""
 echo "================================================================"
@@ -218,6 +226,7 @@ BEST_S1_PATH="$(.venv/bin/python -c "import json; print(json.load(open('${BEST_S
   --checkpoint "${BASE_CKPT}" \
   --magenta-home "${MAGENTA_HOME}" \
   --heldout-shards "${HELDOUT_G4[@]}" \
+  --role-shards "${ROLE_SHARDS_G4[@]}" \
   --out-dir "${EVAL_OUT}/gate4_phase1_depth" \
   --seconds 15 \
   --seeds 42 1337 \
@@ -235,6 +244,7 @@ echo "================================================================"
   --checkpoint "${MERGED_S1}" \
   --magenta-home "${MAGENTA_HOME}" \
   --heldout-shards "${HELDOUT_G4[@]}" \
+  --role-shards "${ROLE_SHARDS_G4[@]}" \
   --out-dir "${EVAL_OUT}/gate4_phase2_seq" \
   --seconds 15 \
   --seeds 42 1337 \

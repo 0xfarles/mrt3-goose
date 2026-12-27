@@ -31,4 +31,8 @@ bleed:
     red_min_reverse_coherence: 0.45
     green_max_worst_5s_coherence: 0.25 # prevents localized 5s guitar ghosts from passing green
     red_min_worst_5s_coherence: 0.55   # severe 5s localized bleed burst auto-drops to red
+    green_continuous_keys_max_coherence: 0.15  # clean continuous keys (organ/piano peaks) exempt from -42/-30 dBFS floor
+    green_continuous_keys_max_leakage_dbfs: -12.0  # ceiling for clean continuous keys; >= -12 dBFS still routes to yellow
+    max_other_bass_coherence: 1.0      # record-only (1.0) until excess bass->other bleed threshold is ear-calibrated
+    max_other_drums_coherence: 1.0     # record-only (1.0) until excess drums->other bleed threshold is ear-calibrated
     min_other_rms_dbfs: -70.0          # dead-stem guardrail: digital silence can never pass green

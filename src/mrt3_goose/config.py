@@ -191,6 +191,10 @@ class BleedBucketsConfig:
     red_min_reverse_coherence: float = 0.45
     green_max_worst_5s_coherence: float = 0.25
     red_min_worst_5s_coherence: float = 0.55
+    green_continuous_keys_max_coherence: float = 0.15
+    green_continuous_keys_max_leakage_dbfs: float = -12.0
+    max_other_bass_coherence: float = 1.0
+    max_other_drums_coherence: float = 1.0
     min_other_rms_dbfs: float = -70.0
 
     def __post_init__(self) -> None:
@@ -210,8 +214,24 @@ class BleedBucketsConfig:
             raise ValueError(
                 "Expected 0 <= green_max_worst_5s_coherence < red_min_worst_5s_coherence <= 1.0."
             )
+        if not (0.0 <= self.green_continuous_keys_max_coherence <= self.green_max_coherence):
+            raise ValueError(
+                "Expected 0 <= green_continuous_keys_max_coherence <= green_max_coherence."
+            )
         if self.green_max_leakage_dbfs >= self.red_min_leakage_dbfs:
             raise ValueError("Expected green_max_leakage_dbfs < red_min_leakage_dbfs.")
+        if not (
+            self.green_max_leakage_dbfs
+            < self.green_continuous_keys_max_leakage_dbfs
+            <= 0.0
+        ):
+            raise ValueError(
+                "Expected green_max_leakage_dbfs < green_continuous_keys_max_leakage_dbfs <= 0.0."
+            )
+        if not (0.0 < self.max_other_bass_coherence <= 1.0):
+            raise ValueError("Expected 0 < max_other_bass_coherence <= 1.0.")
+        if not (0.0 < self.max_other_drums_coherence <= 1.0):
+            raise ValueError("Expected 0 < max_other_drums_coherence <= 1.0.")
 
 
 @dataclass(frozen=True)

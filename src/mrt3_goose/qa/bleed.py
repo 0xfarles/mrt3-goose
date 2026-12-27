@@ -61,9 +61,17 @@ class BleedReport:
     target_bass_db: float | None = None
     target_mid_db: float | None = None
     target_high_db: float | None = None
+    other_bass_coherence: float | None = None
+    other_bass_excess_coherence: float | None = None
+    other_drums_coherence: float | None = None
+    other_drums_excess_coherence: float | None = None
+    other_sub120_pct: float | None = None
+    excluded_roles: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        d = asdict(self)
+        d["excluded_roles"] = list(self.excluded_roles)
+        return d
 
 
 def _compute_band_coherence(
@@ -172,13 +180,18 @@ def classify_bucket(
         and worst_5s_coherence > buckets.green_max_worst_5s_coherence
     ):
         return "yellow"
-    # Continuous clean keys (Rhodes/organ/synth pads under a guitar solo) often sit
-    # around -30..-40 dBFS without resting below -42 dBFS. When fine-bin spectral
-    # coherence is very low (<= 0.15) and leakage stays below the red ceiling,
-    # classify as clean green rather than trapping clean keys jams in yellow.
+    # Continuous clean keys (Rhodes/organ/piano/synth during live grooves and peaks)
+    # frequently stay between -30..-18 dBFS without resting below -42 dBFS. When fine-bin
+    # spectral coherence is very low (<= green_continuous_keys_max_coherence), worst-5s
+    # coherence and reverse coherence have already passed above, and leakage stays below
+    # the continuous-keys ceiling (-12 dBFS), classify as clean green rather than trapping
+    # loud-keys grooves and peaks in yellow.
     leakage_clean = (
         silent_leakage_dbfs <= buckets.green_max_leakage_dbfs
-        or (stft_coherence <= 0.15 and silent_leakage_dbfs < buckets.red_min_leakage_dbfs)
+        or (
+            stft_coherence <= buckets.green_continuous_keys_max_coherence
+            and silent_leakage_dbfs < buckets.green_continuous_keys_max_leakage_dbfs
+        )
     )
     if (
         stft_coherence <= buckets.green_max_coherence
@@ -205,6 +218,51 @@ def _composite_bleed_score(
     if rev_score > fwd_score:
         return rev_score, "other->guitar"
     return fwd_score, "guitar->other"
+
+
+def compute_excluded_roles(
+    other_bass_excess_coherence: float | None,
+    other_drums_excess_coherence: float | None,
+    buckets: BleedBucketsConfig,
+) -> tuple[str, ...]:
+    """Return keys-subset roles to exclude when time-locked bass/drums bleed into `other.wav`.
+
+    Uses half-slice-shifted excess coherence (`max(0, aligned - shifted)`) rather than raw
+    spectral overlap so steady same-key chords don't false-exclude clean loud keys. Setting
+    `max_other_*_coherence == 1.0` keeps this strictly record-only. Full-band
+    `bass+drums+other` sums all three stems and is never excluded.
+    """
+    excluded: list[str] = []
+    if (
+        buckets.max_other_bass_coherence < 1.0
+        and other_bass_excess_coherence is not None
+        and other_bass_excess_coherence >= buckets.max_other_bass_coherence
+    ):
+        for role in ("other", "drums+other"):
+            if role not in excluded:
+                excluded.append(role)
+    if (
+        buckets.max_other_drums_coherence < 1.0
+        and other_drums_excess_coherence is not None
+        and other_drums_excess_coherence >= buckets.max_other_drums_coherence
+    ):
+        for role in ("other", "bass+other"):
+            if role not in excluded:
+                excluded.append(role)
+    return tuple(excluded)
+
+
+def _compute_sub_freq_pct(
+    audio_48k_stereo: np.ndarray,
+    cutoff_hz: float = 120.0,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+) -> float:
+    """Return percentage of total mono spectral energy strictly below `cutoff_hz`."""
+    mono = np.mean(audio_48k_stereo.astype(np.float64), axis=1)
+    spec = np.abs(np.fft.rfft(mono)) ** 2
+    freqs = np.fft.rfftfreq(len(mono), d=1.0 / float(sample_rate))
+    total = float(np.sum(spec)) + 1e-18
+    return round(100.0 * float(np.sum(spec[freqs < cutoff_hz])) / total, 2)
 
 
 def _compute_band_rel_db(
@@ -421,6 +479,7 @@ def score_slice_bleed(
 
     other_rms = rms_dbfs(other_slice)
     guitar_rms = rms_dbfs(guitar_slice)
+    other_sub120_pct = _compute_sub_freq_pct(other_slice, cutoff_hz=120.0, sample_rate=sample_rate)
 
     drums_rms: float | None = None
     bass_rms: float | None = None
@@ -429,6 +488,10 @@ def score_slice_bleed(
     target_bass_db: float | None = None
     target_mid_db: float | None = None
     target_high_db: float | None = None
+    other_bass_coh: float | None = None
+    other_bass_excess_coh: float | None = None
+    other_drums_coh: float | None = None
+    other_drums_excess_coh: float | None = None
     if drums_slice is not None and bass_slice is not None:
         assert drums_slice.shape == guitar_slice.shape and bass_slice.shape == guitar_slice.shape, (
             f"Sample-count parity required for target sum: "
@@ -446,6 +509,49 @@ def score_slice_bleed(
         target_bass_db, target_mid_db, target_high_db = _compute_band_rel_db(
             target_sum, sample_rate=sample_rate
         )
+        # Score rhythm->other bleed over 40 Hz - 4 kHz plus half-slice-shifted excess
+        # (subtracts stationary same-key spectral overlap so only time-locked signal remains)
+        rhythm_mask = (freqs >= 40.0) & (freqs <= cfg.freq_max_hz)
+        o_rhythm_band = np.stack([m[rhythm_mask, :n_frames] for m in o_mags], axis=0)
+        shift_frames = max(1, n_frames // 2)
+        o_rhythm_shifted = np.roll(o_rhythm_band, shift=shift_frames, axis=-1)
+        b_mags: list[np.ndarray] = []
+        d_mags: list[np.ndarray] = []
+        for ch in range(TARGET_CHANNELS):
+            _, _, zb = stft(
+                bass_slice[:, ch],
+                fs=sample_rate,
+                window="hann",
+                nperseg=cfg.n_fft,
+                noverlap=noverlap,
+                boundary=None,
+                padded=False,
+            )
+            _, _, zd = stft(
+                drums_slice[:, ch],
+                fs=sample_rate,
+                window="hann",
+                nperseg=cfg.n_fft,
+                noverlap=noverlap,
+                boundary=None,
+                padded=False,
+            )
+            b_mags.append(np.abs(zb[rhythm_mask, :n_frames]).astype(np.float32))
+            d_mags.append(np.abs(zd[rhythm_mask, :n_frames]).astype(np.float32))
+        b_band = np.stack(b_mags, axis=0)
+        d_band = np.stack(d_mags, axis=0)
+        raw_ob = _compute_band_coherence(b_band, o_rhythm_band, eps=eps)
+        shf_ob = _compute_band_coherence(b_band, o_rhythm_shifted, eps=eps)
+        raw_od = _compute_band_coherence(d_band, o_rhythm_band, eps=eps)
+        shf_od = _compute_band_coherence(d_band, o_rhythm_shifted, eps=eps)
+        other_bass_coh = round(raw_ob, 4)
+        other_bass_excess_coh = round(max(0.0, raw_ob - shf_ob), 4)
+        other_drums_coh = round(raw_od, 4)
+        other_drums_excess_coh = round(max(0.0, raw_od - shf_od), 4)
+
+    excluded_roles = compute_excluded_roles(
+        other_bass_excess_coh, other_drums_excess_coh, cfg.buckets
+    )
 
     composite, bleed_direction = _composite_bleed_score(
         coherence, silent_leak_db, cfg.buckets, reverse_coherence=rev_coherence
@@ -498,6 +604,12 @@ def score_slice_bleed(
         target_bass_db=target_bass_db,
         target_mid_db=target_mid_db,
         target_high_db=target_high_db,
+        other_bass_coherence=other_bass_coh,
+        other_bass_excess_coherence=other_bass_excess_coh,
+        other_drums_coherence=other_drums_coh,
+        other_drums_excess_coherence=other_drums_excess_coh,
+        other_sub120_pct=other_sub120_pct,
+        excluded_roles=excluded_roles,
     )
 
 
@@ -548,6 +660,8 @@ def write_qa_manifests(
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
         for rep in ranked:
-            writer.writerow(rep.to_dict())
+            row = rep.to_dict()
+            row["excluded_roles"] = ";".join(rep.excluded_roles)
+            writer.writerow(row)
 
     return csv_path, json_path
