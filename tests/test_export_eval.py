@@ -183,6 +183,7 @@ def test_merge_and_export_mlxfn_mirrors_signature_and_defaults_to_8bit(tmp_path:
     )
     assert summary.dry_run is False
     assert summary.bits == 8 and summary.group_size == 64
+    assert summary.lora_strength == pytest.approx(1.0)
     assert summary.mlxfn_path.is_file()
     assert summary.state_path.is_file()
     assert summary.merge_summary is not None and summary.merge_summary["merged_tensors"] == 20
@@ -194,6 +195,33 @@ def test_merge_and_export_mlxfn_mirrors_signature_and_defaults_to_8bit(tmp_path:
     assert captured_kwargs["logit_guidance"] is True
     # Temp merged checkpoint cleaned up when keep_merged_ckpt=False
     assert not Path(captured_kwargs["checkpoint"]).exists()
+
+    # 3. Half-strength export scales merged delta by 0.5 and records lora_strength in summary
+    half_summary = merge_and_export_mlxfn(
+        base_ckpt_path=base_ckpt,
+        lora_adapter_path=adapter_path,
+        output_name="mrt3_goose_test_s050",
+        lora_strength=0.5,
+        output_dir=out_models_dir,
+        reference_model_dir=ref_dir,
+        exporter_fn=_mock_exporter,
+    )
+    assert half_summary.lora_strength == pytest.approx(0.5)
+    assert half_summary.merge_summary is not None
+    assert half_summary.merge_summary["max_abs_delta"] == pytest.approx(
+        0.5 * summary.merge_summary["max_abs_delta"], rel=1e-5
+    )
+
+    # Non-unit strength without a LoRA adapter fails loudly
+    with pytest.raises(ValueError, match="requires a LoRA adapter"):
+        merge_and_export_mlxfn(
+            base_ckpt_path=base_ckpt,
+            lora_adapter_path=None,
+            output_name="base_bad_strength",
+            lora_strength=0.5,
+            output_dir=out_models_dir,
+            dry_run=True,
+        )
 
 
 class _MockA2ARenderer:

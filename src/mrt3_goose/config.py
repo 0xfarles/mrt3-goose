@@ -561,6 +561,7 @@ class TrainLoopConfig:
     base_param_dtype: str = "bfloat16"
     remat: bool = True
     dad_alpha: float | None = None
+    eval_dad_alpha: float | None = None
     dropout_enabled: bool = True
     decoder_token_dropout_prob: float = 0.15
     decoder_corruption_mode: str = "random_token"
@@ -582,6 +583,10 @@ class TrainLoopConfig:
             raise ValueError(f"Invalid base_param_dtype '{self.base_param_dtype}'.")
         if self.dad_alpha is not None and not (0.0 < self.dad_alpha <= 1.0):
             raise ValueError(f"dad_alpha must be in (0, 1] or None, got {self.dad_alpha}.")
+        if self.eval_dad_alpha is not None and not (0.0 < self.eval_dad_alpha <= 1.0):
+            raise ValueError(
+                f"eval_dad_alpha must be in (0, 1] or None, got {self.eval_dad_alpha}."
+            )
         if not (0.0 <= self.decoder_token_dropout_prob <= 1.0):
             raise ValueError("decoder_token_dropout_prob must be in [0, 1].")
         if self.decoder_corruption_mode not in VALID_CORRUPTION_MODES:

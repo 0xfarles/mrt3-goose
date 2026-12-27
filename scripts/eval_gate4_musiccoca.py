@@ -46,7 +46,11 @@ from mrt3_goose.train.forward import (
     build_a2a_encoder_decoder,
     load_depthformer_params_from_checkpoint,
 )
-from mrt3_goose.train.lora import apply_lora_deltas, load_lora_safetensors
+from mrt3_goose.train.lora import (
+    apply_lora_deltas,
+    load_lora_safetensors,
+    scaled_lora_config,
+)
 
 
 def main() -> int:
@@ -65,6 +69,13 @@ def main() -> int:
         nargs="+",
         required=True,
         help="Candidate adapters as `label=path/to/lora.safetensors`.",
+    )
+    ap.add_argument(
+        "--strengths",
+        type=float,
+        nargs="+",
+        default=[1.0],
+        help="LoRA strength multipliers in (0, 2] to sweep per adapter (default: 1.0).",
     )
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for JSON + WAVs")
     ap.add_argument(
@@ -227,10 +238,13 @@ def main() -> int:
             tok[k_style:] = MASK_TOKEN_RAW
         g3_prompt_tokens[prompt] = np.tile(tok[None, :], (n_g3, 1))
 
-    candidates: list[tuple[str, Path | None]] = [("BASE", None)]
+    candidates: list[tuple[str, Path | None, float]] = [("BASE", None, 1.0)]
+    show_strength_tag = len(args.strengths) > 1 or any(abs(s - 1.0) > 1e-9 for s in args.strengths)
     for spec in args.adapters:
         label, path_str = spec.split("=", 1)
-        candidates.append((label.strip(), Path(path_str.strip())))
+        for strength in args.strengths:
+            tag = f"{label.strip()}@{strength:.2f}" if show_strength_tag else label.strip()
+            candidates.append((tag, Path(path_str.strip()), float(strength)))
 
     g2_by_model: dict[str, dict[str, np.ndarray]] = {}
     g3_by_model: dict[str, dict[str, np.ndarray]] = {}
@@ -241,12 +255,13 @@ def main() -> int:
         for seed in args.seeds:
             ref_accomp_seeded[f"{cid}__s{seed}"] = rw
 
-    for label, adapter_path in candidates:
+    for label, adapter_path, strength in candidates:
         if adapter_path is None:
             params = bp
         else:
             lp, lcfg = load_lora_safetensors(adapter_path)
-            params = apply_lora_deltas(bp, lp, lcfg)
+            eff_cfg = scaled_lora_config(lcfg, strength)
+            params = apply_lora_deltas(bp, lp, eff_cfg)
 
         g2_by_model[label] = {}
         g3_by_model[label] = {}
@@ -346,7 +361,7 @@ def main() -> int:
         f"\n=== GATE 4 MUSICCOCA G2 (dad_alpha={args.dad_alpha}) & G3 (k={k_style}) ===",
         flush=True,
     )
-    for label, _ in candidates:
+    for label, _, _ in candidates:
         if label == "BASE":
             continue
         g2_res = score_g2_guitar_accompaniment(

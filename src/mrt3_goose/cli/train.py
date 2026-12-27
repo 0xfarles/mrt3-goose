@@ -157,8 +157,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help=(
-            "Override DistanceAwareDropout alpha during training/eval "
-            "(e.g. 1.0 matches Hello A2A)."
+            "Override DistanceAwareDropout alpha during training "
+            "(e.g. 1.0 matches Hello A2A; defaults to eval_dad_alpha if unset)."
+        ),
+    )
+    parser.add_argument(
+        "--eval-dad-alpha",
+        type=float,
+        default=None,
+        help=(
+            "Override DistanceAwareDropout alpha during validation/step-0 anchor "
+            "(e.g. 1.0 to validate at Hello A2A defaults when training at 0.9)."
         ),
     )
     parser.add_argument(
@@ -275,6 +284,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         loop = replace(loop, grad_accum_steps=args.grad_accum_steps)
     if args.dad_alpha is not None:
         loop = replace(loop, dad_alpha=args.dad_alpha)
+    if args.eval_dad_alpha is not None:
+        loop = replace(loop, eval_dad_alpha=args.eval_dad_alpha)
     if args.dropout_override is not None:
         loop = replace(loop, dropout_enabled=args.dropout_override)
     if args.decoder_token_dropout is not None:

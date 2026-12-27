@@ -668,5 +668,64 @@ def test_training_logs_step0_base_val_and_per_rvq_losses(tmp_path: Path) -> None
     assert rows[0]["step"] == 0
     assert "val_loss" in rows[0] and len(rows[0]["val_per_rvq_loss"]) == 12
     assert rows[0]["dad_alpha"] == 1.0
+    assert rows[0]["eval_dad_alpha"] == 1.0
     assert len(rows[-1]["per_rvq_loss"]) == 12
     assert len(rows[-1]["val_per_rvq_loss"]) == 12
+
+
+def test_eval_dad_alpha_decouples_validation_from_training_dad_alpha(tmp_path: Path) -> None:
+    """Training at dad_alpha=0.9 with eval_dad_alpha=1.0 matches dad_alpha=1.0 at step 0."""
+    shards_dir = tmp_path / "shards"
+    for i, tid in enumerate(("trA", "trB")):
+        _write_synthetic_shard(
+            shards_dir / f"{tid}__s001.npz",
+            slice_id=f"{tid}__s001",
+            track_id=tid,
+            energy_state="groove",
+            num_frames=64,
+            seed=250 + i,
+        )
+    model = build_a2a_encoder_decoder(micro=True, compute_dtype=jnp.float32)
+    base_params = init_a2a_params(model, jax.random.PRNGKey(260))
+
+    def _run(tag: str, *, dropout: bool, dad_alpha: float, eval_dad_alpha: float | None) -> dict:
+        out_dir = tmp_path / tag
+        cfg = TrainConfig(
+            shards_dir=str(shards_dir),
+            lora=TrainLoRASpec(rank=4, alpha=8.0, target_scope="temporal_decoder", dtype="float32"),
+            data=TrainDataConfig(window_frames=24, val_fraction=0.5, eval_num_batches=1),
+            optim=TrainOptimConfig(learning_rate=1e-3, min_learning_rate=1e-4, warmup_steps=1),
+            loop=TrainLoopConfig(
+                max_steps=1,
+                micro_batch_size=1,
+                grad_accum_steps=1,
+                compute_dtype="float32",
+                base_param_dtype="float32",
+                remat=False,
+                dad_alpha=dad_alpha,
+                eval_dad_alpha=eval_dad_alpha,
+                dropout_enabled=dropout,
+                decoder_token_dropout_prob=0.0,
+                log_every=1,
+                eval_every=1,
+                save_every=1,
+                seed=42,
+                out_dir=str(out_dir),
+            ),
+        )
+        res = run_lora_training(
+            cfg,
+            shard_inputs=[shards_dir],
+            out_dir=out_dir,
+            micro=True,
+            preloaded_base_params=base_params,
+        )
+        assert res.metrics_path is not None
+        return json.loads(res.metrics_path.read_text(encoding="utf-8").splitlines()[0])
+
+    row_a10 = _run("a10", dropout=False, dad_alpha=1.0, eval_dad_alpha=None)
+    row_a09_eval10 = _run("a09_eval10", dropout=True, dad_alpha=0.9, eval_dad_alpha=1.0)
+    assert row_a10["eval_dad_alpha"] == 1.0
+    assert row_a09_eval10["dad_alpha"] == 0.9
+    assert row_a09_eval10["eval_dad_alpha"] == 1.0
+    assert row_a09_eval10["val_loss"] == pytest.approx(row_a10["val_loss"], abs=1e-6)

@@ -42,7 +42,11 @@ from mrt3_goose.train.forward import (
     load_depthformer_params_from_checkpoint,
     teacher_forced_forward,
 )
-from mrt3_goose.train.lora import apply_lora_deltas, load_lora_safetensors
+from mrt3_goose.train.lora import (
+    apply_lora_deltas,
+    load_lora_safetensors,
+    scaled_lora_config,
+)
 
 _PITCH_SUFFIX_RE = re.compile(r"__p[+-]\d+(?:d\d+)?$")
 
@@ -110,6 +114,13 @@ def main() -> int:
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--shards-dir", type=Path, required=True)
     ap.add_argument("--adapters", nargs="*", default=[], help="label=path/to/lora.safetensors")
+    ap.add_argument(
+        "--strengths",
+        type=float,
+        nargs="+",
+        default=[1.0],
+        help="LoRA strength multipliers in (0, 2] to sweep per adapter (default: 1.0).",
+    )
     ap.add_argument("--window-frames", type=int, default=250, help="Frames per probe window (10s)")
     ap.add_argument("--max-val-windows", type=int, default=8)
     ap.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
@@ -133,10 +144,14 @@ def main() -> int:
     probe_shards = (val_orig or val_shards)[: args.max_val_windows]
 
     models: list[tuple[str, dict]] = [("BASE", bp)]
+    show_strength_tag = len(args.strengths) > 1 or any(abs(s - 1.0) > 1e-9 for s in args.strengths)
     for spec in args.adapters:
         label, path_str = spec.split("=", 1)
         lp, lcfg = load_lora_safetensors(Path(path_str.strip()))
-        models.append((label.strip(), apply_lora_deltas(bp, lp, lcfg)))
+        for strength in args.strengths:
+            eff_cfg = scaled_lora_config(lcfg, strength)
+            tag = f"{label.strip()}@{strength:.2f}" if show_strength_tag else label.strip()
+            models.append((tag, apply_lora_deltas(bp, lp, eff_cfg)))
 
     results: dict[str, object] = {
         "dtype": args.dtype,
@@ -218,7 +233,7 @@ def main() -> int:
     for label, params in models:
         listen_res: dict[str, float] = {}
         for cfg_name, cfg_tup in (("plain0", (0.0, 0.0, 0.0)), ("guided", (1.4, 0.6, 3.6))):
-            d_mask, d_shuf = [], []
+            real_ces, d_mask, d_shuf = [], [], []
             for idx, sh in enumerate(probe_shards):
                 src_real, tgt = _make_window(sh, "bass+drums+other", args.window_frames, cfg_tup)
                 src_mask, _ = _make_window(
@@ -226,6 +241,7 @@ def main() -> int:
                 )
                 l_real, _, _ = fwd_logits(params, src_real, tgt, 1.0)
                 l_mask, _, _ = fwd_logits(params, src_mask, tgt, 1.0)
+                real_ces.append(float(l_real))
                 d_mask.append(float(l_mask) - float(l_real))
                 if n_probe >= 2:
                     other_sh = probe_shards[(idx + 1) % n_probe].shard
@@ -239,15 +255,18 @@ def main() -> int:
                         )
                         l_shuf, _, _ = fwd_logits(params, src_shuf, tgt, 1.0)
                         d_shuf.append(float(l_shuf) - float(l_real))
+            listen_res[f"{cfg_name}_real_ce"] = round(float(np.mean(real_ces)), 4)
             listen_res[f"{cfg_name}_mask_delta"] = round(float(np.mean(d_mask)), 4)
             listen_res[f"{cfg_name}_shuf_delta"] = (
                 round(float(np.mean(d_shuf)), 4) if d_shuf else 0.0
             )
         results["finding4_input_listening"][label] = listen_res
         print(
-            f"  {label:12s} | plain(0,0,0): mask_d={listen_res['plain0_mask_delta']:+.4f} "
+            f"  {label:16s} | plain0: ce={listen_res['plain0_real_ce']:.4f} "
+            f"mask_d={listen_res['plain0_mask_delta']:+.4f} "
             f"shuf_d={listen_res['plain0_shuf_delta']:+.4f} "
-            f"| guided(1.4,0.6,3.6): mask_d={listen_res['guided_mask_delta']:+.4f} "
+            f"| guided: ce={listen_res['guided_real_ce']:.4f} "
+            f"mask_d={listen_res['guided_mask_delta']:+.4f} "
             f"shuf_d={listen_res['guided_shuf_delta']:+.4f}",
             flush=True,
         )

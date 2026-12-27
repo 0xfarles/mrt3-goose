@@ -8,6 +8,7 @@ import flax.traverse_util as flaxtu
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 import safetensors.flax as safetensors_flax
 
 from mrt3_goose.tokenize.alignment import (
@@ -33,6 +34,7 @@ from mrt3_goose.train.lora import (
     load_lora_safetensors,
     merge_lora_to_safetensors,
     save_lora_safetensors,
+    scaled_lora_config,
 )
 
 
@@ -253,3 +255,51 @@ def test_lora_save_load_and_safetensors_merge_preserves_keys_dtypes_and_logits(
         jnp.max(jnp.abs(out_merged.depth_logits - out_unmerged.depth_logits))
     )
     assert merged_vs_unmerged < 1e-5, f"Merged vs unmerged logit drift: {merged_vs_unmerged}"
+
+
+def test_scaled_lora_config_and_half_strength_merge(tmp_path: Path) -> None:
+    cfg = LoRAConfig(rank=4, alpha=8.0, target_scope="temporal_decoder", dtype="float32")
+    assert scaled_lora_config(cfg, 1.0) == cfg
+    half_cfg = scaled_lora_config(cfg, 0.5)
+    assert half_cfg.alpha == pytest.approx(4.0)
+    assert half_cfg.rank == cfg.rank
+
+    for bad in (0.0, -0.5, 2.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="strength"):
+            scaled_lora_config(cfg, bad)
+
+    model = build_a2a_encoder_decoder(micro=True, compute_dtype=jnp.float32)
+    df_params = init_a2a_params(model, jax.random.PRNGKey(12))
+    flat_df = {
+        "params/depthformer/" + "/".join(k[1:]): v
+        for k, v in flaxtu.flatten_dict(df_params).items()
+    }
+    base_ckpt = tmp_path / "base.safetensors"
+    safetensors_flax.save_file(flat_df, str(base_ckpt))
+
+    lora_zero = init_lora_params(df_params, cfg, jax.random.PRNGKey(13))
+    keys = jax.random.split(jax.random.PRNGKey(14), len(lora_zero))
+    trained = {
+        k: {
+            "A": pair["A"],
+            "B": jax.random.normal(sk, pair["B"].shape, dtype=jnp.float32) * 0.05,
+        }
+        for (k, pair), sk in zip(lora_zero.items(), keys, strict=True)
+    }
+
+    ckpt_full = tmp_path / "merged_100.safetensors"
+    ckpt_half = tmp_path / "merged_050.safetensors"
+    merge_lora_to_safetensors(base_ckpt, trained, cfg, ckpt_full)
+    merge_lora_to_safetensors(base_ckpt, trained, half_cfg, ckpt_half)
+
+    full_flat = safetensors_flax.load_file(str(ckpt_full))
+    half_flat = safetensors_flax.load_file(str(ckpt_half))
+    max_half_err = 0.0
+    max_delta_seen = 0.0
+    for k, base_arr in flat_df.items():
+        d_full = np.asarray(full_flat[k], dtype=np.float32) - np.asarray(base_arr, dtype=np.float32)
+        d_half = np.asarray(half_flat[k], dtype=np.float32) - np.asarray(base_arr, dtype=np.float32)
+        max_delta_seen = max(max_delta_seen, float(np.max(np.abs(d_full))))
+        max_half_err = max(max_half_err, float(np.max(np.abs(d_half - 0.5 * d_full))))
+    assert max_delta_seen > 1e-4
+    assert max_half_err < 1e-6

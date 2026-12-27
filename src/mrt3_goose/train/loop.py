@@ -486,6 +486,9 @@ def run_lora_training(
     mask_invalid_logits = cfg.loop.mask_invalid_codebook_logits
     use_remat = cfg.loop.remat
     dad_alpha = cfg.loop.dad_alpha
+    eval_dad_alpha = (
+        cfg.loop.eval_dad_alpha if cfg.loop.eval_dad_alpha is not None else dad_alpha
+    )
 
     def _micro_loss_fn(
         lp: dict[str, LoRAPair],
@@ -587,7 +590,7 @@ def run_lora_training(
             valid_mask=mask_b,
             mask_invalid_codebook_logits=mask_invalid_logits,
             remat=False,
-            dad_alpha=dad_alpha,
+            dad_alpha=eval_dad_alpha,
         )
         return out.loss, out.per_rvq_loss
 
@@ -696,6 +699,7 @@ def run_lora_training(
                     "val_fine_loss": round(v0_fine, 5),
                     "val_per_rvq_loss": v0_per_rvq,
                     "dad_alpha": dad_alpha,
+                    "eval_dad_alpha": eval_dad_alpha,
                 },
             )
             logger.info(

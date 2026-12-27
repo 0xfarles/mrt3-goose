@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +103,21 @@ class LoRAConfig:
 
 # Type alias for one LoRA adapter leaf dict: {"A": array(M, r), "B": array(r, N)}
 LoRAPair = dict[str, jax.Array]
+
+
+def scaled_lora_config(cfg: LoRAConfig, strength: float) -> LoRAConfig:
+    """Return a copy of `cfg` whose effective LoRA scale is multiplied by `strength`.
+
+    Accepts finite `strength` in `(0.0, 2.0]`. Strength `1.0` returns an equal config.
+    """
+    val = float(strength)
+    if not math.isfinite(val) or not (0.0 < val <= 2.0):
+        raise ValueError(
+            f"LoRA strength must be a finite float in (0, 2], got {strength!r}."
+        )
+    if val == 1.0:
+        return cfg
+    return replace(cfg, alpha=float(cfg.alpha) * val)
 
 
 def _normalize_path_for_matching(key_path: tuple[str, ...]) -> tuple[str, ...]:

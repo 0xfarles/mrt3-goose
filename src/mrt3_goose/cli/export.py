@@ -42,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to trained LoRA adapter .safetensors (omit to export unadapted base model).",
     )
     parser.add_argument(
+        "--lora-strength",
+        type=float,
+        default=1.0,
+        help="Adapter merge strength in (0, 2] (default: 1.0; e.g. 0.5 for lighter Goose flavor).",
+    )
+    parser.add_argument(
         "--bits",
         type=int,
         choices=(2, 3, 4, 5, 6, 8, 16, 32),
@@ -146,6 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_ckpt_path=base_ckpt,
         lora_adapter_path=args.lora,
         output_name=args.output_name,
+        lora_strength=args.lora_strength,
         output_dir=args.output_dir,
         magenta_home=args.magenta_home,
         bits=args.bits,
@@ -163,13 +170,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if summary.dry_run:
         print(
             f"Export dry-run OK: {summary.output_name} "
-            f"({summary.bits}-bit g{summary.group_size}) | "
+            f"({summary.bits}-bit g{summary.group_size}, strength={summary.lora_strength:.2f}) | "
             f"num_cfgs={summary.signature.num_cfgs} dad_alpha={summary.signature.dad_alpha} "
             f"logit_guidance={summary.signature.logit_guidance}"
         )
     else:
         print(
-            f"Export complete ({summary.elapsed_sec:.1f}s): {summary.mlxfn_path}\n"
+            f"Export complete ({summary.elapsed_sec:.1f}s, "
+            f"strength={summary.lora_strength:.2f}): {summary.mlxfn_path}\n"
             f"State metadata: {summary.state_path}"
         )
     return 0

@@ -110,6 +110,8 @@ Pull the compact (~44 MB) LoRA adapters back to your Mac with `scripts/cloud/vas
 uv run mrt3-export --lora data/checkpoints/goose_batch1_r16/checkpoints/lora_best.safetensors --output-name mrt3_goose_batch1 --bits 8
 ```
 
+Pass `--lora-strength 0.5` (any value in `(0, 2]`) to blend lighter Goose flavor with full base responsiveness without retraining.
+
 Run offline Gate 4 A/B ear evaluation against held-out guitar stems or dry guitar recordings and open the interactive HTML player:
 
 ```bash

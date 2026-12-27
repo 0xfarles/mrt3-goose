@@ -9,6 +9,7 @@ while mirroring Hello A2A's exact `*_state.safetensors` signature metadata (`num
 from __future__ import annotations
 
 import logging
+import math
 import tempfile
 import time
 from collections.abc import Callable
@@ -16,7 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mrt3_goose.train.lora import load_lora_safetensors, merge_lora_to_safetensors
+from mrt3_goose.train.lora import (
+    load_lora_safetensors,
+    merge_lora_to_safetensors,
+    scaled_lora_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +60,7 @@ class ExportSummary:
     state_path: Path
     bits: int
     group_size: int
+    lora_strength: float
     signature: ExportSignature
     merge_summary: dict[str, Any] | None
     merged_ckpt_path: Path | None
@@ -177,6 +183,7 @@ def merge_and_export_mlxfn(
     base_ckpt_path: Path,
     lora_adapter_path: Path | None,
     output_name: str,
+    lora_strength: float = 1.0,
     output_dir: Path | None = None,
     magenta_home: Path | None = None,
     model_name: str = "mrt3_base",
@@ -201,6 +208,15 @@ def merge_and_export_mlxfn(
         raise ValueError("output_name cannot be empty.")
     if bits not in (2, 3, 4, 5, 6, 8, 16, 32):
         raise ValueError(f"Unsupported quantization bits={bits}.")
+    strength_val = float(lora_strength)
+    if not math.isfinite(strength_val) or not (0.0 < strength_val <= 2.0):
+        raise ValueError(
+            f"lora_strength must be a finite float in (0, 2], got {lora_strength!r}."
+        )
+    if lora_adapter_path is None and strength_val != 1.0:
+        raise ValueError(
+            f"lora_strength={strength_val} requires a LoRA adapter (--lora), but none was given."
+        )
     resolved_group_size = (
         int(group_size) if group_size is not None else (32 if bits == 4 else 64)
     )
@@ -237,11 +253,12 @@ def merge_and_export_mlxfn(
     state_path = export_bundle_dir / f"{output_name}_state.safetensors"
 
     logger.info(
-        "Export plan: name=%s | bits=%d (group_size=%d) | num_cfgs=%d | dad_alpha=%s | "
-        "logit_guidance=%s | out=%s",
+        "Export plan: name=%s | bits=%d (group_size=%d) | lora_strength=%.2f | num_cfgs=%d | "
+        "dad_alpha=%s | logit_guidance=%s | out=%s",
         output_name,
         bits,
         resolved_group_size,
+        strength_val,
         sig.num_cfgs,
         sig.dad_alpha,
         sig.logit_guidance,
@@ -251,12 +268,15 @@ def merge_and_export_mlxfn(
     if dry_run:
         if lora_adapter_path is not None:
             lora_params, lora_cfg = load_lora_safetensors(lora_adapter_path)
+            eff_cfg = scaled_lora_config(lora_cfg, strength_val)
             logger.info(
-                "Dry-run validated LoRA adapter %s (%d target tensors, rank=%d, alpha=%.1f).",
+                "Dry-run validated LoRA adapter %s (%d target tensors, rank=%d, alpha=%.2f "
+                "at strength=%.2f).",
                 lora_adapter_path,
                 len(lora_params),
-                lora_cfg.rank,
-                lora_cfg.alpha,
+                eff_cfg.rank,
+                eff_cfg.alpha,
+                strength_val,
             )
         return ExportSummary(
             dry_run=True,
@@ -266,6 +286,7 @@ def merge_and_export_mlxfn(
             state_path=state_path,
             bits=bits,
             group_size=resolved_group_size,
+            lora_strength=strength_val,
             signature=sig,
             merge_summary=None,
             merged_ckpt_path=merged_ckpt_path,
@@ -289,6 +310,7 @@ def merge_and_export_mlxfn(
     with tempfile.TemporaryDirectory(prefix="mrt3_merge_") as tmp_dir:
         if lora_adapter_path is not None:
             lora_params, lora_cfg = load_lora_safetensors(lora_adapter_path)
+            eff_cfg = scaled_lora_config(lora_cfg, strength_val)
             if merged_ckpt_path is not None:
                 staging_ckpt = Path(merged_ckpt_path)
                 kept_ckpt = staging_ckpt
@@ -299,17 +321,18 @@ def merge_and_export_mlxfn(
                 staging_ckpt = Path(tmp_dir) / f"{output_name}_merged.safetensors"
 
             logger.info(
-                "Merging LoRA adapter %s (rank=%d, alpha=%.1f) into %s -> %s",
+                "Merging LoRA adapter %s (rank=%d, alpha=%.2f, strength=%.2f) into %s -> %s",
                 lora_adapter_path,
-                lora_cfg.rank,
-                lora_cfg.alpha,
+                eff_cfg.rank,
+                eff_cfg.alpha,
+                strength_val,
                 base_ckpt_path,
                 staging_ckpt,
             )
             merge_summary = merge_lora_to_safetensors(
                 base_ckpt_path=base_ckpt_path,
                 lora_params=lora_params,
-                cfg=lora_cfg,
+                cfg=eff_cfg,
                 out_ckpt_path=staging_ckpt,
             )
             logger.info(
@@ -368,6 +391,7 @@ def merge_and_export_mlxfn(
         state_path=state_path,
         bits=bits,
         group_size=resolved_group_size,
+        lora_strength=strength_val,
         signature=exported_sig,
         merge_summary=merge_summary,
         merged_ckpt_path=kept_ckpt,
