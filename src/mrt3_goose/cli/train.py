@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from mrt3_goose.config import DEFAULT_TRAIN_CONFIG_PATH, load_train_config
+from mrt3_goose.train.dataset import load_holdout_manifest
 from mrt3_goose.train.loop import run_lora_training
 
 logger = logging.getLogger(__name__)
@@ -230,6 +231,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override probability of keeping all 12 style RVQ levels.",
     )
     parser.add_argument(
+        "--frozen-style-prob",
+        type=float,
+        default=None,
+        help=(
+            "Probability of replacing time-varying style tokens with one constant disjoint "
+            "style window from the same shard (matches Hello A2A frozen 10s prompt)."
+        ),
+    )
+    parser.add_argument(
+        "--explicit-val-tracks",
+        nargs="+",
+        type=str,
+        default=None,
+        help="Explicit canonical track_ids to hold out for validation (overrides random split).",
+    )
+    parser.add_argument(
+        "--holdout-manifest",
+        type=Path,
+        default=None,
+        help="YAML holdout manifest pinning explicit validation tracks across scaling runs.",
+    )
+    parser.add_argument(
         "--dropout",
         dest="dropout_override",
         action="store_true",
@@ -316,6 +339,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         data = replace(data, style_suffix_prob_k6=float(args.style_suffix_prob_k6))
     if args.style_suffix_prob_k12 is not None:
         data = replace(data, style_suffix_prob_k12=float(args.style_suffix_prob_k12))
+    if args.frozen_style_prob is not None:
+        data = replace(data, frozen_style_prob=float(args.frozen_style_prob))
+    if args.holdout_manifest is not None:
+        hm = load_holdout_manifest(args.holdout_manifest)
+        data = replace(data, explicit_val_tracks=hm["all"], allow_missing_explicit_val=True)
+    if args.explicit_val_tracks is not None:
+        data = replace(
+            data,
+            explicit_val_tracks=tuple(args.explicit_val_tracks),
+            allow_missing_explicit_val=False,
+        )
     if args.style_mask_prob is not None:
         data = replace(data, style_mask_prob=args.style_mask_prob)
     if args.guitar_mask_prob is not None:

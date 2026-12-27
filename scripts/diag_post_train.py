@@ -35,6 +35,7 @@ from mrt3_goose.tokenize.alignment import (
 )
 from mrt3_goose.train.dataset import (
     is_pitch_shifted_shard,
+    load_holdout_manifest,
     load_shards,
     split_shards_by_track,
 )
@@ -69,17 +70,18 @@ def _make_window(
     *,
     mask_guitar: bool = False,
     override_guitar_tokens: np.ndarray | None = None,
+    override_style_tokens: np.ndarray | None = None,
 ):
     sh = loaded.shard
     ga, ta = align_input_and_target(sh.guitar_tokens, sh.role_tokens[role], lookahead_frames=8)
     w = min(window_frames, ga.shape[0])
-    if override_guitar_tokens is not None:
-        g_in = override_guitar_tokens[:w]
+    g_in = override_guitar_tokens[:w] if override_guitar_tokens is not None else ga[:w]
+    if override_style_tokens is not None:
+        st = override_style_tokens[:w].copy()
     else:
-        g_in = ga[:w]
-    st = expand_style_windows_to_frames(
-        sh.style_tokens, num_frames=w, style_hop_frames=sh.style_hop_frames
-    ).copy()
+        st = expand_style_windows_to_frames(
+            sh.style_tokens, num_frames=w, style_hop_frames=sh.style_hop_frames
+        ).copy()
     st[:, 4:] = MASK_TOKEN_RAW  # Match Hello A2A default 4 style tokens
     src = pack_encoder_inputs(
         style_tokens=st,
@@ -113,7 +115,9 @@ def main() -> int:
         description="Post-train REVIEW.md Findings #1, #2, #6 diagnostics (fp32, paired)."
     )
     ap.add_argument("--checkpoint", type=Path, required=True)
-    ap.add_argument("--shards-dir", type=Path, required=True)
+    ap.add_argument("--shards-dir", type=Path, nargs="+", required=True)
+    ap.add_argument("--explicit-val-tracks", nargs="+", type=str, default=None)
+    ap.add_argument("--holdout-manifest", type=Path, default=None)
     ap.add_argument("--adapters", nargs="*", default=[], help="label=path/to/lora.safetensors")
     ap.add_argument(
         "--strengths",
@@ -139,8 +143,25 @@ def main() -> int:
         )
         return out.loss, out.per_rvq_loss, out.depth_logits
 
-    all_shards = load_shards([args.shards_dir])
-    _, val_shards = split_shards_by_track(all_shards, val_fraction=0.15, seed=42)
+    all_shards = load_shards(args.shards_dir)
+    explicit_val: tuple[str, ...] = ()
+    holdout_buckets: dict[str, set[str]] = {}
+    if args.holdout_manifest is not None:
+        hm = load_holdout_manifest(args.holdout_manifest)
+        explicit_val = hm["all"]
+        for k in ("holdout_a_unseen_titles", "holdout_b_seen_titles_unseen_dates"):
+            if hm[k]:
+                holdout_buckets[k] = set(hm[k])
+    if args.explicit_val_tracks is not None:
+        explicit_val = tuple(args.explicit_val_tracks)
+
+    _, val_shards = split_shards_by_track(
+        all_shards,
+        val_fraction=0.15,
+        seed=42,
+        explicit_val_tracks=explicit_val,
+        allow_missing_explicit_val=bool(args.holdout_manifest is not None),
+    )
     val_orig = [s for s in val_shards if not is_pitch_shifted_shard(s.slice_id)]
     probe_shards = (val_orig or val_shards)[: args.max_val_windows]
 
@@ -164,6 +185,7 @@ def main() -> int:
         # In-range trained sweeps (tests flattening directly inside the trained manifold)
         "in_role_2.0_4.0": ((1.4, 0.6, 2.0), (1.4, 0.6, 4.0)),
         "in_audio_0.3_1.4": ((1.4, 0.3, 3.6), (1.4, 1.4, 3.6)),
+        "in_audio_0.3_1.6": ((1.4, 0.3, 3.6), (1.4, 1.6, 3.6)),
         "in_style_0.6_2.6": ((0.6, 0.6, 3.6), (2.6, 0.6, 3.6)),
         # Plain conditional vs guided defaults
         "all_0_vs_def": ((0.0, 0.0, 0.0), (1.4, 0.6, 3.6)),
@@ -213,10 +235,10 @@ def main() -> int:
             }
         results["finding2_dad_alpha"][label] = alpha_res
 
-        # Finding #4: Input-Listening Delta + plain0/guided CE
+        # Finding #4: Input-Listening Delta + Style-Swap Delta + plain0/guided CE
         listen_res: dict[str, float] = {}
         for cfg_name, cfg_tup in (("plain0", (0.0, 0.0, 0.0)), ("guided", (1.4, 0.6, 3.6))):
-            real_ces, d_mask, d_shuf = [], [], []
+            real_ces, d_mask, d_shuf, d_style_swap = [], [], [], []
             for idx, sh in enumerate(probe_shards):
                 src_real, tgt = _make_window(sh, "bass+drums+other", args.window_frames, cfg_tup)
                 src_mask, _ = _make_window(
@@ -228,7 +250,8 @@ def main() -> int:
                 d_mask.append(float(l_mask) - float(l_real))
                 if n_probe >= 2:
                     other_sh = probe_shards[(idx + 1) % n_probe].shard
-                    if other_sh.guitar_tokens.shape[0] >= src_real.shape[1]:
+                    w_cur = int(src_real.shape[1])
+                    if other_sh.guitar_tokens.shape[0] >= w_cur:
                         src_shuf, _ = _make_window(
                             sh,
                             "bass+drums+other",
@@ -238,18 +261,48 @@ def main() -> int:
                         )
                         l_shuf, _, _ = fwd_logits(params, src_shuf, tgt, 1.0)
                         d_shuf.append(float(l_shuf) - float(l_real))
+                    other_st = expand_style_windows_to_frames(
+                        other_sh.style_tokens,
+                        num_frames=w_cur,
+                        style_hop_frames=other_sh.style_hop_frames,
+                    )
+                    src_sswap, _ = _make_window(
+                        sh,
+                        "bass+drums+other",
+                        args.window_frames,
+                        cfg_tup,
+                        override_style_tokens=other_st,
+                    )
+                    l_sswap, _, _ = fwd_logits(params, src_sswap, tgt, 1.0)
+                    d_style_swap.append(float(l_sswap) - float(l_real))
             listen_res[f"{cfg_name}_real_ce"] = round(float(np.mean(real_ces)), 4)
             listen_res[f"{cfg_name}_mask_delta"] = round(float(np.mean(d_mask)), 4)
             listen_res[f"{cfg_name}_shuf_delta"] = (
                 round(float(np.mean(d_shuf)), 4) if d_shuf else 0.0
             )
+            listen_res[f"{cfg_name}_style_swap_delta"] = (
+                round(float(np.mean(d_style_swap)), 4) if d_style_swap else 0.0
+            )
+        # Optional two-way holdout breakdown (Holdout A unseen titles vs Holdout B unseen dates)
+        if holdout_buckets:
+            for bname, bset in holdout_buckets.items():
+                b_shards = [s for s in val_orig if s.track_id in bset][: args.max_val_windows]
+                if b_shards:
+                    b_ls = []
+                    for sh in b_shards:
+                        src_b, tgt_b = _make_window(
+                            sh, "bass+drums+other", args.window_frames, (0.0, 0.0, 0.0)
+                        )
+                        lb, _, _ = fwd_logits(params, src_b, tgt_b, 1.0)
+                        b_ls.append(float(lb))
+                    listen_res[f"{bname}_p0_ce"] = round(float(np.mean(b_ls)), 4)
         results["finding4_input_listening"][label] = listen_res
         print(
             f"  [{idx_m:2d}/{len(specs)}] {label:22s} | aud_KL={kl_res['in_audio_0.3_1.4']:.4f} "
-            f"sty_KL={kl_res['in_style_0.6_2.6']:.4f} | "
+            f"aud16_KL={kl_res['in_audio_0.3_1.6']:.4f} sty_KL={kl_res['in_style_0.6_2.6']:.4f} | "
             f"p0_ce={listen_res['plain0_real_ce']:.4f} "
-            f"g_mask={listen_res['guided_mask_delta']:+.4f} "
-            f"g_shuf={listen_res['guided_shuf_delta']:+.4f}",
+            f"g_shuf={listen_res['guided_shuf_delta']:+.4f} "
+            f"g_sswap={listen_res['guided_style_swap_delta']:+.4f}",
             flush=True,
         )
 
@@ -284,18 +337,23 @@ def main() -> int:
         )
 
     print(
-        "\n=== [FINDING #4] GUITAR LISTENING DELTA (CE_masked/shuf - CE_real, higher=listens) ===",
+        "\n=== [FINDING #4] GUITAR LISTENING vs STYLE-SWAP DELTA (CE_mod - CE_real) ===",
         flush=True,
     )
     for label, _, _ in specs:
         listen_res = results["finding4_input_listening"][label]
+        extra_h = ""
+        if "holdout_a_unseen_titles_p0_ce" in listen_res:
+            extra_h += f" | HA={listen_res['holdout_a_unseen_titles_p0_ce']:.4f}"
+        if "holdout_b_seen_titles_unseen_dates_p0_ce" in listen_res:
+            extra_h += f" HB={listen_res['holdout_b_seen_titles_unseen_dates_p0_ce']:.4f}"
         print(
             f"  {label:22s} | plain0: ce={listen_res['plain0_real_ce']:.4f} "
-            f"mask_d={listen_res['plain0_mask_delta']:+.4f} "
-            f"shuf_d={listen_res['plain0_shuf_delta']:+.4f} "
+            f"g_shuf={listen_res['plain0_shuf_delta']:+.4f} "
+            f"s_swap={listen_res['plain0_style_swap_delta']:+.4f} "
             f"| guided: ce={listen_res['guided_real_ce']:.4f} "
-            f"mask_d={listen_res['guided_mask_delta']:+.4f} "
-            f"shuf_d={listen_res['guided_shuf_delta']:+.4f}",
+            f"g_shuf={listen_res['guided_shuf_delta']:+.4f} "
+            f"s_swap={listen_res['guided_style_swap_delta']:+.4f}{extra_h}",
             flush=True,
         )
 

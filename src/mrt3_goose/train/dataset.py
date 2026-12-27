@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import yaml
 
 from mrt3_goose.config import TrainDataConfig
 from mrt3_goose.tokenize.alignment import (
@@ -173,12 +174,43 @@ def load_shards(
     return loaded
 
 
+def load_holdout_manifest(path: Path) -> dict[str, tuple[str, ...]]:
+    """Load explicit holdout track lists from a YAML manifest.
+
+    Supports keys: `legacy_2022_val`, `holdout_a_unseen_titles`,
+    `holdout_b_seen_titles_unseen_dates`, and/or `explicit_val_tracks`.
+    Returns canonicalized track IDs grouped by bucket plus a deduplicated `all` tuple.
+    """
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping in holdout manifest {path}.")
+
+    def _norm_list(key: str) -> tuple[str, ...]:
+        vals = raw.get(key) or []
+        return tuple(canonical_track_id(str(v), str(v)) for v in vals if str(v).strip())
+
+    legacy = _norm_list("legacy_2022_val")
+    ha = _norm_list("holdout_a_unseen_titles")
+    hb = _norm_list("holdout_b_seen_titles_unseen_dates")
+    extra = _norm_list("explicit_val_tracks")
+    merged = tuple(dict.fromkeys((*legacy, *ha, *hb, *extra)))
+    if not merged:
+        raise ValueError(f"Holdout manifest {path} contains 0 validation track IDs.")
+    return {
+        "all": merged,
+        "legacy_2022_val": legacy,
+        "holdout_a_unseen_titles": ha,
+        "holdout_b_seen_titles_unseen_dates": hb,
+    }
+
+
 def split_shards_by_track(
     shards: Sequence[LoadedShard],
     *,
     val_fraction: float = 0.15,
     seed: int = 42,
     explicit_val_tracks: Sequence[str] = (),
+    allow_missing_explicit_val: bool = False,
 ) -> tuple[list[LoadedShard], list[LoadedShard]]:
     """Deterministically split shards into `(train, val)` strictly grouped by `track_id`.
 
@@ -194,13 +226,25 @@ def split_shards_by_track(
     if explicit_val_tracks:
         val_set = {canonical_track_id(t, t) for t in explicit_val_tracks}
         missing = val_set - set(unique_tracks)
-        if missing:
+        if missing and not allow_missing_explicit_val:
             raise KeyError(
                 f"explicit_val_tracks not found in shards: {sorted(missing)}. "
                 f"Available tracks: {unique_tracks}"
             )
-        train_shards = [s for s in shards if s.track_id not in val_set]
-        val_shards = [s for s in shards if s.track_id in val_set]
+        if missing:
+            logger.warning(
+                "Holdout manifest tracks not present in loaded shards (%d missing, %d matched): %s",
+                len(missing),
+                len(val_set & set(unique_tracks)),
+                sorted(missing),
+            )
+        present_val = val_set & set(unique_tracks)
+        if not present_val:
+            raise KeyError(
+                f"None of explicit_val_tracks matched available shards ({len(unique_tracks)})."
+            )
+        train_shards = [s for s in shards if s.track_id not in present_val]
+        val_shards = [s for s in shards if s.track_id in present_val]
         if not train_shards:
             raise ValueError("explicit_val_tracks selected all tracks; train split is empty.")
     elif val_fraction <= 0.0 or len(unique_tracks) < 2:
@@ -550,7 +594,38 @@ class ShardBatchSampler:
                             start_frame=start_frame,
                         )
 
-            # Apply MusicCoCa suffix masking (k=6 Hello A2A default / k=12 / random k)
+            # Optional frozen-style mode: replace time-varying style tokens (which include up to
+            # 10s of future accompaniment) with ONE constant style window sampled from a disjoint
+            # position in the same shard, matching live Hello A2A's frozen 10-second prompt.
+            if (
+                self.cfg.frozen_style_prob > 0.0
+                and float(rng.random()) < self.cfg.frozen_style_prob
+            ):
+                n_st = int(loaded.shard.style_tokens.shape[0])
+                hop = max(1, int(loaded.shard.style_hop_frames))
+                clip_frames = 10 * FRAME_RATE_HZ
+                crop_start = int(self.cfg.trim_edge_frames) + int(start_frame)
+                crop_end = crop_start + int(w)
+                disjoint = [
+                    k
+                    for k in range(n_st)
+                    if (k * hop + clip_frames <= crop_start) or (k * hop >= crop_end)
+                ]
+                if disjoint:
+                    pick_k = int(disjoint[int(rng.integers(0, len(disjoint)))])
+                else:
+                    # Short slice: pick style window farthest in time from crop center
+                    crop_mid = 0.5 * (crop_start + crop_end)
+                    dists = [abs((k * hop + 0.5 * clip_frames) - crop_mid) for k in range(n_st)]
+                    pick_k = int(np.argmax(dists))
+                s_const = np.broadcast_to(
+                    loaded.shard.style_tokens[pick_k][None, :], (w, STYLE_RVQ_LEVELS)
+                ).copy()
+                if valid_count < w:
+                    s_const[valid_count:] = MASK_TOKEN_RAW
+                s_win = s_const
+
+            # Apply MusicCoCa suffix masking (k=4/k=6 Hello A2A / k=12 / random k)
             s_win_masked, _ = apply_style_suffix_mask(
                 s_win,
                 rng,

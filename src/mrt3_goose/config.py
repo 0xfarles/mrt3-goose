@@ -484,6 +484,8 @@ class TrainDataConfig:
     style_suffix_prob_k4: float = 0.0
     style_suffix_prob_k6: float = 0.50
     style_suffix_prob_k12: float = 0.35
+    frozen_style_prob: float = 0.0
+    allow_missing_explicit_val: bool = False
     max_shifted_prob: float | None = None
     eval_num_batches: int = 4
 
@@ -522,6 +524,7 @@ class TrainDataConfig:
             ("style_suffix_prob_k4", self.style_suffix_prob_k4),
             ("style_suffix_prob_k6", self.style_suffix_prob_k6),
             ("style_suffix_prob_k12", self.style_suffix_prob_k12),
+            ("frozen_style_prob", self.frozen_style_prob),
         ):
             if not (0.0 <= p <= 1.0):
                 raise ValueError(f"{name} must be in [0, 1], got {p}.")

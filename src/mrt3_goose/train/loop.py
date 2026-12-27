@@ -301,6 +301,7 @@ def run_lora_training(
         val_fraction=cfg.data.val_fraction,
         seed=cfg.data.split_seed,
         explicit_val_tracks=cfg.data.explicit_val_tracks,
+        allow_missing_explicit_val=cfg.data.allow_missing_explicit_val,
     )
     train_sampler = ShardBatchSampler(train_shards, cfg.data)
     eval_batches: list[TrainingBatch] = build_deterministic_eval_batches(
