@@ -333,12 +333,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         data = replace(data, audio_range=(float(args.audio_range[0]), float(args.audio_range[1])))
     if args.role_range is not None:
         data = replace(data, role_range=(float(args.role_range[0]), float(args.role_range[1])))
+    suffix_updates: dict[str, float] = {}
     if args.style_suffix_prob_k4 is not None:
-        data = replace(data, style_suffix_prob_k4=float(args.style_suffix_prob_k4))
+        suffix_updates["style_suffix_prob_k4"] = float(args.style_suffix_prob_k4)
     if args.style_suffix_prob_k6 is not None:
-        data = replace(data, style_suffix_prob_k6=float(args.style_suffix_prob_k6))
+        suffix_updates["style_suffix_prob_k6"] = float(args.style_suffix_prob_k6)
     if args.style_suffix_prob_k12 is not None:
-        data = replace(data, style_suffix_prob_k12=float(args.style_suffix_prob_k12))
+        suffix_updates["style_suffix_prob_k12"] = float(args.style_suffix_prob_k12)
+    if suffix_updates:
+        data = replace(data, **suffix_updates)
     if args.frozen_style_prob is not None:
         data = replace(data, frozen_style_prob=float(args.frozen_style_prob))
     if args.holdout_manifest is not None:

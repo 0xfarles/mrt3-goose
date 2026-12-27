@@ -78,7 +78,7 @@ run_train_if_missing() {
     --dad-alpha 1.0 \
     --eval-dad-alpha 1.0 \
     --style-range 0.0 0.0 --audio-range 0.0 0.0 --role-range 0.0 0.0 \
-    --style-suffix-prob-k4 0.50 --style-suffix-prob-k6 0.35 --style-suffix-prob-k12 0.15 \
+    --style-suffix-prob-k4 0.50 --style-suffix-prob-k6 0.15 --style-suffix-prob-k12 0.20 \
     "$@"
 }
 
@@ -129,6 +129,30 @@ if [[ ! -f "${EVAL_V2}/diag_stage2_fixed.json" ]]; then
       c15_s200="${CKPT_ROOT}/stageA_seq_tempffn_c15/checkpoints/lora_step_000200.safetensors"
 else
   echo ">>> [SKIP] ${EVAL_V2}/diag_stage2_fixed.json already exists"
+fi
+
+# 1b-bands. Position-banded 1,000-frame (40s) guitar-dependence & Coherence check (1.0 vs 0.96)
+if [[ ! -f "${EVAL_V2}/diag_position_bands.json" ]]; then
+  echo ""
+  echo "================================================================"
+  echo " [$(date -u +%H:%M:%SZ)] PART 1b-bands: 1000-frame position-banded check (alpha 1.0 vs 0.96)"
+  echo "================================================================"
+  .venv/bin/python scripts/diag_position_bands.py \
+    --checkpoint "${BASE_CKPT}" \
+    --shards-dir "${SHARDS_V1[@]}" \
+    --holdout-manifest "${HOLDOUT_MANIFEST}" \
+    --frozen-val-slices "${FROZEN_VAL}" \
+    --window-frames 1000 \
+    --bands 0:50 50:250 250:500 500:1000 \
+    --dad-alphas 1.0 0.96 \
+    --dtype float32 \
+    --out-json "${EVAL_V2}/diag_position_bands.json" \
+    --adapters \
+      old22_s600=data/checkpoints/goose_2022_arm4_depth/checkpoints/lora_step_000600.safetensors \
+      sA_d_s1400="${CKPT_ROOT}/stageA_depth_s42/checkpoints/lora_step_001400.safetensors" \
+      c00_s100@0.50="${CKPT_ROOT}/stageA_depth_s42/checkpoints/lora_step_001400.safetensors@1.0+${CKPT_ROOT}/stageA_seq_tempffn_c00/checkpoints/lora_step_000100.safetensors@0.50"
+else
+  echo ">>> [SKIP] ${EVAL_V2}/diag_position_bands.json already exists"
 fi
 
 # 1c. 2022-only c00 (corrupt=0.0) control to isolate corruption vs 3.2x data
