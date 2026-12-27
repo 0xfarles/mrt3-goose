@@ -22,6 +22,7 @@ from mrt3_goose.prompts.window_scorer import (
     SOURCE_RAW_FLAC,
     ScoredWindow,
     TrackInfo,
+    resolve_demixed_stem_paths,
     score_demixed_slice_windows,
     score_raw_audio_windows,
 )
@@ -127,21 +128,22 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 
 def _discover_demixed_slice_dirs(roots: Sequence[Path]) -> list[tuple[Path, Path]]:
-    """Find directories containing bass.wav, drums.wav, and other.wav."""
+    """Find directories containing bass, drums, and other stems (.wav or .flac)."""
     found: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
     for raw_root in roots:
         root = Path(raw_root)
         if not root.exists():
             continue
-        candidates = [root] if (root / "bass.wav").is_file() else sorted(root.rglob("bass.wav"))
-        for item in candidates:
-            sdir = item if item.is_dir() else item.parent
-            if not (
-                (sdir / "bass.wav").is_file()
-                and (sdir / "drums.wav").is_file()
-                and (sdir / "other.wav").is_file()
-            ):
+        if resolve_demixed_stem_paths(root) is not None:
+            candidates = [root]
+        else:
+            candidates = sorted(
+                {p.parent for p in root.rglob("bass.wav")}
+                | {p.parent for p in root.rglob("bass.flac")}
+            )
+        for sdir in candidates:
+            if resolve_demixed_stem_paths(sdir) is None:
                 continue
             resolved = sdir.resolve()
             if resolved not in seen:
@@ -158,9 +160,10 @@ def _score_job(
     p = Path(path_str)
     root = Path(root_str) if root_str else None
     if mode == SOURCE_DEMIXED_ACCOMP:
-        mtime_ns = max(
-            (p / stem).stat().st_mtime_ns for stem in ("bass.wav", "drums.wav", "other.wav")
-        )
+        stems = resolve_demixed_stem_paths(p)
+        if stems is None:
+            raise FileNotFoundError(f"Missing demixed stems in {p}")
+        mtime_ns = max(sp.stat().st_mtime_ns for sp in stems.values())
         info, windows = score_demixed_slice_windows(
             p,
             root_dir=root,
@@ -267,9 +270,10 @@ class PromptIndexStore:
             p = Path(path_str)
             try:
                 if mode == SOURCE_DEMIXED_ACCOMP:
-                    mtime = max(
-                        (p / s).stat().st_mtime_ns for s in ("bass.wav", "drums.wav", "other.wav")
-                    )
+                    stems = resolve_demixed_stem_paths(p)
+                    if stems is None:
+                        continue
+                    mtime = max(sp.stat().st_mtime_ns for sp in stems.values())
                 else:
                     mtime = p.stat().st_mtime_ns
             except OSError:

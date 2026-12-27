@@ -514,6 +514,21 @@ def score_raw_audio_windows(
     return info, windows
 
 
+def resolve_demixed_stem_paths(slice_dir: Path) -> dict[str, Path] | None:
+    """Resolve `(bass, drums, other)` stem files supporting both `.wav` and `.flac`."""
+    sdir = Path(slice_dir)
+    resolved: dict[str, Path] = {}
+    for stem in ("bass", "drums", "other"):
+        for ext in (".wav", ".flac"):
+            cand = sdir / f"{stem}{ext}"
+            if cand.is_file():
+                resolved[stem] = cand
+                break
+        if stem not in resolved:
+            return None
+    return resolved
+
+
 def score_demixed_slice_windows(
     slice_dir: Path,
     *,
@@ -526,9 +541,14 @@ def score_demixed_slice_windows(
 ) -> tuple[TrackInfo, list[ScoredWindow]]:
     """Score candidate 10-second guitar-free accompaniment windows from a demixed QA slice dir."""
     sdir = Path(slice_dir)
-    bass = read_strict_48k_stereo(sdir / "bass.wav")
-    drums = read_strict_48k_stereo(sdir / "drums.wav")
-    other = read_strict_48k_stereo(sdir / "other.wav")
+    stems = resolve_demixed_stem_paths(sdir)
+    if stems is None:
+        raise FileNotFoundError(
+            f"Expected bass/drums/other (.wav or .flac) stems inside {sdir}"
+        )
+    bass = read_strict_48k_stereo(stems["bass"])
+    drums = read_strict_48k_stereo(stems["drums"])
+    other = read_strict_48k_stereo(stems["other"])
     assert len(bass) == len(drums) == len(other), (
         f"Stem sample-count parity violation in {sdir}: "
         f"bass={len(bass)}, drums={len(drums)}, other={len(other)}"
@@ -593,9 +613,12 @@ def render_snippet_48k(
     """
     p = Path(source_path)
     if source_mode == SOURCE_DEMIXED_ACCOMP:
-        bass, sr_b = _read_slice_stereo_native(p / "bass.wav", start_sec, duration_sec)
-        drums, sr_d = _read_slice_stereo_native(p / "drums.wav", start_sec, duration_sec)
-        other, sr_o = _read_slice_stereo_native(p / "other.wav", start_sec, duration_sec)
+        stems = resolve_demixed_stem_paths(p)
+        if stems is None:
+            raise FileNotFoundError(f"Missing bass/drums/other (.wav or .flac) stems in {p}")
+        bass, sr_b = _read_slice_stereo_native(stems["bass"], start_sec, duration_sec)
+        drums, sr_d = _read_slice_stereo_native(stems["drums"], start_sec, duration_sec)
+        other, sr_o = _read_slice_stereo_native(stems["other"], start_sec, duration_sec)
         assert sr_b == sr_d == sr_o == TARGET_SAMPLE_RATE, (
             f"Demixed stems must be 48 kHz; got {(sr_b, sr_d, sr_o)} in {p}"
         )

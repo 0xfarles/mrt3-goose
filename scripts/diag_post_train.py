@@ -114,6 +114,14 @@ def main() -> int:
         "across ALL val shards for fast knob sweeps and full length for val CE & holdouts).",
     )
     ap.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
+    ap.add_argument(
+        "--dad-alphas",
+        type=float,
+        nargs="*",
+        default=[],
+        help="Optional Coherence dad_alpha values (e.g. 1.0 0.98 0.96 0.94) to sweep guided "
+        "CE, mask_delta, and g_shuf (FOLLOWING_PLAN.md Step 2.4).",
+    )
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
@@ -331,6 +339,7 @@ def main() -> int:
         "finding1_knob_logit_delta": {},
         "finding1_knob_entropy": {},
         "finding2_dad_alpha": {},
+        "finding2_dad_alpha_listening": {},
         "finding4_input_listening": {},
         "finding6_pitch_shift_paired": {},
     }
@@ -419,6 +428,45 @@ def main() -> int:
                 "fine": round(f_val, 4),
             }
         results["finding2_dad_alpha"][label] = alpha_res
+
+        # Optional Coherence (dad_alpha) listening sweep: guided CE, mask_delta, g_shuf
+        if args.dad_alphas:
+            dad_listen: dict[str, dict[str, float]] = {}
+            for da in args.dad_alphas:
+                da_real, _, _ = _eval_weighted_ce(
+                    params,
+                    probe_shards,
+                    "bass+drums+other",
+                    (1.4, 0.6, 3.6),
+                    full_length=full_probe_len,
+                    dad_alpha_val=float(da),
+                )
+                da_mask, _, _ = _eval_weighted_ce(
+                    params,
+                    probe_shards,
+                    "bass+drums+other",
+                    (1.4, 0.6, 3.6),
+                    full_length=full_probe_len,
+                    dad_alpha_val=float(da),
+                    mask_guitar=True,
+                )
+                da_shuf = da_real
+                if n_probe >= 2:
+                    da_shuf, _, _ = _eval_weighted_ce(
+                        params,
+                        probe_shards,
+                        "bass+drums+other",
+                        (1.4, 0.6, 3.6),
+                        full_length=full_probe_len,
+                        dad_alpha_val=float(da),
+                        override_guitar_by_idx=donor_guitar,
+                    )
+                dad_listen[f"alpha_{da:.2f}"] = {
+                    "guided_real_ce": round(da_real, 4),
+                    "guided_mask_delta": round(da_mask - da_real, 4),
+                    "guided_shuf_delta": round(da_shuf - da_real, 4) if n_probe >= 2 else 0.0,
+                }
+            results["finding2_dad_alpha_listening"][label] = dad_listen
 
         # Finding #4: Full-Length Validation CE (computed ONCE per shard!) + Listening Deltas
         listen_res: dict[str, float] = {}

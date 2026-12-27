@@ -25,7 +25,11 @@ import sequence_layers.jax as sl
 from magenta_rt.config import DROPOUT_ALPHA_CONSTANT
 from magenta_rt.jax import spectrostream as jax_ss
 
-from mrt3_goose.audio import write_pcm_48k
+from mrt3_goose.audio import read_audio_stereo_48k, write_pcm_48k
+from mrt3_goose.export.following_metrics import (
+    score_following_lock,
+    score_switch_response,
+)
 from mrt3_goose.export.musiccoca_gates import (
     DEFAULT_G3_GOOSE_PROMPTS,
     AudioHealthStats,
@@ -167,6 +171,19 @@ def main() -> int:
         default=7,
         help="Measured frames by which offline accomp leads guitar (default: 7 = 280 ms).",
     )
+    ap.add_argument(
+        "--switch-test-pairs",
+        type=int,
+        default=0,
+        help="Optional guitar A->B 10s splice switch tests per model (default: 0).",
+    )
+    ap.add_argument(
+        "--raw-guitar-wavs",
+        type=Path,
+        nargs="*",
+        default=None,
+        help="Optional 48 kHz guitar WAV/FLAC studies (encoded with SpectroStream for lock).",
+    )
     args = ap.parse_args()
 
     out_dir: Path = args.out_dir
@@ -270,6 +287,26 @@ def main() -> int:
             decode_codes(jnp.asarray(sh.guitar_tokens[:n_use], dtype=jnp.int32)), dtype=np.float32
         )
 
+    # Optional user raw guitar studies (e.g. FOLLOWING_PLAN.md Step 1 four DI/amped studies)
+    raw_study_guitar_in: dict[str, np.ndarray] = {}
+    raw_study_guitar_wav: dict[str, np.ndarray] = {}
+    if args.raw_guitar_wavs:
+        from mrt3_goose.tokenize.codecs import JaxSpectroStreamEncoder
+
+        ss_enc = JaxSpectroStreamEncoder(checkpoint_path=args.checkpoint)
+        for wp in args.raw_guitar_wavs:
+            w_audio = read_audio_stereo_48k(wp)
+            max_samples = int(round(args.seconds * 48000))
+            w_trim = w_audio[: min(w_audio.shape[0], max_samples)]
+            w_tok = ss_enc.encode(w_trim, num_rvq=INPUT_RVQ_LEVELS).astype(np.int32)
+            sid = f"study__{wp.stem[-28:]}"
+            raw_study_guitar_in[sid] = w_tok
+            raw_study_guitar_wav[sid] = w_trim[: w_tok.shape[0] * 1920]
+            print(
+                f"[STUDY] Loaded raw guitar study '{sid}' ({w_tok.shape[0] / 25.0:.1f}s)",
+                flush=True,
+            )
+
     for sh in role_pool:
         cid = sh.slice_id[-36:]
         n_use = min(n_g2, sh.guitar_tokens.shape[0] - 8)
@@ -350,12 +387,23 @@ def main() -> int:
 
     g2_by_model: dict[str, dict[str, np.ndarray]] = {}
     g3_by_model: dict[str, dict[str, np.ndarray]] = {}
+    study_by_model: dict[str, dict[str, np.ndarray]] = {}
+    switch_by_model: dict[str, list[dict[str, object]]] = {}
     dsp_summary: dict[str, dict[str, dict[str, object]]] = {}
     role_summary: dict[str, dict[str, dict[str, object]]] = {}
     ref_accomp_seeded: dict[str, np.ndarray] = {}
     for cid, rw in ref_accomp.items():
         for seed in args.seeds:
             ref_accomp_seeded[f"{cid}__s{seed}"] = rw
+
+    # Pre-select switch test pairs (A -> B at 10s) if requested
+    switch_pairs: list[tuple[str, str]] = []
+    if int(args.switch_test_pairs) > 0 and len(guitar_in) >= 2:
+        g_cids = sorted(guitar_in.keys())
+        for i in range(min(int(args.switch_test_pairs), len(g_cids))):
+            a_cid = g_cids[i]
+            b_cid = g_cids[(i + 1) % len(g_cids)]
+            switch_pairs.append((a_cid, b_cid))
 
     for label, adapter_path, strength in candidates:
         if adapter_path is None:
@@ -367,6 +415,8 @@ def main() -> int:
 
         g2_by_model[label] = {}
         g3_by_model[label] = {}
+        study_by_model[label] = {}
+        switch_by_model[label] = []
         dsp_summary[label] = {}
         role_summary[label] = {}
 
@@ -490,6 +540,79 @@ def main() -> int:
             dsp_summary[label][f"G3_prompt_{p_idx}"] = st.to_dict()
             write_pcm_48k(wav_dir / f"{label}__G3_p{p_idx}.wav", wav, subtype="PCM_16")
 
+        # Optional raw user guitar studies (render + save mix for listening & lock scoring)
+        for s_idx, (sid, g_tok) in enumerate(raw_study_guitar_in.items()):
+            st_masked = np.full((g_tok.shape[0], 12), MASK_TOKEN_RAW, dtype=np.int32)
+            src = pack_encoder_inputs(
+                style_tokens=st_masked,
+                guitar_tokens=g_tok,
+                role_id="bass+drums+other",
+                cfg_musiccoca=1.4,
+                cfg_audio=0.6,
+                cfg_role=3.6,
+                mask_style=True,
+            )
+            for seed in args.seeds:
+                key = f"{sid}__s{seed}"
+                wav, raw = run_stream(params, src, seed=seed + 200 + s_idx)
+                study_by_model[label][key] = wav
+                write_pcm_48k(wav_dir / f"{label}__STUDY__{key}.wav", wav, subtype="PCM_16")
+                write_pcm_48k(
+                    wav_dir / f"{label}__STUDY_mix__{key}.wav",
+                    _mix_guitar_and_accomp(raw_study_guitar_wav[sid], wav),
+                    subtype="PCM_16",
+                )
+
+        # Optional 10s guitar A -> B switch response test
+        sw_frames = 250  # 10s pre + 10s post
+        for p_idx, (a_cid, b_cid) in enumerate(switch_pairs):
+            ga = guitar_in[a_cid]
+            gb = guitar_in[b_cid]
+            if ga.shape[0] < sw_frames or gb.shape[0] < sw_frames:
+                continue
+            g_spliced = np.concatenate([ga[:sw_frames], gb[:sw_frames]], axis=0)
+            st_masked = np.full((g_spliced.shape[0], 12), MASK_TOKEN_RAW, dtype=np.int32)
+            src = pack_encoder_inputs(
+                style_tokens=st_masked,
+                guitar_tokens=g_spliced,
+                role_id="bass+drums+other",
+                cfg_musiccoca=1.4,
+                cfg_audio=0.6,
+                cfg_role=3.6,
+                mask_style=True,
+            )
+            for seed in args.seeds:
+                wav, _ = run_stream(params, src, seed=seed + 300 + p_idx)
+                sw_res = score_switch_response(
+                    f"{a_cid}__to__{b_cid}__s{seed}",
+                    guitar_wav[a_cid][: sw_frames * 1920],
+                    guitar_wav[b_cid][: sw_frames * 1920],
+                    wav,
+                    switch_sec=10.0,
+                )
+                switch_by_model[label].append(sw_res.to_dict())
+
+    # Free-running Following Lock across all G2 renders + REAL_GOOSE ceiling (zero extra GPU passes)
+    following_lock: dict[str, dict[str, object]] = {}
+    if len(guitar_wav) >= 2:
+        ref_lock = score_following_lock(guitar_wav, ref_accomp)
+        following_lock["REAL_GOOSE"] = ref_lock.to_dict()
+        print(
+            "\n=== FOLLOWING LOCK (self - unrelated guitar, REAL_GOOSE ceiling) ===",
+            flush=True,
+        )
+        print(f"  {'REAL_GOOSE':18s} | {ref_lock.summary_str()}", flush=True)
+        for label, _, _ in candidates:
+            m_lock = score_following_lock(guitar_wav, g2_by_model[label])
+            following_lock[label] = m_lock.to_dict()
+            print(f"  {label:18s} | {m_lock.summary_str()}", flush=True)
+
+    study_following_lock: dict[str, dict[str, object]] = {}
+    if len(raw_study_guitar_wav) >= 2:
+        for label, _, _ in candidates:
+            s_lock = score_following_lock(raw_study_guitar_wav, study_by_model[label])
+            study_following_lock[label] = s_lock.to_dict()
+
     report: dict[str, object] = {
         "dad_alpha": args.dad_alpha,
         "style_rvq_levels": k_style,
@@ -506,6 +629,9 @@ def main() -> int:
                 for r, cdict in ref_role_stats.items()
             },
         },
+        "following_lock": following_lock,
+        "study_following_lock": study_following_lock,
+        "switch_test": switch_by_model,
         "role_summary": role_summary,
         "dsp_health": dsp_summary,
         "gates": {},
