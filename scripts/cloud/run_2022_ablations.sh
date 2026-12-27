@@ -111,12 +111,16 @@ for arm in "${ARMS[@]}"; do
   done
 done
 
-.venv/bin/python scripts/diag_post_train.py \
-  --checkpoint "${CKPT}" \
-  --shards-dir "${SHARDS_DIR}" \
-  --adapters "${DIAG_ADAPTERS[@]}" \
-  --dtype float32 \
-  --out-json "${EVAL_OUT}/diag_post_train_all_arms.json"
+if [[ -f "${EVAL_OUT}/diag_post_train_all_arms.json" ]]; then
+  echo ">>> [SKIP] Stage 2 diagnostics already computed (${EVAL_OUT}/diag_post_train_all_arms.json)"
+else
+  .venv/bin/python scripts/diag_post_train.py \
+    --checkpoint "${CKPT}" \
+    --shards-dir "${SHARDS_DIR}" \
+    --adapters "${DIAG_ADAPTERS[@]}" \
+    --dtype float32 \
+    --out-json "${EVAL_OUT}/diag_post_train_all_arms.json"
+fi
 
 # --- Stage 3: Multi-seed Hello-A2A-matched Gate 4 MusicCoCa G2/G3 + solo roles + mix WAVs ---
 echo ""
@@ -138,7 +142,7 @@ val_orig = sorted(
     key=lambda s: s.slice_id,
 )
 for s in val_orig[:3]:
-    out.append(str(s.path))
+    out.append(str(s.shard_path))
 for p in out:
     print(p)
 PY
@@ -147,15 +151,16 @@ PY
 echo "Held-out eval shards (${#HELDOUT_SHARDS[@]}):"
 printf '  %s\n' "${HELDOUT_SHARDS[@]}"
 
-EVAL_ADAPTERS=()
-for arm in "${ARMS[@]}"; do
-  for step in 000200 000400; do
-    p="data/checkpoints/goose_2022_${arm}/checkpoints/lora_step_${step}.safetensors"
-    if [[ -f "$p" ]]; then
-      EVAL_ADAPTERS+=("${arm}_s${step#000}=${p}")
-    fi
-  done
-done
+EVAL_ADAPTERS=(
+  "arm2_cfgplain_s200=data/checkpoints/goose_2022_arm2_cfgplain/checkpoints/lora_step_000200.safetensors"
+  "arm3_noself_s200=data/checkpoints/goose_2022_arm3_noself/checkpoints/lora_step_000200.safetensors"
+  "arm4_depth_s200=data/checkpoints/goose_2022_arm4_depth/checkpoints/lora_step_000200.safetensors"
+  "arm4_depth_s400=data/checkpoints/goose_2022_arm4_depth/checkpoints/lora_step_000400.safetensors"
+  "arm4_depth_s600=data/checkpoints/goose_2022_arm4_depth/checkpoints/lora_step_000600.safetensors"
+  "arm5_ffn_dep_s200=data/checkpoints/goose_2022_arm5_ffn_dep/checkpoints/lora_step_000200.safetensors"
+  "arm5_ffn_dep_s400=data/checkpoints/goose_2022_arm5_ffn_dep/checkpoints/lora_step_000400.safetensors"
+  "arm5_ffn_dep_s600=data/checkpoints/goose_2022_arm5_ffn_dep/checkpoints/lora_step_000600.safetensors"
+)
 
 .venv/bin/python scripts/eval_gate4_musiccoca.py \
   --checkpoint "${CKPT}" \
@@ -166,7 +171,7 @@ done
   --dad-alpha 1.0 \
   --style-rvq-levels 4 \
   --extra-roles other drums \
-  --out-dir "${EVAL_OUT}/gate4_s200_s400"
+  --out-dir "${EVAL_OUT}/gate4_finalists"
 
 echo ""
 echo "================================================================"
