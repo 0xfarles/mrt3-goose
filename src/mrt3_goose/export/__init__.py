@@ -10,6 +10,15 @@ from mrt3_goose.export.batch_eval import (
     mix_guitar_and_accomp,
     run_batch_eval,
 )
+from mrt3_goose.export.demo_page import (
+    DemoBadge,
+    DemoClipSpec,
+    DemoModelSpec,
+    DemoShowcaseConfig,
+    build_demo_showcase,
+    load_demo_showcase_config,
+    recover_gate4_guitar_stem,
+)
 from mrt3_goose.export.merge_export import (
     ExportSignature,
     ExportSummary,
@@ -35,6 +44,10 @@ from mrt3_goose.export.musiccoca_gates import (
 __all__ = [
     "AudioHealthStats",
     "DEFAULT_G3_GOOSE_PROMPTS",
+    "DemoBadge",
+    "DemoClipSpec",
+    "DemoModelSpec",
+    "DemoShowcaseConfig",
     "EvalClipResult",
     "EvalModelSpec",
     "EvalRenderSettings",
@@ -49,11 +62,14 @@ __all__ = [
     "MusicCoCaEmbedderProtocol",
     "MusicCoCaEmbeddingBackend",
     "build_ab_eval_html",
+    "build_demo_showcase",
     "compute_audio_health_stats",
     "cosine_similarity",
     "inspect_reference_export_signature",
+    "load_demo_showcase_config",
     "merge_and_export_mlxfn",
     "mix_guitar_and_accomp",
+    "recover_gate4_guitar_stem",
     "resolve_export_signature",
     "run_batch_eval",
     "score_g2_guitar_accompaniment",

@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex, nofollow, noarchive" />
+<title>mrt3-goose — Real-Time AI Jam-Band Accompaniment Demo</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --panel-alt: #1f2430;
+    --border: #2c3344;
+    --text: #e6ebf5;
+    --muted: #93a0b8;
+    --green: #2ecc71;
+    --amber: #f5b041;
+    --accent: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 22px 22px 52px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    max-width: 1020px;
+    margin-inline: auto;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 14px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 16px;
+    margin-bottom: 18px;
+  }
+  .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 21px; letter-spacing: -0.01em; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 5px; max-width: 680px; }
+  .draft-pill {
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(245, 176, 65, 0.45);
+    color: #fcd34d;
+    background: rgba(245, 176, 65, 0.08);
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .section-title {
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    margin-bottom: 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+  button {
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 13px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+  }
+  button:hover { border-color: var(--accent); }
+  button.active {
+    background: var(--accent);
+    color: #09131f;
+    border-color: var(--accent);
+    font-weight: 700;
+  }
+  button.blind-on {
+    background: var(--amber);
+    color: #161108;
+    border-color: var(--amber);
+    font-weight: 700;
+  }
+  button.small { padding: 6px 11px; font-size: 12.5px; }
+  .clip-tag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--muted);
+  }
+  button.active .clip-tag {
+    background: rgba(9, 19, 31, 0.18);
+    color: #09131f;
+  }
+  .clip-desc {
+    margin-top: 10px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .player-box {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .now-title { font-size: 15.5px; font-weight: 600; }
+  .now-desc { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge {
+    font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: #131722;
+    color: var(--text);
+  }
+  .badge.pass { border-color: rgba(46, 204, 113, 0.5); color: #7ef2ad; }
+  .badge.warn { border-color: rgba(245, 176, 65, 0.5); color: #fcd34d; }
+  .badge.accent { border-color: rgba(88, 166, 255, 0.55); color: #93c5fd; }
+  .monitor-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .seg { display: flex; flex-wrap: wrap; gap: 6px; }
+  audio { width: 100%; height: 42px; }
+  .hint {
+    color: var(--muted);
+    font-size: 12px;
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  kbd {
+    background: #10131b;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 11px;
+    color: var(--text);
+  }
+  details.about {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+  }
+  details.about summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--muted);
+    font-size: 13px;
+    list-style: none;
+  }
+  details.about summary::-webkit-details-marker { display: none; }
+  details.about summary::before { content: "▸ "; color: var(--accent); }
+  details.about[open] summary::before { content: "▾ "; }
+  details.about .about-body {
+    margin-top: 10px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  details.about .about-body p { margin: 0 0 8px; }
+  details.about .about-body p:last-child { margin-bottom: 0; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="title-row">
+      <h1 id="pageTitle"></h1>
+      <span id="draftPill" class="draft-pill hidden">Unlisted Preview</span>
+    </div>
+    <div class="subtitle" id="pageSubtitle"></div>
+  </div>
+  <div class="tabs">
+    <button id="btnBlind">Blind Mode: OFF (B)</button>
+    <button id="btnLoop" class="active">Loop: ON (L)</button>
+    <button id="btnSeed" class="hidden"></button>
+  </div>
+</header>
+
+<div class="card">
+  <div class="section-title">
+    <span>1. Choose Input Clip</span>
+    <span id="clipMeta" class="badge"></span>
+  </div>
+  <div class="tabs" id="clipTabs"></div>
+  <div class="clip-desc" id="clipDesc"></div>
+</div>
+
+<div class="card">
+  <div class="section-title">
+    <span>2. Switch Model (Preserves Exact Playback Position)</span>
+  </div>
+  <div class="tabs" id="modelTabs"></div>
+  <div style="height: 12px"></div>
+  <div class="player-box">
+    <div class="row">
+      <div>
+        <div class="now-title" id="nowTitle">—</div>
+        <div class="now-desc" id="nowDesc"></div>
+      </div>
+      <div class="badges" id="nowBadges"></div>
+    </div>
+
+    <div class="monitor-bar">
+      <div class="seg" id="modeButtons"></div>
+    </div>
+
+    <audio id="audio" controls preload="auto"></audio>
+
+    <div class="hint" id="hotkeyHint"></div>
+  </div>
+</div>
+
+<details class="about hidden" id="aboutSection">
+  <summary>How this works &amp; listening guide</summary>
+  <div class="about-body" id="aboutBody"></div>
+</details>
+
+<script>
+const SHOWCASE = {"title": "mrt3-goose \u2014 Real-Time AI Jam-Band Accompaniment Demo", "subtitle": "Same isolated electric guitar input \u2192 real-time bass, drums, and keys generated by Magenta RealTime 3 (2.3B) with lightweight LoRA adapters. Switch models mid-phrase without losing your place.", "hidden": true, "audio_format": "mp3", "seeds": [42], "default_model_key": "c00_s100@0.50", "about_paragraphs": ["Every sample on this page was generated offline from the exact same isolated electric guitar input with the style channel masked \u2014 meaning all bass, drum, and keyboard tone, phrasing, and groove come strictly from the model reacting to the guitar.", "Try toggling Guitar Input Only (G) to hear what went into the model, then Band Only (A) to solo the AI rhythm section, and press B for Blind Mode to compare Stock MRT3 against the LoRA fine-tunes without seeing labels.", "Fine-tuned adapters (~14 MB each) merge cleanly back into mrt3_base.safetensors and export to 8-bit MLX (.mlxfn) for low-latency live jamming in Hello A2A on Apple Silicon."], "models": [{"key": "BASE", "label": "Stock MRT3 (Base)", "short_desc": "Unmodified 2.3B Magenta RealTime 3 baseline", "badges": [{"text": "Baseline", "tone": ""}]}, {"key": "old22_s600", "label": "2022 Depth LoRA", "short_desc": "19-track 2022 tour dataset \u00b7 depth_decoder r=32", "badges": [{"text": "19 tracks", "tone": ""}, {"text": "Depth r32", "tone": "accent"}]}, {"key": "sA_depth_best", "label": "Stage A Depth LoRA", "short_desc": "59-track 2022+2023 dataset \u00b7 frozen temporal decoder + depth_decoder r=32", "badges": [{"text": "59 tracks", "tone": "pass"}, {"text": "Depth Only", "tone": "accent"}]}, {"key": "c00_s100@0.50", "label": "Stage A Combo", "short_desc": "59-track Stage A depth LoRA + light temporal FFN adapter (0.50 strength)", "badges": [{"text": "59 tracks", "tone": "pass"}, {"text": "Depth + Temporal", "tone": "pass"}]}], "clips": [{"clip_id": "m_san_francisco_ca_02_rockdale__s001", "slug": "rockdale", "label": "Rockdale", "tag": "Held-Out", "description": "Funk-rock pocket from a held-out 2022 performance. Press A to solo the AI rhythm section or G to hear the raw electric guitar input.", "clip_type": "full_band", "role": "bass+drums+other", "duration_sec": 14.96, "guitar_src": "audio/rockdale__guitar.mp3", "modes": ["mix", "band", "guitar"], "tracks": {"42": {"BASE": {"mix": "audio/rockdale__base__s42__mix.mp3", "band": "audio/rockdale__base__s42__band.mp3"}, "old22_s600": {"mix": "audio/rockdale__old22_s600__s42__mix.mp3", "band": "audio/rockdale__old22_s600__s42__band.mp3"}, "sA_depth_best": {"mix": "audio/rockdale__sa_depth_best__s42__mix.mp3", "band": "audio/rockdale__sa_depth_best__s42__band.mp3"}, "c00_s100@0.50": {"mix": "audio/rockdale__c00_s100_0_50__s42__mix.mp3", "band": "audio/rockdale__c00_s100_0_50__s42__band.mp3"}}}}, {"clip_id": "ley_thornville_oh_05_creatures__s001", "slug": "creatures", "label": "Creatures", "tag": "Held-Out", "description": "Driving jam groove from a held-out 2022 performance \u2014 highlights drum tone, bass pocket, and keyboard comping differences.", "clip_type": "full_band", "role": "bass+drums+other", "duration_sec": 14.96, "guitar_src": "audio/creatures__guitar.mp3", "modes": ["mix", "band", "guitar"], "tracks": {"42": {"BASE": {"mix": "audio/creatures__base__s42__mix.mp3", "band": "audio/creatures__base__s42__band.mp3"}, "old22_s600": {"mix": "audio/creatures__old22_s600__s42__mix.mp3", "band": "audio/creatures__old22_s600__s42__band.mp3"}, "sA_depth_best": {"mix": "audio/creatures__sa_depth_best__s42__mix.mp3", "band": "audio/creatures__sa_depth_best__s42__band.mp3"}, "c00_s100@0.50": {"mix": "audio/creatures__c00_s100_0_50__s42__mix.mp3", "band": "audio/creatures__c00_s100_0_50__s42__band.mp3"}}}}, {"clip_id": "tagea__2023_06_21_04_elizabeth__s001", "slug": "elizabeth", "label": "Elizabeth", "tag": "Unseen Song", "description": "Strictly unseen song title and show date from 2023 \u2014 never seen during training.", "clip_type": "full_band", "role": "bass+drums+other", "duration_sec": 14.96, "guitar_src": "audio/elizabeth__guitar.mp3", "modes": ["mix", "band", "guitar"], "tracks": {"42": {"BASE": {"mix": "audio/elizabeth__base__s42__mix.mp3", "band": "audio/elizabeth__base__s42__band.mp3"}, "old22_s600": {"mix": "audio/elizabeth__old22_s600__s42__mix.mp3", "band": "audio/elizabeth__old22_s600__s42__band.mp3"}, "sA_depth_best": {"mix": "audio/elizabeth__sa_depth_best__s42__mix.mp3", "band": "audio/elizabeth__sa_depth_best__s42__band.mp3"}, "c00_s100@0.50": {"mix": "audio/elizabeth__c00_s100_0_50__s42__mix.mp3", "band": "audio/elizabeth__c00_s100_0_50__s42__band.mp3"}}}}, {"clip_id": "stagea__2023_06_27_06_jive_lee__s001", "slug": "jive_lee", "label": "Jive Lee", "tag": "Unseen Song", "description": "Strictly unseen song title and show date from 2023 \u2014 tests generalization to unfamiliar guitar phrasing and harmony.", "clip_type": "full_band", "role": "bass+drums+other", "duration_sec": 14.96, "guitar_src": "audio/jive_lee__guitar.mp3", "modes": ["mix", "band", "guitar"], "tracks": {"42": {"BASE": {"mix": "audio/jive_lee__base__s42__mix.mp3", "band": "audio/jive_lee__base__s42__band.mp3"}, "old22_s600": {"mix": "audio/jive_lee__old22_s600__s42__mix.mp3", "band": "audio/jive_lee__old22_s600__s42__band.mp3"}, "sA_depth_best": {"mix": "audio/jive_lee__sa_depth_best__s42__mix.mp3", "band": "audio/jive_lee__sa_depth_best__s42__band.mp3"}, "c00_s100@0.50": {"mix": "audio/jive_lee__c00_s100_0_50__s42__mix.mp3", "band": "audio/jive_lee__c00_s100_0_50__s42__band.mp3"}}}}, {"clip_id": "ROLE_drums__m_san_francisco_ca_02_rockdale__s001", "slug": "solo_drums", "label": "Solo Drums", "tag": "Role: drums", "description": "Role-conditioned solo drums reacting to the Rockdale guitar input \u2014 toggle Guitar Input (G) to compare against the lead guitar.", "clip_type": "role", "role": "drums", "duration_sec": 14.96, "guitar_src": "audio/rockdale__guitar.mp3", "modes": ["band", "guitar"], "tracks": {"42": {"BASE": {"band": "audio/solo_drums__base__band.mp3"}, "old22_s600": {"band": "audio/solo_drums__old22_s600__band.mp3"}, "sA_depth_best": {"band": "audio/solo_drums__sa_depth_best__band.mp3"}, "c00_s100@0.50": {"band": "audio/solo_drums__c00_s100_0_50__band.mp3"}}}}]};
+
+const MODE_LABELS = {
+  mix: "Mix: Guitar + Band (M)",
+  band: "Band Only — AI Output (A)",
+  guitar: "Guitar Input Only (G)"
+};
+
+const defaultModelIdx = Math.max(
+  0,
+  SHOWCASE.models.findIndex(m => m.key === SHOWCASE.default_model_key)
+);
+
+let state = {
+  clipIdx: 0,
+  modelIdx: defaultModelIdx,
+  mode: "mix",
+  seedIdx: 0,
+  loop: true,
+  blind: false,
+  blindOrder: SHOWCASE.models.map((_, i) => i)
+};
+
+const prefetchedUrls = new Set();
+
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function letterFor(pos) {
+  return String.fromCharCode(65 + pos);
+}
+
+function currentClip() {
+  return SHOWCASE.clips[state.clipIdx];
+}
+
+function currentModel() {
+  return SHOWCASE.models[state.modelIdx];
+}
+
+function currentSeedKey() {
+  const clip = currentClip();
+  const desired = String(SHOWCASE.seeds[state.seedIdx] ?? SHOWCASE.seeds[0]);
+  if (clip.tracks[desired]) return desired;
+  return Object.keys(clip.tracks)[0];
+}
+
+function ensureValidMode() {
+  const clip = currentClip();
+  if (!clip.modes.includes(state.mode)) {
+    state.mode = clip.modes[0];
+  }
+}
+
+function resolveAudioUrl() {
+  const clip = currentClip();
+  ensureValidMode();
+  if (state.mode === "guitar") {
+    return clip.guitar_src || "";
+  }
+  const seedKey = currentSeedKey();
+  const model = currentModel();
+  const modelEntry = (clip.tracks[seedKey] || {})[model.key] || {};
+  return modelEntry[state.mode] || modelEntry.band || modelEntry.mix || "";
+}
+
+function warmCacheForCurrentClip() {
+  if (window.location.protocol === "file:") return;
+  const clip = currentClip();
+  const seedKey = currentSeedKey();
+  const urls = [];
+  if (clip.guitar_src) urls.push(clip.guitar_src);
+  const seedTracks = clip.tracks[seedKey] || {};
+  Object.values(seedTracks).forEach(entry => {
+    if (entry.mix) urls.push(entry.mix);
+    if (entry.band) urls.push(entry.band);
+  });
+  urls.forEach(u => {
+    if (!u || prefetchedUrls.has(u)) return;
+    prefetchedUrls.add(u);
+    fetch(u).catch(() => {});
+  });
+}
+
+function renderStaticChrome() {
+  document.getElementById("pageTitle").textContent = SHOWCASE.title;
+  document.getElementById("pageSubtitle").textContent = SHOWCASE.subtitle;
+  if (SHOWCASE.hidden) {
+    document.getElementById("draftPill").classList.remove("hidden");
+  }
+  const nModels = SHOWCASE.models.length;
+  const seedHint = SHOWCASE.seeds.length > 1 ? '<span><kbd>S</kbd> Toggle Seed</span>' : '';
+  document.getElementById("hotkeyHint").innerHTML =
+    `<span><kbd>Space</kbd> Play / Pause</span>` +
+    `<span><kbd>1</kbd>–<kbd>${nModels}</kbd> Switch Model</span>` +
+    `<span><kbd>M</kbd> Mix</span>` +
+    `<span><kbd>A</kbd> Band Only</span>` +
+    `<span><kbd>G</kbd> Guitar Input</span>` +
+    `<span><kbd>L</kbd> Loop</span>` +
+    `${seedHint}` +
+    `<span><kbd>B</kbd> Blind A/B</span>` +
+    `<span><kbd>J</kbd>/<kbd>K</kbd> Next/Prev Clip</span>`;
+
+  if (SHOWCASE.about_paragraphs && SHOWCASE.about_paragraphs.length > 0) {
+    const body = document.getElementById("aboutBody");
+    body.innerHTML = "";
+    SHOWCASE.about_paragraphs.forEach(text => {
+      const p = document.createElement("p");
+      p.textContent = text;
+      body.appendChild(p);
+    });
+    document.getElementById("aboutSection").classList.remove("hidden");
+  }
+}
+
+function renderControls() {
+  const clip = currentClip();
+  ensureValidMode();
+
+  const clipTabs = document.getElementById("clipTabs");
+  clipTabs.innerHTML = "";
+  SHOWCASE.clips.forEach((c, i) => {
+    const b = document.createElement("button");
+    b.textContent = c.label;
+    if (c.tag) {
+      const tag = document.createElement("span");
+      tag.className = "clip-tag";
+      tag.textContent = c.tag;
+      b.appendChild(tag);
+    }
+    if (i === state.clipIdx) b.classList.add("active");
+    b.onclick = () => {
+      state.clipIdx = i;
+      renderControls();
+      loadTrack(false);
+    };
+    clipTabs.appendChild(b);
+  });
+
+  document.getElementById("clipMeta").textContent =
+    `${clip.role} · ${Number(clip.duration_sec).toFixed(1)}s`;
+  document.getElementById("clipDesc").textContent = clip.description || "";
+
+  const modelTabs = document.getElementById("modelTabs");
+  modelTabs.innerHTML = "";
+  const indices = state.blind ? state.blindOrder : SHOWCASE.models.map((_, i) => i);
+  indices.forEach((mIdx, pos) => {
+    const m = SHOWCASE.models[mIdx];
+    const b = document.createElement("button");
+    b.textContent = state.blind
+      ? `${pos + 1}. Candidate ${letterFor(pos)}`
+      : `${pos + 1}. ${m.label}`;
+    if (mIdx === state.modelIdx) b.classList.add("active");
+    b.onclick = () => {
+      state.modelIdx = mIdx;
+      renderControls();
+      loadTrack(true);
+    };
+    modelTabs.appendChild(b);
+  });
+
+  const modeButtons = document.getElementById("modeButtons");
+  modeButtons.innerHTML = "";
+  clip.modes.forEach(mode => {
+    const b = document.createElement("button");
+    b.className = "small" + (state.mode === mode ? " active" : "");
+    b.textContent = MODE_LABELS[mode] || mode;
+    b.onclick = () => {
+      state.mode = mode;
+      renderControls();
+      loadTrack(true);
+    };
+    modeButtons.appendChild(b);
+  });
+
+  const btnBlind = document.getElementById("btnBlind");
+  btnBlind.textContent = state.blind
+    ? "Blind Mode: ON — Reveal (B)"
+    : "Blind Mode: OFF (B)";
+  btnBlind.className = state.blind ? "blind-on" : "";
+
+  const btnLoop = document.getElementById("btnLoop");
+  btnLoop.textContent = `Loop: ${state.loop ? "ON" : "OFF"} (L)`;
+  btnLoop.className = state.loop ? "active" : "";
+
+  const btnSeed = document.getElementById("btnSeed");
+  if (SHOWCASE.seeds.length > 1 && Object.keys(clip.tracks).length > 1) {
+    btnSeed.classList.remove("hidden");
+    btnSeed.textContent = `Seed: ${currentSeedKey()} (S)`;
+  } else {
+    btnSeed.classList.add("hidden");
+  }
+}
+
+function loadTrack(preserveTime) {
+  const audio = document.getElementById("audio");
+  audio.loop = state.loop;
+  const wasPlaying = !audio.paused && !audio.ended;
+  const prevTime = preserveTime ? audio.currentTime : 0;
+
+  const clip = currentClip();
+  const model = currentModel();
+  const pos = state.blindOrder.indexOf(state.modelIdx);
+  const displayName = state.mode === "guitar"
+    ? "Isolated Guitar Input (Fed to All Models)"
+    : (state.blind ? `Candidate ${letterFor(pos)}` : model.label);
+
+  const modeShort =
+    state.mode === "mix" ? "Guitar + Band"
+    : state.mode === "band" ? "Band Only"
+    : "Guitar Input";
+  const seedSuffix = (SHOWCASE.seeds.length > 1 && Object.keys(clip.tracks).length > 1 && state.mode !== "guitar")
+    ? ` · seed ${currentSeedKey()}`
+    : "";
+
+  document.getElementById("nowTitle").textContent = `${clip.label} — ${displayName}`;
+  document.getElementById("nowDesc").textContent =
+    state.mode === "guitar"
+      ? "Dry isolated electric guitar input only — switch back to Mix or Band Only to hear the AI rhythm section."
+      : (state.blind
+          ? `${modeShort}${seedSuffix} · Blind mode active (press B to reveal)`
+          : `${modeShort}${seedSuffix}${model.short_desc ? " · " + model.short_desc : ""}`);
+
+  const badgesEl = document.getElementById("nowBadges");
+  badgesEl.innerHTML = "";
+  if (!state.blind && state.mode !== "guitar" && model.badges) {
+    model.badges.forEach(b => {
+      const s = document.createElement("span");
+      s.className = `badge ${b.tone || ""}`.trim();
+      s.textContent = b.text;
+      badgesEl.appendChild(s);
+    });
+  }
+
+  const nextUrl = resolveAudioUrl();
+  if (audio.getAttribute("data-src") !== nextUrl) {
+    audio.setAttribute("data-src", nextUrl);
+    audio.src = nextUrl;
+    audio.load();
+    audio.onloadedmetadata = () => {
+      if (preserveTime && prevTime > 0 && prevTime < (audio.duration || Infinity) - 0.1) {
+        audio.currentTime = prevTime;
+      }
+      if (wasPlaying) {
+        audio.play().catch(() => {});
+      }
+    };
+  }
+  warmCacheForCurrentClip();
+}
+
+document.getElementById("btnBlind").onclick = () => {
+  state.blind = !state.blind;
+  if (state.blind) {
+    state.blindOrder = shuffle(SHOWCASE.models.map((_, i) => i));
+  }
+  renderControls();
+  loadTrack(true);
+};
+
+document.getElementById("btnLoop").onclick = () => {
+  state.loop = !state.loop;
+  document.getElementById("audio").loop = state.loop;
+  renderControls();
+};
+
+document.getElementById("btnSeed").onclick = () => {
+  if (SHOWCASE.seeds.length <= 1) return;
+  state.seedIdx = (state.seedIdx + 1) % SHOWCASE.seeds.length;
+  renderControls();
+  loadTrack(false);
+};
+
+document.addEventListener("keydown", ev => {
+  if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA")) return;
+  const audio = document.getElementById("audio");
+  const clip = currentClip();
+  if (ev.code === "Space") {
+    ev.preventDefault();
+    audio.paused ? audio.play().catch(() => {}) : audio.pause();
+  } else if (ev.code === "KeyB") {
+    document.getElementById("btnBlind").click();
+  } else if (ev.code === "KeyL") {
+    document.getElementById("btnLoop").click();
+  } else if (ev.code === "KeyS" && SHOWCASE.seeds.length > 1) {
+    document.getElementById("btnSeed").click();
+  } else if (ev.code === "KeyM" && clip.modes.includes("mix")) {
+    state.mode = "mix"; renderControls(); loadTrack(true);
+  } else if (ev.code === "KeyA" && clip.modes.includes("band")) {
+    state.mode = "band"; renderControls(); loadTrack(true);
+  } else if (ev.code === "KeyG" && clip.modes.includes("guitar")) {
+    state.mode = "guitar"; renderControls(); loadTrack(true);
+  } else if (ev.code === "KeyJ") {
+    state.clipIdx = (state.clipIdx + 1) % SHOWCASE.clips.length;
+    renderControls(); loadTrack(false);
+  } else if (ev.code === "KeyK") {
+    state.clipIdx = (state.clipIdx - 1 + SHOWCASE.clips.length) % SHOWCASE.clips.length;
+    renderControls(); loadTrack(false);
+  } else if (ev.key >= "1" && ev.key <= "9") {
+    const pos = parseInt(ev.key, 10) - 1;
+    const indices = state.blind ? state.blindOrder : SHOWCASE.models.map((_, i) => i);
+    if (pos < indices.length) {
+      state.modelIdx = indices[pos];
+      renderControls();
+      loadTrack(true);
+    }
+  }
+});
+
+renderStaticChrome();
+renderControls();
+loadTrack(false);
+</script>
+</body>
+</html>

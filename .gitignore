@@ -11,6 +11,7 @@ audit/
 *.flac
 *.wav
 *.mp3
+!docs/demo/audio/*.mp3
 *.m4a
 *.ogg
 *.aiff
