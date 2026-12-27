@@ -53,11 +53,29 @@ def test_following_lock_separates_locked_from_unrelated_accompaniment() -> None:
     lock_good = score_following_lock(guitars, {"clip_a__s42": a_locked, "clip_b__s42": b_locked})
     lock_swapped = score_following_lock(guitars, {"clip_a__s42": b_locked, "clip_b__s42": a_locked})
 
-    assert lock_good.chroma_lock > 0.5
     assert lock_good.onset_lock > 0.3
+    assert lock_good.onset_positive_rate == 1.0
+    assert lock_good.onset_wins == 2
+    assert lock_good.chroma_lock > 0.5
     assert lock_good.dynamics_lock > 0.5
-    assert lock_good.composite_lock > 0.45
-    assert lock_swapped.composite_lock < 0.0
+    assert lock_good.clip_length_reliable is False  # 12s < 30s reliability floor
+    assert lock_swapped.onset_lock < 0.0
+    assert lock_swapped.onset_wins == 0
+
+    # Verify known 7-frame look-ahead offset is compensated cleanly while keeping max_lag=5 tight
+    shift = 7 * 1920
+    a_lead7 = np.concatenate([a_locked[shift:], np.zeros((shift, 2), dtype=np.float32)], axis=0)
+    b_lead7 = np.concatenate([b_locked[shift:], np.zeros((shift, 2), dtype=np.float32)], axis=0)
+    lock_comp = score_following_lock(
+        guitars,
+        {"clip_a__s42": a_lead7, "clip_b__s42": b_lead7},
+        accomp_delay_frames=7,
+        max_lag_frames=5,
+    )
+    assert lock_comp.onset_lock > 0.3
+    assert lock_comp.chroma_lock > 0.5
+    assert lock_comp.accomp_delay_frames == 7
+    assert lock_comp.max_lag_frames == 5
 
 
 def test_switch_response_measures_fast_transition_and_flags_stubborn_drone() -> None:

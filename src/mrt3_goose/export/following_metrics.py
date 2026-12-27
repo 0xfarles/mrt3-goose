@@ -1,16 +1,22 @@
 """Offline free-running guitar-following metrics for Gate 4 evaluation (FOLLOWING_PLAN.md Step 2).
 
-Measures how tightly generated accompaniment locks onto the input guitar across three
-independent musical axes—without requiring GPU codecs:
-1. **Chroma lock (harmony):** 12-bin pitch-class cosine similarity over jointly active frames.
-2. **Onset lock (rhythm/timing):** Normalized cross-correlation of positive log-spectral flux
-   within a small micro-timing window (±200 ms).
-3. **Dynamics lock (loudness):** Pearson correlation of smoothed frame-level RMS dBFS curves.
-
-Each axis is reported as `lock = self_sim - mean_other_sim` (similarity to its own driving
-guitar minus similarity to unrelated guitars from other clips), alongside the real Goose
-band ceiling on the exact same clips. Also includes a **Switch Test** that splices guitar A
-into guitar B at `switch_sec` and measures reaction latency and post-switch lock gain.
+Measures how tightly generated accompaniment locks onto the driving guitar using **onset
+lock** as the primary validated metric (with `chroma` and `dynamics` recorded strictly as
+secondary diagnostics):
+- **Onset lock (primary — rhythm/pocket):** Normalized cross-correlation of positive
+  log-spectral flux within a tight micro-timing window (`±5` frames = `±200 ms`, never
+  widened to `±12` where steady beats false-match at wrong subdivisions), after shifting
+  accompaniment by the known look-ahead offset (`accomp_delay_frames`: `7` for offline MRT3
+  renders, `8` for look-ahead-shifted shard references, `0` for aligned raw stems).
+  Empirical check on 43 real Stage A tracks at 45 s: `89%` win rate vs random tracks and
+  `87%` even against a different section of the exact same performance.
+- **Chroma lock (secondary diagnostic — key/harmony):** 12-bin pitch-class cosine similarity
+  over jointly active frames (primarily useful for key-change / switch tests).
+- **Dynamics lock (secondary diagnostic — loudness):** Pearson correlation of smoothed RMS
+  dBFS envelopes (recorded for completeness; NOT averaged into the headline score because
+  live jam-band dynamics often trade space inversely with lead guitar).
+- **Switch Test:** Splices guitar A into guitar B at `switch_sec` and measures reaction
+  latency and harmonic shift.
 """
 
 from __future__ import annotations
@@ -25,50 +31,55 @@ from mrt3_goose.audio import TARGET_CHANNELS, TARGET_SAMPLE_RATE
 
 FRAME_HOP_SAMPLES: int = 1920  # 25 Hz (40 ms/frame), matching MRT3 SpectroStream framing
 STFT_N_FFT: int = 4096
+MIN_RELIABLE_CLIP_SEC: float = 30.0
 
 
 @dataclass(frozen=True)
 class PairFollowingSim:
     """Raw similarity between one guitar clip and one accompaniment clip."""
 
-    chroma: float
     onset: float
+    chroma: float
     dynamics: float
-
-    def mean(self) -> float:
-        return (self.chroma + self.onset + self.dynamics) / 3.0
 
 
 @dataclass(frozen=True)
 class FollowingLockSummary:
-    """Aggregate following lock (`self - unrelated_other`) across a set of clips."""
+    """Aggregate following lock (`self - unrelated_other`) with `onset_lock` as primary metric."""
 
     num_clips: int
-    chroma_self: float
-    chroma_other: float
-    chroma_lock: float
+    min_clip_sec: float
+    clip_length_reliable: bool
+    accomp_delay_frames: int
+    max_lag_frames: int
     onset_self: float
     onset_other: float
     onset_lock: float
+    onset_positive_rate: float
+    onset_wins: int
+    chroma_self: float
+    chroma_other: float
+    chroma_lock: float
     dynamics_self: float
     dynamics_other: float
     dynamics_lock: float
-    composite_lock: float
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
     def summary_str(self) -> str:
+        short_tag = "" if self.clip_length_reliable else f" [SHORT:{self.min_clip_sec:.0f}s<30s]"
         return (
-            f"lock={self.composite_lock:+.4f} "
-            f"(chroma={self.chroma_lock:+.4f} onset={self.onset_lock:+.4f} "
-            f"dyn={self.dynamics_lock:+.4f})"
+            f"onset_lock={self.onset_lock:+.4f} "
+            f"(pos={100.0 * self.onset_positive_rate:4.0f}% {self.onset_wins}/{self.num_clips}, "
+            f"d={self.accomp_delay_frames}f lag=±{self.max_lag_frames}) "
+            f"[diag: chroma={self.chroma_lock:+.4f} dyn={self.dynamics_lock:+.4f}]{short_tag}"
         )
 
 
 @dataclass(frozen=True)
 class SwitchTestResult:
-    """Reaction timing and harmonic/dynamic shift when guitar switches from A to B."""
+    """Reaction timing and harmonic shift when guitar switches from A to B."""
 
     pair_id: str
     switch_sec: float
@@ -114,7 +125,7 @@ def _extract_25hz_features(
     mag = np.abs(z).astype(np.float64)  # (F, T)
     n_t = int(mag.shape[1])
 
-    # 1. Frame-level smoothed RMS dBFS for dynamics envelope
+    # 1. Frame-level smoothed RMS dBFS (secondary diagnostic)
     rms_db = np.empty((n_t,), dtype=np.float64)
     for t_i in range(n_t):
         s0 = t_i * FRAME_HOP_SAMPLES
@@ -179,31 +190,56 @@ def _max_lag_corr(a: np.ndarray, b: np.ndarray, max_lag: int) -> float:
     return float(best)
 
 
+def _align_feature_pair(
+    gf: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    af: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    *,
+    accomp_delay_frames: int,
+    skip_start_frames: int,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+]:
+    """Shift `accomp` right by `accomp_delay_frames` (compensating look-ahead lead) & trim."""
+    g_chr, g_ons, g_dyn, g_act = gf
+    a_chr, a_ons, a_dyn, a_act = af
+    d = max(0, int(accomp_delay_frames))
+    # When accomp leads guitar by d frames, guitar[d + t] aligns with accomp[t]
+    g_chr, g_ons, g_dyn, g_act = g_chr[d:], g_ons[d:], g_dyn[d:], g_act[d:]
+    n = min(g_chr.shape[0], a_chr.shape[0])
+    s0 = min(skip_start_frames, max(0, n - 10))
+    return (
+        (g_chr[s0:n], g_ons[s0:n], g_dyn[s0:n], g_act[s0:n]),
+        (a_chr[s0:n], a_ons[s0:n], a_dyn[s0:n], a_act[s0:n]),
+    )
+
+
 def score_guitar_accomp_pair(
     guitar_48k: np.ndarray,
     accomp_48k: np.ndarray,
     *,
     sample_rate: int = TARGET_SAMPLE_RATE,
+    accomp_delay_frames: int = 0,
     max_lag_frames: int = 5,
     skip_start_frames: int = 12,
 ) -> PairFollowingSim:
-    """Compute harmony (chroma), timing (onset), and dynamics similarity for one pair."""
-    g_chr, g_ons, g_dyn, g_act = _extract_25hz_features(guitar_48k, sample_rate=sample_rate)
-    a_chr, a_ons, a_dyn, a_act = _extract_25hz_features(accomp_48k, sample_rate=sample_rate)
-    n = min(g_chr.shape[0], a_chr.shape[0])
-    s0 = min(skip_start_frames, max(0, n - 10))
-    g_chr, a_chr = g_chr[s0:n], a_chr[s0:n]
-    g_ons, a_ons = g_ons[s0:n], a_ons[s0:n]
-    g_dyn, a_dyn = g_dyn[s0:n], a_dyn[s0:n]
-    both_act = g_act[s0:n] & a_act[s0:n]
-
+    """Compute onset (primary), chroma, and dynamics similarity for one aligned pair."""
+    gf = _extract_25hz_features(guitar_48k, sample_rate=sample_rate)
+    af = _extract_25hz_features(accomp_48k, sample_rate=sample_rate)
+    (g_chr, g_ons, g_dyn, g_act), (a_chr, a_ons, a_dyn, a_act) = _align_feature_pair(
+        gf,
+        af,
+        accomp_delay_frames=accomp_delay_frames,
+        skip_start_frames=skip_start_frames,
+    )
+    both_act = g_act & a_act
     if np.any(both_act):
         chroma_sim = float(np.mean(np.sum(g_chr[both_act] * a_chr[both_act], axis=1)))
     else:
         chroma_sim = 0.0
     onset_sim = _max_lag_corr(g_ons, a_ons, max_lag=max_lag_frames)
     dynamics_sim = _max_lag_corr(g_dyn, a_dyn, max_lag=max_lag_frames)
-    return PairFollowingSim(chroma=chroma_sim, onset=onset_sim, dynamics=dynamics_sim)
+    return PairFollowingSim(onset=onset_sim, chroma=chroma_sim, dynamics=dynamics_sim)
 
 
 def _base_clip_id(key: str) -> str:
@@ -215,18 +251,19 @@ def score_following_lock(
     accomp_by_clip: Mapping[str, np.ndarray],
     *,
     sample_rate: int = TARGET_SAMPLE_RATE,
+    accomp_delay_frames: int = 0,
     max_lag_frames: int = 5,
+    skip_start_frames: int = 12,
 ) -> FollowingLockSummary:
-    """Score `self_sim - mean_unrelated_guitar_sim` across chroma, onset, and dynamics.
+    """Score `self_sim - mean_unrelated_guitar_sim` with `onset_lock` as the primary metric.
 
-    Accepts seeded keys like `clip_id__s42` in `accomp_by_clip` mapped back to `clip_id` in
-    `guitar_by_clip` (or identical keys in both). Cross-clip controls strictly skip same-clip
-    seeds so unrelated comparisons truly test a different guitar performance.
+    Compensates known look-ahead offset via `accomp_delay_frames` (`7` for offline MRT3 renders,
+    `8` for look-ahead-shifted shard references, `0` for aligned raw stems) while keeping
+    `max_lag_frames=5` tight (`±200 ms`) to avoid wrong-subdivision beat matches.
     """
     keys = sorted(accomp_by_clip.keys())
     assert keys, "accomp_by_clip cannot be empty."
 
-    # Pre-extract 25 Hz features once per unique guitar & accomp clip
     g_feats = {
         gk: _extract_25hz_features(gw, sample_rate=sample_rate)
         for gk, gw in guitar_by_clip.items()
@@ -235,62 +272,73 @@ def score_following_lock(
         ak: _extract_25hz_features(aw, sample_rate=sample_rate)
         for ak, aw in accomp_by_clip.items()
     }
+    min_samples = min(
+        min(int(gw.shape[0]) for gw in guitar_by_clip.values()),
+        min(int(aw.shape[0]) for aw in accomp_by_clip.values()),
+    )
+    min_clip_sec = min_samples / float(sample_rate)
 
     def _sim_from_feats(gf, af) -> PairFollowingSim:
-        g_chr, g_ons, g_dyn, g_act = gf
-        a_chr, a_ons, a_dyn, a_act = af
-        n = min(g_chr.shape[0], a_chr.shape[0])
-        s0 = min(12, max(0, n - 10))
-        both = g_act[s0:n] & a_act[s0:n]
-        c_sim = (
-            float(np.mean(np.sum(g_chr[s0:n][both] * a_chr[s0:n][both], axis=1)))
-            if np.any(both)
-            else 0.0
+        (g_chr, g_ons, g_dyn, g_act), (a_chr, a_ons, a_dyn, a_act) = _align_feature_pair(
+            gf,
+            af,
+            accomp_delay_frames=accomp_delay_frames,
+            skip_start_frames=skip_start_frames,
         )
-        o_sim = _max_lag_corr(g_ons[s0:n], a_ons[s0:n], max_lag=max_lag_frames)
-        d_sim = _max_lag_corr(g_dyn[s0:n], a_dyn[s0:n], max_lag=max_lag_frames)
-        return PairFollowingSim(chroma=c_sim, onset=o_sim, dynamics=d_sim)
+        both = g_act & a_act
+        c_sim = float(np.mean(np.sum(g_chr[both] * a_chr[both], axis=1))) if np.any(both) else 0.0
+        o_sim = _max_lag_corr(g_ons, a_ons, max_lag=max_lag_frames)
+        d_sim = _max_lag_corr(g_dyn, a_dyn, max_lag=max_lag_frames)
+        return PairFollowingSim(onset=o_sim, chroma=c_sim, dynamics=d_sim)
 
     g_keys = sorted(g_feats.keys())
-    self_c, self_o, self_d = [], [], []
-    other_c, other_o, other_d = [], [], []
+    self_o, other_o, onset_wins = [], [], 0
+    self_c, other_c = [], []
+    self_d, other_d = [], []
 
     for ak in keys:
         gk_self = ak if ak in g_feats else _base_clip_id(ak)
         if gk_self not in g_feats:
             raise KeyError(f"Could not find driving guitar for '{ak}' in {g_keys}.")
         sim_self = _sim_from_feats(g_feats[gk_self], a_feats[ak])
-        self_c.append(sim_self.chroma)
         self_o.append(sim_self.onset)
+        self_c.append(sim_self.chroma)
         self_d.append(sim_self.dynamics)
 
         unrelated = [gk for gk in g_keys if _base_clip_id(gk) != _base_clip_id(gk_self)]
         if unrelated:
             sims = [_sim_from_feats(g_feats[gk], a_feats[ak]) for gk in unrelated]
-            other_c.append(float(np.mean([s.chroma for s in sims])))
-            other_o.append(float(np.mean([s.onset for s in sims])))
-            other_d.append(float(np.mean([s.dynamics for s in sims])))
+            o_oth = float(np.mean([s.onset for s in sims]))
+            c_oth = float(np.mean([s.chroma for s in sims]))
+            d_oth = float(np.mean([s.dynamics for s in sims]))
         else:
-            other_c.append(0.0)
-            other_o.append(0.0)
-            other_d.append(0.0)
+            o_oth = c_oth = d_oth = 0.0
+        other_o.append(o_oth)
+        other_c.append(c_oth)
+        other_d.append(d_oth)
+        if sim_self.onset > o_oth:
+            onset_wins += 1
 
-    mc_s, mc_o = float(np.mean(self_c)), float(np.mean(other_c))
     mo_s, mo_o = float(np.mean(self_o)), float(np.mean(other_o))
+    mc_s, mc_o = float(np.mean(self_c)), float(np.mean(other_c))
     md_s, md_o = float(np.mean(self_d)), float(np.mean(other_d))
-    lc, lo, ld = mc_s - mc_o, mo_s - mo_o, md_s - md_o
     return FollowingLockSummary(
         num_clips=len(keys),
-        chroma_self=round(mc_s, 4),
-        chroma_other=round(mc_o, 4),
-        chroma_lock=round(lc, 4),
+        min_clip_sec=round(min_clip_sec, 1),
+        clip_length_reliable=bool(min_clip_sec >= MIN_RELIABLE_CLIP_SEC),
+        accomp_delay_frames=int(accomp_delay_frames),
+        max_lag_frames=int(max_lag_frames),
         onset_self=round(mo_s, 4),
         onset_other=round(mo_o, 4),
-        onset_lock=round(lo, 4),
+        onset_lock=round(mo_s - mo_o, 4),
+        onset_positive_rate=round(onset_wins / max(1, len(keys)), 4),
+        onset_wins=onset_wins,
+        chroma_self=round(mc_s, 4),
+        chroma_other=round(mc_o, 4),
+        chroma_lock=round(mc_s - mc_o, 4),
         dynamics_self=round(md_s, 4),
         dynamics_other=round(md_o, 4),
-        dynamics_lock=round(ld, 4),
-        composite_lock=round((lc + lo + ld) / 3.0, 4),
+        dynamics_lock=round(md_s - md_o, 4),
     )
 
 
@@ -301,32 +349,29 @@ def score_switch_response(
     accomp_48k: np.ndarray,
     *,
     switch_sec: float = 10.0,
+    accomp_delay_frames: int = 0,
     sample_rate: int = TARGET_SAMPLE_RATE,
     window_frames: int = 50,
     sustain_frames: int = 25,
 ) -> SwitchTestResult:
-    """Measure how quickly and decisively accompaniment switches from guitar A to guitar B.
-
-    `guitar_a_48k` and `guitar_b_48k` are reference templates (each >= `switch_sec` long),
-    and `accomp_48k` is the model's free-running output driven by `guitar_a[:switch_sec]`
-    concatenated with `guitar_b[:post_sec]`. Uses frame-wise chroma similarity against the
-    time-averaged chroma profile of A vs B so reaction latency is well-defined even when
-    B starts at `t = switch_sec`.
-    """
+    """Measure how quickly and decisively accompaniment switches from guitar A to guitar B."""
     ga_chr, _, _, ga_act = _extract_25hz_features(guitar_a_48k, sample_rate=sample_rate)
     gb_chr, _, _, gb_act = _extract_25hz_features(guitar_b_48k, sample_rate=sample_rate)
     ac_chr, _, _, _ = _extract_25hz_features(accomp_48k, sample_rate=sample_rate)
+    if accomp_delay_frames > 0:
+        # Pad front of accomp timeline by delay so frame indices align with guitar switch_sec
+        pad = np.zeros((int(accomp_delay_frames), 12), dtype=np.float64)
+        ac_chr = np.concatenate([pad, ac_chr], axis=0)[: ac_chr.shape[0]]
 
     prof_a = np.mean(ga_chr[ga_act], axis=0) if np.any(ga_act) else np.mean(ga_chr, axis=0)
     prof_b = np.mean(gb_chr[gb_act], axis=0) if np.any(gb_act) else np.mean(gb_chr, axis=0)
     prof_a = prof_a / max(float(np.linalg.norm(prof_a)), 1e-12)
     prof_b = prof_b / max(float(np.linalg.norm(prof_b)), 1e-12)
 
-    sim_a = ac_chr @ prof_a  # (T,)
-    sim_b = ac_chr @ prof_b  # (T,)
-    diff_b_minus_a = sim_b - sim_a  # negative when matching A, positive when matching B
+    sim_a = ac_chr @ prof_a
+    sim_b = ac_chr @ prof_b
+    diff_b_minus_a = sim_b - sim_a
 
-    # Smooth with causal moving average so reaction latency isn't tripped by a single transient
     w = max(1, min(window_frames, diff_b_minus_a.size))
     csum = np.cumsum(np.insert(diff_b_minus_a, 0, 0.0))
     smoothed = np.empty_like(diff_b_minus_a)
@@ -344,7 +389,6 @@ def score_switch_response(
         float(np.mean(diff_b_minus_a[post_lo:])) if post_lo < diff_b_minus_a.size else 0.0
     )
 
-    # Find first post-switch frame where smoothed(B - A) > 0 continuously for `sustain_frames`
     reaction_sec: float | None = None
     run = 0
     for t_i in range(sw_frame, smoothed.size):

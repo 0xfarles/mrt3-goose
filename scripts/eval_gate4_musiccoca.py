@@ -589,28 +589,42 @@ def main() -> int:
                     guitar_wav[b_cid][: sw_frames * 1920],
                     wav,
                     switch_sec=10.0,
+                    accomp_delay_frames=int(args.accomp_delay_frames),
                 )
                 switch_by_model[label].append(sw_res.to_dict())
 
-    # Free-running Following Lock across all G2 renders + REAL_GOOSE ceiling (zero extra GPU passes)
+    # Free-running Following Lock (onset primary, tight ±5 lag, compensated look-ahead delay)
     following_lock: dict[str, dict[str, object]] = {}
     if len(guitar_wav) >= 2:
-        ref_lock = score_following_lock(guitar_wav, ref_accomp)
+        # ref_accomp comes from sh.role_tokens[8 : 8 + n_use], leading guitar_wav by 8 frames
+        ref_lock = score_following_lock(
+            guitar_wav, ref_accomp, accomp_delay_frames=8, max_lag_frames=5
+        )
         following_lock["REAL_GOOSE"] = ref_lock.to_dict()
         print(
-            "\n=== FOLLOWING LOCK (self - unrelated guitar, REAL_GOOSE ceiling) ===",
+            "\n=== FOLLOWING LOCK (onset primary, tight ±5 lag, delay-compensated) ===",
             flush=True,
         )
         print(f"  {'REAL_GOOSE':18s} | {ref_lock.summary_str()}", flush=True)
         for label, _, _ in candidates:
-            m_lock = score_following_lock(guitar_wav, g2_by_model[label])
+            m_lock = score_following_lock(
+                guitar_wav,
+                g2_by_model[label],
+                accomp_delay_frames=int(args.accomp_delay_frames),
+                max_lag_frames=5,
+            )
             following_lock[label] = m_lock.to_dict()
             print(f"  {label:18s} | {m_lock.summary_str()}", flush=True)
 
     study_following_lock: dict[str, dict[str, object]] = {}
     if len(raw_study_guitar_wav) >= 2:
         for label, _, _ in candidates:
-            s_lock = score_following_lock(raw_study_guitar_wav, study_by_model[label])
+            s_lock = score_following_lock(
+                raw_study_guitar_wav,
+                study_by_model[label],
+                accomp_delay_frames=int(args.accomp_delay_frames),
+                max_lag_frames=5,
+            )
             study_following_lock[label] = s_lock.to_dict()
 
     report: dict[str, object] = {

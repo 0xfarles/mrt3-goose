@@ -2,7 +2,7 @@
 
 **LoRA fine-tuning pipeline for [Magenta RealTime 3 (MRT3)](https://github.com/magenta/magenta-realtime) to jam live with a real-time AI Goose rhythm section on Apple Silicon.**
 
-`mrt3-goose` takes raw, lossless live soundboard recordings (FLAC), cleanly isolates electric guitar from bass, drums, keys/synths, and vocals, filters out bleed and stage chatter, pre-tokenizes everything into 25 Hz codec shards, fine-tunes a lightweight **~44 MB LoRA adapter** on MRT3's 2.3B-parameter Audio-to-Audio (A2A) temporal decoder, and merges + exports a quantized **MLX (`.mlxfn`)** model that drops straight into **Hello A2A** for low-latency live jamming on a Mac.
+`mrt3-goose` takes raw, lossless live soundboard recordings (FLAC), cleanly isolates electric guitar from bass, drums, keys/synths, and vocals, filters out bleed and stage chatter, pre-tokenizes everything into 25 Hz codec shards, fine-tunes lightweight **~14 MB sequential LoRA adapters** (`depth_decoder` + optional light `temporal_ffn`) on MRT3's 2.3B-parameter Audio-to-Audio (A2A) model, and merges + exports a quantized **MLX (`.mlxfn`)** model that drops straight into **Hello A2A** for low-latency live jamming on a Mac.
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **Live jam-band accompaniment on your Mac:** Plug your electric guitar into Hello A2A and play with a responsive AI rhythm section (`bass`, `drums`, `other`/keys, or any subset of the three) that reacts to your phrasing, chord changes, tension/release builds, and tempo feel in real time.
 - **Role-flexible practice & songwriting:** Solo just `drums` to lock in pocket, `bass+drums` to comp chords, or `bass+drums+other` for a full-band Type II jam—while keeping Hello A2A's live `style`, `input_audio`, and `role` guidance knobs responsive.
-- **Swappable era/band adapters:** Each trained LoRA is only ~44 MB (rank 16) to ~88 MB (rank 32), so you can maintain separate adapters for different tours/eras—or adapt the exact same pipeline to *any* live band's lossless soundboards (Grateful Dead, Phish, Khruangbin, Billy Strings, etc.).
+- **Swappable era/band adapters:** Each trained LoRA is only ~14 MB (`depth_decoder` r32 or `temporal_ffn` r16), so you can maintain separate adapters for different tours/eras—or adapt the exact same pipeline to *any* live band's lossless soundboards (Grateful Dead, Phish, Khruangbin, Billy Strings, etc.).
 - **10-Second Audio Prompt Roulette for Hello A2A:** Includes a lightweight local web app (`scripts/prompt_roulette.py`) that scans your raw soundboards or guitar-free demixed slices, scores musical jam pockets (`groove`, `build`, `peak`, `quiet`), snaps windows to beat transients, and lets you roll, nudge `±5s`, and save clean 48 kHz stereo WAV prompts straight into a bank for Hello A2A.
 
 ---
@@ -22,10 +22,10 @@ Raw 48 kHz / 44.1 kHz Live Soundboard FLACs
   │
   ▼  1. mrt3-demix        Two-stage RoFormer + Demucs cascade + dereverb (48 kHz stereo PCM)
   ▼  2. mrt3-qa           Vocal-free 1-4 min slicing, bidirectional bleed QA, worst-5s HTML audit
-  ▼  3. mrt3-augment      Locked multi-stem Rubber Band pitch shifts (±1, ±2 semitones, 5x data)
+  ▼  3. mrt3-augment      (Optional, small datasets only) Locked multi-stem Rubber Band pitch shifts
   ▼  4. mrt3-tokenize     Frozen 25 Hz SpectroStream + MusicCoCa -> compact .npz shards (7 roles)
-  ▼  5. mrt3-train        Functional JAX/Flax LoRA SFT (8-frame lookahead, remat, live-knob CFG)
-  ▼  6. mrt3-export/eval  Merge LoRA -> 8-bit/4-bit .mlxfn for Hello A2A + HTML A/B ear-eval player
+  ▼  5. mrt3-train        Functional JAX/Flax LoRA SFT (8-frame lookahead, depth_decoder -> temporal_ffn)
+  ▼  6. mrt3-export/eval  Merge LoRA -> 8-bit/4-bit .mlxfn for Hello A2A + Gate 4 & Blind A/B ear-eval
 ```
 
 ### Why the Extra Audio & ML Engineering Matters
@@ -36,7 +36,7 @@ Live jam-band soundboards break naive fine-tuning pipelines in subtle ways. `mrt
 2. **Bidirectional bleed QA + human-in-the-loop audit (`mrt3-qa`):** Extracts continuous 1–4 minute vocal-free instrumental stretches (minimum 45–60 s so MRT3's 40 s window gets unpadded context), tags energy states (`groove`, `build`, `quiet`, `peak`), and scores **both** `guitar→other` and `other→guitar` midrange STFT magnitude coherence plus silent-region leakage RMS. Buckets slices into `green` / `yellow` / `red` and generates a fast local HTML review UI showing only the single worst 5-second bleed window per slice.
 3. **Strict 48 kHz stereo PCM & exact sample-count parity:** Never uses default `librosa.load()` (which silently downmixes and resamples). Every stem, slice, and Rubber Band pitch-shifted variant is verified on disk for 48,000 Hz stereo and exact sample-count parity across all four stems.
 4. **Offline pre-tokenization (`mrt3-tokenize`):** Runs frozen **SpectroStream** (25 Hz, 40 ms/frame) and **MusicCoCa** once, storing compact `uint16` `.npz` shards across all 7 A2A role combinations (`bass`, `drums`, `other`, `bass+drums`, `bass+other`, `drums+other`, `bass+drums+other`). On CUDA, causal shape-bucketing runs SpectroStream at **~1,500× real-time** with bit-exact token parity.
-5. **Logit-parity verified training (`mrt3-verify-parity`, `mrt3-train`):** Before spending cloud GPU budget, Gate 2 verifies that our parallel teacher-forced training forward pass with zeroed LoRA weights matches official MRT3 streaming inference across 50-frame sliding-window blocks (`< 6.1e-5` max logit error in fp32 on the real 2.3B `mrt3_base.safetensors`). Training enforces exact **8-frame (320 ms) look-ahead alignment**, deterministic track-level train/val splits (preventing slice or pitch-shift leakage), energy-balanced sampling, live-knob CFG range randomization, `k=6`/`k=12` MusicCoCa suffix masking, and past-decoder token dropout (`0.15`) so the model listens to live guitar rather than auto-looping memorized grooves.
+5. **Logit-parity verified training (`mrt3-verify-parity`, `mrt3-train`):** Before spending cloud GPU budget, Gate 2 verifies that our parallel teacher-forced training forward pass with zeroed LoRA weights matches official MRT3 streaming inference across 50-frame sliding-window blocks (`< 6.1e-5` max logit error in fp32 on the real 2.3B `mrt3_base.safetensors`). Training enforces exact **8-frame (320 ms) look-ahead alignment**, explicit track-level holdout manifests (preventing song or show leakage), energy-balanced sampling, **plain conditional `(0,0,0)` knobs + 10% modality masking** (preserving base distilled CFG knobs), `dad_alpha=1.0`, `k=4/6/12` MusicCoCa suffix masking, `decoder_token_dropout=0.0` (avoiding solo-keys squeals), and zero pitch-shift augmentation on full catalogs (`max_shifted_prob=0.0`). Stage 1 adapts `depth_decoder` (`r=32`) while keeping the guitar-reading path frozen; optional Stage 2 stacks a light `temporal_ffn` adapter (`r=16`, merged at `0.25–0.50` strength).
 6. **Ear-first checkpoint evaluation (`mrt3-export`, `mrt3-eval`):** Merges LoRA adapters cleanly back into `mrt3_base.safetensors` (`W_base + (B @ A) * alpha / rank`), exports 8-bit (M5 Pro / 24 GB+) or 4-bit (base Apple Silicon) `.mlxfn` models for Hello A2A, and renders side-by-side A/B/C comparison mixes across held-out unseen songs and dry guitar clips in a local HTML player.
 
 ---
