@@ -1,0 +1,192 @@
+description: >
+  24 strictly held-out 45s Goose guitar clips across all 15 Stage A/A+ held-out tracks
+  (max 2 slices per track; includes all 8 legacy Part 1 clips for continuity) plus 12
+  maximally chroma-distinct cross-track splice pairs for change-response benchmarking.
+
+seconds: 45.0
+switch_sec: 20.0
+
+# Fixed guitar-free Goose Accomp-Only groove prompt for Bet 2 (strictly non-holdout, keys_active=1)
+bet2_groove_prompt:
+  prompt_id: feel_it_now_groove
+  slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+  start_sec: 80.77
+  duration_sec: 10.0
+
+clips:
+  # --- Original 8 Part 1 clips (indices 0..7) ---
+  - clip_id: rockdale
+    track_id: raw_flac_stagea__2023_03_24_01_rockdale
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_24_01_rockdale__s001
+    start_sec: 60.0
+  - clip_id: creatures
+    track_id: raw_flac_stagea__2023_10_27_04_creatures
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_10_27_04_creatures__s001
+    start_sec: 10.0
+  - clip_id: elizabeth
+    track_id: raw_flac_stagea__2023_06_21_04_elizabeth
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_06_21_04_elizabeth__s001
+    start_sec: 0.0
+  - clip_id: jive_lee
+    track_id: raw_flac_stagea__2023_06_27_06_jive_lee
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_06_27_06_jive_lee__s001
+    start_sec: 0.0
+  - clip_id: so_ready
+    track_id: raw_flac_stagea__2023_07_01_07_so_ready
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_07_01_07_so_ready__s001
+    start_sec: 25.0
+  - clip_id: butter_rum
+    track_id: raw_flac_stagea__2023_11_18_02_butter_rum
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_11_18_02_butter_rum__s001
+    start_sec: 0.0
+  - clip_id: factory_fiction
+    track_id: raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s001
+    start_sec: 0.0
+  - clip_id: arrow
+    track_id: raw_flac_stagea__2023_03_26_13_arrow
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_26_13_arrow__s001
+    start_sec: 0.0
+
+  # --- Remaining 7 held-out tracks (1 slice each -> all 15 held-out tracks covered) ---
+  - clip_id: drive__s001
+    track_id: raw_flac_stagea__2023_03_08_10_drive
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_08_10_drive__s001
+    start_sec: 0.0
+  - clip_id: all_i_need__s004
+    track_id: raw_flac_stagea__2023_03_26_01_all_i_need
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_26_01_all_i_need__s004
+    start_sec: 0.0
+  - clip_id: madhuvan__s001
+    track_id: raw_flac_stagea__2023_04_01_07_madhuvan
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_07_madhuvan__s001
+    start_sec: 0.0
+  - clip_id: arcadia__s001
+    track_id: raw_flac_stagea__2023_04_25_09_arcadia
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_25_09_arcadia__s001
+    start_sec: 0.0
+  - clip_id: fish_in_the_sea__s001
+    track_id: raw_flac_stagea__2023_06_29_07_fish_in_the_sea
+    bucket: holdout_a
+    slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_06_29_07_fish_in_the_sea__s001
+    start_sec: 0.0
+  - clip_id: empress__s001
+    track_id: raw_flac_stagea__2023_09_14_06_the_empress_of_organos
+    bucket: holdout_a
+    slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_09_14_06_the_empress_of_organos__s001
+    start_sec: 0.0
+  - clip_id: time_to_flee__s002
+    track_id: raw_flac_stagea__2023_09_29_goose_2023_09_29_santa_barbara_bowl_santa_barbara_ca_03_time_to_flee
+    bucket: holdout_a
+    slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_09_29_goose_2023_09_29_santa_barbara_bowl_santa_barbara_ca_03_time_to_flee__s002
+    start_sec: 0.0
+
+  # --- 9 second slices (prioritizing Holdout A unseen titles, max 2/track) ---
+  - clip_id: elizabeth__s003
+    track_id: raw_flac_stagea__2023_06_21_04_elizabeth
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_06_21_04_elizabeth__s003
+    start_sec: 0.0
+  - clip_id: jive_lee__s002
+    track_id: raw_flac_stagea__2023_06_27_06_jive_lee
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_06_27_06_jive_lee__s002
+    start_sec: 0.0
+  - clip_id: fish_in_the_sea__s002
+    track_id: raw_flac_stagea__2023_06_29_07_fish_in_the_sea
+    bucket: holdout_a
+    slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_06_29_07_fish_in_the_sea__s002
+    start_sec: 0.0
+  - clip_id: so_ready__s002
+    track_id: raw_flac_stagea__2023_07_01_07_so_ready
+    bucket: holdout_a
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_07_01_07_so_ready__s002
+    start_sec: 0.0
+  - clip_id: empress__s002
+    track_id: raw_flac_stagea__2023_09_14_06_the_empress_of_organos
+    bucket: holdout_a
+    slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_09_14_06_the_empress_of_organos__s002
+    start_sec: 0.0
+  - clip_id: time_to_flee__s003
+    track_id: raw_flac_stagea__2023_09_29_goose_2023_09_29_santa_barbara_bowl_santa_barbara_ca_03_time_to_flee
+    bucket: holdout_a
+    slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_09_29_goose_2023_09_29_santa_barbara_bowl_santa_barbara_ca_03_time_to_flee__s003
+    start_sec: 0.0
+  - clip_id: creatures__s002
+    track_id: raw_flac_stagea__2023_10_27_04_creatures
+    bucket: holdout_a
+    slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_27_04_creatures__s002
+    start_sec: 0.0
+  - clip_id: drive__s002
+    track_id: raw_flac_stagea__2023_03_08_10_drive
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_08_10_drive__s002
+    start_sec: 0.0
+  - clip_id: rockdale__s002
+    track_id: raw_flac_stagea__2023_03_24_01_rockdale
+    bucket: holdout_b
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_24_01_rockdale__s002
+    start_sec: 0.0
+
+# 12 maximally chroma-distinct cross-track splice pairs (first 6 strictly within original 8 clips for Bet 3)
+switch_pairs:
+  - pair_id: sw01_arrow_to_butter_rum
+    clip_a: arrow
+    clip_b: butter_rum
+    chroma_cos: 0.539
+  - pair_id: sw02_butter_rum_to_arrow
+    clip_a: butter_rum
+    clip_b: arrow
+    chroma_cos: 0.539
+  - pair_id: sw03_creatures_to_elizabeth
+    clip_a: creatures
+    clip_b: elizabeth
+    chroma_cos: 0.704
+  - pair_id: sw04_elizabeth_to_creatures
+    clip_a: elizabeth
+    clip_b: creatures
+    chroma_cos: 0.704
+  - pair_id: sw05_rockdale_to_so_ready
+    clip_a: rockdale
+    clip_b: so_ready
+    chroma_cos: 0.742
+  - pair_id: sw06_so_ready_to_rockdale
+    clip_a: so_ready
+    clip_b: rockdale
+    chroma_cos: 0.742
+  - pair_id: sw07_creatures2_to_drive2
+    clip_a: creatures__s002
+    clip_b: drive__s002
+    chroma_cos: 0.529
+  - pair_id: sw08_drive2_to_creatures2
+    clip_a: drive__s002
+    clip_b: creatures__s002
+    chroma_cos: 0.529
+  - pair_id: sw09_drive1_to_empress2
+    clip_a: drive__s001
+    clip_b: empress__s002
+    chroma_cos: 0.554
+  - pair_id: sw10_empress2_to_drive1
+    clip_a: empress__s002
+    clip_b: drive__s001
+    chroma_cos: 0.554
+  - pair_id: sw11_jive_lee2_to_madhuvan1
+    clip_a: jive_lee__s002
+    clip_b: madhuvan__s001
+    chroma_cos: 0.609
+  - pair_id: sw12_madhuvan1_to_jive_lee2
+    clip_a: madhuvan__s001
+    clip_b: jive_lee__s002
+    chroma_cos: 0.609

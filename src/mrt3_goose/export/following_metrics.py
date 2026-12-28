@@ -92,6 +92,65 @@ class SwitchTestResult:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class PerClipFollowingLock:
+    """Per-clip self vs unrelated-other following similarities."""
+
+    clip_id: str
+    onset_self: float
+    onset_other: float
+    onset_lock: float
+    chroma_self: float
+    chroma_other: float
+    chroma_lock: float
+    dynamics_self: float
+    dynamics_other: float
+    dynamics_lock: float
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PairedBootstrapStats:
+    """Paired clip-level delta with track-clustered bootstrap 95% confidence interval."""
+
+    num_clips: int
+    num_tracks: int
+    mean_a: float
+    mean_b: float
+    mean_diff: float
+    se_diff: float
+    t_stat: float
+    wins_a_gt_b: int
+    boot_ci_low: float
+    boot_ci_high: float
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ExtendedSwitchResult:
+    """Chroma switch, post-splice onset preference, and common-seed token divergence."""
+
+    pair_id: str
+    switch_sec: float
+    pre_a_minus_b: float
+    post_b_minus_a: float
+    switch_gain: float
+    reaction_sec: float | None
+    post_onset_b: float
+    post_onset_a: float
+    post_onset_b_minus_a: float
+    div_1s: float | None = None
+    div_2s: float | None = None
+    pre_token_match_rate: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
 def _to_mono_48k(audio_48k_stereo: np.ndarray, sample_rate: int = TARGET_SAMPLE_RATE) -> np.ndarray:
     assert sample_rate == TARGET_SAMPLE_RATE, (
         f"Expected {TARGET_SAMPLE_RATE} Hz audio, got {sample_rate} Hz."
@@ -246,7 +305,7 @@ def _base_clip_id(key: str) -> str:
     return key.rsplit("__s", 1)[0] if "__s" in key else key
 
 
-def score_following_lock(
+def score_following_lock_detailed(
     guitar_by_clip: Mapping[str, np.ndarray],
     accomp_by_clip: Mapping[str, np.ndarray],
     *,
@@ -254,23 +313,16 @@ def score_following_lock(
     accomp_delay_frames: int = 0,
     max_lag_frames: int = 5,
     skip_start_frames: int = 12,
-) -> FollowingLockSummary:
-    """Score `self_sim - mean_unrelated_guitar_sim` with `onset_lock` as the primary metric.
-
-    Compensates known look-ahead offset via `accomp_delay_frames` (`7` for offline MRT3 renders,
-    `8` for look-ahead-shifted shard references, `0` for aligned raw stems) while keeping
-    `max_lag_frames=5` tight (`±200 ms`) to avoid wrong-subdivision beat matches.
-    """
+) -> tuple[FollowingLockSummary, dict[str, PerClipFollowingLock]]:
+    """Score `self_sim - mean_unrelated_guitar_sim` returning both aggregate and per-clip dicts."""
     keys = sorted(accomp_by_clip.keys())
     assert keys, "accomp_by_clip cannot be empty."
 
     g_feats = {
-        gk: _extract_25hz_features(gw, sample_rate=sample_rate)
-        for gk, gw in guitar_by_clip.items()
+        gk: _extract_25hz_features(gw, sample_rate=sample_rate) for gk, gw in guitar_by_clip.items()
     }
     a_feats = {
-        ak: _extract_25hz_features(aw, sample_rate=sample_rate)
-        for ak, aw in accomp_by_clip.items()
+        ak: _extract_25hz_features(aw, sample_rate=sample_rate) for ak, aw in accomp_by_clip.items()
     }
     min_samples = min(
         min(int(gw.shape[0]) for gw in guitar_by_clip.values()),
@@ -295,6 +347,7 @@ def score_following_lock(
     self_o, other_o, onset_wins = [], [], 0
     self_c, other_c = [], []
     self_d, other_d = [], []
+    per_clip: dict[str, PerClipFollowingLock] = {}
 
     for ak in keys:
         gk_self = ak if ak in g_feats else _base_clip_id(ak)
@@ -318,11 +371,23 @@ def score_following_lock(
         other_d.append(d_oth)
         if sim_self.onset > o_oth:
             onset_wins += 1
+        per_clip[ak] = PerClipFollowingLock(
+            clip_id=ak,
+            onset_self=round(sim_self.onset, 5),
+            onset_other=round(o_oth, 5),
+            onset_lock=round(sim_self.onset - o_oth, 5),
+            chroma_self=round(sim_self.chroma, 5),
+            chroma_other=round(c_oth, 5),
+            chroma_lock=round(sim_self.chroma - c_oth, 5),
+            dynamics_self=round(sim_self.dynamics, 5),
+            dynamics_other=round(d_oth, 5),
+            dynamics_lock=round(sim_self.dynamics - d_oth, 5),
+        )
 
     mo_s, mo_o = float(np.mean(self_o)), float(np.mean(other_o))
     mc_s, mc_o = float(np.mean(self_c)), float(np.mean(other_c))
     md_s, md_o = float(np.mean(self_d)), float(np.mean(other_d))
-    return FollowingLockSummary(
+    summary = FollowingLockSummary(
         num_clips=len(keys),
         min_clip_sec=round(min_clip_sec, 1),
         clip_length_reliable=bool(min_clip_sec >= MIN_RELIABLE_CLIP_SEC),
@@ -340,6 +405,220 @@ def score_following_lock(
         dynamics_other=round(md_o, 4),
         dynamics_lock=round(md_s - md_o, 4),
     )
+    return summary, per_clip
+
+
+def score_following_lock(
+    guitar_by_clip: Mapping[str, np.ndarray],
+    accomp_by_clip: Mapping[str, np.ndarray],
+    *,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+    accomp_delay_frames: int = 0,
+    max_lag_frames: int = 5,
+    skip_start_frames: int = 12,
+) -> FollowingLockSummary:
+    """Score `self_sim - mean_unrelated_guitar_sim` with `onset_lock` as the primary metric.
+
+    Compensates known look-ahead offset via `accomp_delay_frames` (`7` for offline MRT3 renders,
+    `8` for look-ahead-shifted shard references, `0` for aligned raw stems) while keeping
+    `max_lag_frames=5` tight (`±200 ms`) to avoid wrong-subdivision beat matches.
+    """
+    summary, _ = score_following_lock_detailed(
+        guitar_by_clip,
+        accomp_by_clip,
+        sample_rate=sample_rate,
+        accomp_delay_frames=accomp_delay_frames,
+        max_lag_frames=max_lag_frames,
+        skip_start_frames=skip_start_frames,
+    )
+    return summary
+
+
+def paired_track_bootstrap(
+    arm_a_scores: Mapping[str, float],
+    arm_b_scores: Mapping[str, float],
+    clip_to_track: Mapping[str, str],
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> PairedBootstrapStats:
+    """Compute paired clip-level delta `(A - B)` with track-clustered 95% bootstrap CI."""
+    common = sorted(set(arm_a_scores.keys()) & set(arm_b_scores.keys()))
+    assert len(common) >= 2, f"Need at least 2 paired clips, got {len(common)}."
+    vals_a = np.asarray([float(arm_a_scores[c]) for c in common], dtype=np.float64)
+    vals_b = np.asarray([float(arm_b_scores[c]) for c in common], dtype=np.float64)
+    diffs = vals_a - vals_b
+    mean_diff = float(np.mean(diffs))
+    se_diff = float(np.std(diffs, ddof=1) / np.sqrt(len(common)))
+    t_stat = float(mean_diff / se_diff) if se_diff > 1e-12 else 0.0
+    wins = int(np.sum(diffs > 0.0))
+
+    by_track: dict[str, list[float]] = {}
+    for c, d in zip(common, diffs, strict=True):
+        tid = clip_to_track.get(c, c)
+        by_track.setdefault(tid, []).append(float(d))
+    track_keys = sorted(by_track.keys())
+    track_arrays = [np.asarray(by_track[t], dtype=np.float64) for t in track_keys]
+
+    rng = np.random.default_rng(int(seed))
+    n_tracks = len(track_arrays)
+    boot_means = np.empty((n_boot,), dtype=np.float64)
+    for b_i in range(n_boot):
+        draw = rng.integers(0, n_tracks, size=n_tracks)
+        sampled = np.concatenate([track_arrays[idx] for idx in draw])
+        boot_means[b_i] = float(np.mean(sampled))
+    ci_lo, ci_hi = np.percentile(boot_means, [2.5, 97.5])
+
+    return PairedBootstrapStats(
+        num_clips=len(common),
+        num_tracks=n_tracks,
+        mean_a=round(float(np.mean(vals_a)), 5),
+        mean_b=round(float(np.mean(vals_b)), 5),
+        mean_diff=round(mean_diff, 5),
+        se_diff=round(se_diff, 5),
+        t_stat=round(t_stat, 3),
+        wins_a_gt_b=wins,
+        boot_ci_low=round(float(ci_lo), 5),
+        boot_ci_high=round(float(ci_hi), 5),
+    )
+
+
+def score_switch_response_full(
+    pair_id: str,
+    guitar_a_48k: np.ndarray,
+    guitar_b_48k: np.ndarray,
+    accomp_48k: np.ndarray,
+    *,
+    switch_sec: float = 20.0,
+    accomp_delay_frames: int = 7,
+    max_lag_frames: int = 5,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+    window_frames: int = 50,
+    sustain_frames: int = 25,
+    q0_spliced: np.ndarray | None = None,
+    q0_unspliced_a: np.ndarray | None = None,
+) -> ExtendedSwitchResult:
+    """Measure chroma switch, post-splice onset preference (B - A), and coarse-token divergence."""
+    base = score_switch_response(
+        pair_id=pair_id,
+        guitar_a_48k=guitar_a_48k,
+        guitar_b_48k=guitar_b_48k,
+        accomp_48k=accomp_48k,
+        switch_sec=switch_sec,
+        accomp_delay_frames=accomp_delay_frames,
+        sample_rate=sample_rate,
+        window_frames=window_frames,
+        sustain_frames=sustain_frames,
+    )
+
+    _, ga_ons, _, _ = _extract_25hz_features(guitar_a_48k, sample_rate=sample_rate)
+    _, gb_ons, _, _ = _extract_25hz_features(guitar_b_48k, sample_rate=sample_rate)
+    _, ac_ons, _, _ = _extract_25hz_features(accomp_48k, sample_rate=sample_rate)
+    if accomp_delay_frames > 0:
+        ac_ons = np.concatenate([np.zeros((int(accomp_delay_frames),), dtype=np.float64), ac_ons])[
+            : ac_ons.shape[0]
+        ]
+
+    n_min = min(ga_ons.size, gb_ons.size, ac_ons.size)
+    sw_frame = int(round(switch_sec * 25.0))
+    post_lo = min(sw_frame + 50, max(0, n_min - 25))
+    post_ons_b = _max_lag_corr(gb_ons[post_lo:n_min], ac_ons[post_lo:n_min], max_lag=max_lag_frames)
+    post_ons_a = _max_lag_corr(ga_ons[post_lo:n_min], ac_ons[post_lo:n_min], max_lag=max_lag_frames)
+
+    div_1s: float | None = None
+    div_2s: float | None = None
+    pre_match: float | None = None
+    if q0_spliced is not None and q0_unspliced_a is not None:
+        qs = np.asarray(q0_spliced, dtype=np.int32).reshape(-1)
+        qu = np.asarray(q0_unspliced_a, dtype=np.int32).reshape(-1)
+        n_q = min(qs.size, qu.size)
+        assert n_q >= sw_frame + 50, f"Token stream too short ({n_q}) for switch at {sw_frame}."
+        if sw_frame > 0:
+            pre_match = round(float(np.mean(qs[:sw_frame] == qu[:sw_frame])), 4)
+        div_1s = round(
+            float(np.mean(qs[sw_frame : sw_frame + 25] != qu[sw_frame : sw_frame + 25])), 4
+        )
+        div_2s = round(
+            float(np.mean(qs[sw_frame : sw_frame + 50] != qu[sw_frame : sw_frame + 50])), 4
+        )
+
+    return ExtendedSwitchResult(
+        pair_id=base.pair_id,
+        switch_sec=base.switch_sec,
+        pre_a_minus_b=base.pre_a_minus_b,
+        post_b_minus_a=base.post_b_minus_a,
+        switch_gain=base.switch_gain,
+        reaction_sec=base.reaction_sec,
+        post_onset_b=round(post_ons_b, 5),
+        post_onset_a=round(post_ons_a, 5),
+        post_onset_b_minus_a=round(post_ons_b - post_ons_a, 5),
+        div_1s=div_1s,
+        div_2s=div_2s,
+        pre_token_match_rate=pre_match,
+    )
+
+
+def compute_switch_t80_sec(
+    switched_wav_48k: np.ndarray,
+    steady_start_wav_48k: np.ndarray,
+    steady_target_wav_48k: np.ndarray,
+    *,
+    switch_sec: float = 20.0,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+    win_sec: float = 2.0,
+    hop_sec: float = 0.2,
+    sustain_windows: int = 3,
+) -> dict[str, float | None]:
+    """Compute seconds after `switch_sec` to reach 80% of matched-seed steady RMS lift."""
+
+    def _rms_db(x: np.ndarray) -> float:
+        x64 = x.astype(np.float64)
+        return float(20.0 * np.log10(np.sqrt(np.mean(x64 * x64)) + 1e-12))
+
+    s_sw = int(round(switch_sec * sample_rate))
+    n_min = min(
+        switched_wav_48k.shape[0], steady_start_wav_48k.shape[0], steady_target_wav_48k.shape[0]
+    )
+    assert n_min > s_sw + int(round(win_sec * sample_rate)), "Audio too short after switch_sec."
+
+    start_db = _rms_db(steady_start_wav_48k[s_sw:n_min])
+    target_db = _rms_db(steady_target_wav_48k[s_sw:n_min])
+    steady_delta = target_db - start_db
+
+    # Last-10s comparison against static target (kill criterion check)
+    tail_s0 = max(s_sw, n_min - int(round(10.0 * sample_rate)))
+    realized_last10_db = _rms_db(switched_wav_48k[tail_s0:n_min])
+    target_last10_db = _rms_db(steady_target_wav_48k[tail_s0:n_min])
+
+    t80_sec: float | None = None
+    if abs(steady_delta) >= 0.5:
+        thresh = start_db + 0.80 * steady_delta
+        win_n = int(round(win_sec * sample_rate))
+        hop_n = max(1, int(round(hop_sec * sample_rate)))
+        run = 0
+        pos = s_sw
+        while pos + win_n <= n_min:
+            cur_db = _rms_db(switched_wav_48k[pos : pos + win_n])
+            reached = cur_db >= thresh if steady_delta > 0 else cur_db <= thresh
+            if reached:
+                run += 1
+                if run >= sustain_windows:
+                    hit_pos = pos - (sustain_windows - 1) * hop_n
+                    t80_sec = round((hit_pos - s_sw + 0.5 * win_n) / float(sample_rate), 2)
+                    break
+            else:
+                run = 0
+            pos += hop_n
+
+    return {
+        "start_steady_db": round(start_db, 2),
+        "target_steady_db": round(target_db, 2),
+        "steady_delta_db": round(steady_delta, 2),
+        "realized_last10s_db": round(realized_last10_db, 2),
+        "target_last10s_db": round(target_last10_db, 2),
+        "last10s_gap_to_target_db": round(realized_last10_db - target_last10_db, 2),
+        "t80_sec": t80_sec,
+    }
 
 
 def score_switch_response(

@@ -48,6 +48,20 @@ htmlcov/
 .vscode/
 .idea/
 
-# Local personal tracking
+# Local personal tracking & research scratch docs
 USER_TODO.md
 USER_DONE.md
+DEEP_RESEARCH_DOSSIER.md
+DEEP_RESEARCH_REPORT.md
+MLX_BENCHMARK_RESULTS.md
+archive_docs/
+research_notes/
+
+# Java / Maven client build artifacts
+clients/java/**/target/
+clients/java/**/.idea/
+clients/java/**/*.iml
+clients/java/**/.classpath
+clients/java/**/.project
+clients/java/**/.settings/
+

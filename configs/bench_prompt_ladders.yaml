@@ -1,0 +1,116 @@
+description: >
+  Bet 1 (Prompt Ladder) offline falsification manifest: A1 multi-seed replication,
+  A2 held-out & train same-jam generalization (keys_active=1), A3 loudness-vs-content
+  gain controls, A4 4-rung held-out ladder ordering, and A5 mid-stream switch t80_sec.
+
+clips: [rockdale, elizabeth, so_ready, arrow]
+switch_sec: 20.0
+duration_short_sec: 25.0
+duration_long_sec: 45.0
+
+# A1: Original Part 3 prompt pairs (45s x 4 seeds StageA+, 25s x 2 seeds Stock)
+a1_existing_pairs:
+  - pair_id: pair1_ltw_vs_redbird
+    split: train
+    same_song: false
+    quiet:
+      prompt_id: pair1_quiet_lead_the_way
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_06_30_04_lead_the_way__s002
+      start_sec: 38.8
+    peak:
+      prompt_id: pair1_peak_red_bird
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_09_red_bird__s003
+      start_sec: 162.9
+  - pair_id: pair2_same_song_fin
+    split: train
+    same_song: true
+    quiet:
+      prompt_id: pair2_quiet_feel_it_now
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+      start_sec: 63.1
+    peak:
+      prompt_id: pair2_peak_feel_it_now
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+      start_sec: 100.6
+
+# A2: Four new same-jam pairs (2 strictly HOLDOUT + 2 TRAIN, all keys_active=1)
+a2_generalize_pairs:
+  - pair_id: holdout_madhuvan
+    split: holdout
+    same_song: true
+    quiet:
+      prompt_id: a2_holdout_madhuvan_quiet
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_07_madhuvan__s001
+      start_sec: 0.96
+    peak:
+      prompt_id: a2_holdout_madhuvan_peak
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_07_madhuvan__s001
+      start_sec: 78.23
+  - pair_id: holdout_factory_fiction
+    split: holdout
+    same_song: true
+    quiet:
+      prompt_id: a2_holdout_ff_quiet
+      slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s003
+      start_sec: 5.55
+    peak:
+      prompt_id: a2_holdout_ff_peak
+      slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s005
+      start_sec: 120.83
+  - pair_id: train_red_bird
+    split: train
+    same_song: true
+    quiet:
+      prompt_id: a2_train_rb_quiet
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_09_red_bird__s003
+      start_sec: 55.60
+    peak:
+      prompt_id: a2_train_rb_peak
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_09_red_bird__s003
+      start_sec: 162.90
+  - pair_id: train_this_old_sea
+    split: train
+    same_song: true
+    quiet:
+      prompt_id: a2_train_tos_quiet
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_01_15_13_this_old_sea__s002
+      start_sec: 13.06
+    peak:
+      prompt_id: a2_train_tos_peak
+      slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_01_15_13_this_old_sea__s002
+      start_sec: 187.90
+
+# A3: Level vs. Content controls
+a3_level_control:
+  gain_sweep_prompt:
+    prompt_id: pair2_peak_feel_it_now
+    slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+    start_sec: 100.6
+  gain_sweep_db: [-12.0, -6.0, 0.0, 6.0]
+  gain_matched_target_rms_dbfs: -18.0
+  gain_matched_pairs: [pair1_ltw_vs_redbird, pair2_same_song_fin]
+
+# A4: Four-rung dynamic ladder from ONE strictly HELD-OUT jam (Red Rocks Factory Fiction, keys_active=1)
+a4_four_rung_ladder:
+  ladder_id: holdout_factory_fiction_4rung
+  split: holdout
+  rungs:
+    - rung: quiet
+      prompt_id: a4_ff_quiet
+      slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s003
+      start_sec: 5.55
+    - rung: groove
+      prompt_id: a4_ff_groove
+      slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s007
+      start_sec: 80.70
+    - rung: build
+      prompt_id: a4_ff_build
+      slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s004
+      start_sec: 68.82
+    - rung: peak
+      prompt_id: a4_ff_peak
+      slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s005
+      start_sec: 120.83
+
+# A5: Mid-stream 45s prompt switch at 20s (quiet->peak and peak->quiet, 4 clips x 4 seeds)
+a5_switch_pairs: [pair1_ltw_vs_redbird, pair2_same_song_fin]

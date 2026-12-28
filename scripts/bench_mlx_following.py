@@ -311,11 +311,12 @@ class MlxfnBenchRunner:
         import mlx.core as mx
         from magenta_rt.config import INPUT_SPECTROSTREAM, MUSICCOCA, ROLE, ROLE_NAMES
 
+        from mrt3_goose.export.mlx_bench_core import seed_initial_state
+
         mrt = self.get_system(mlxfn_name, dad_alpha)
         assert mrt._output_tokens, f"{mlxfn_name} was exported without output_tokens=true"
 
-        mx.random.seed(int(seed))
-        state = list(mrt._initial_state)
+        state, _ = seed_initial_state(mrt._initial_state, seed=int(seed), batch_size=1)
         conditioning = {
             MUSICCOCA.key: mrt._style_tokens(style, style_rvq_levels),
             ROLE.key: [ROLE_NAMES.index(role)],
