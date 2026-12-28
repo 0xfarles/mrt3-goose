@@ -136,7 +136,7 @@ class _LazyMusicCoCaTokenizer:
         with self._lock:
             if self._model is None:
                 from magenta_rt import audio as mrt_audio
-                from magenta_rt.mlx import musiccoca
+                from magenta_rt import musiccoca
 
                 self._mrt_audio = mrt_audio
                 self._model = musiccoca.MusicCoCa()

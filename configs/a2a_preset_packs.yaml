@@ -9,7 +9,7 @@ default_glide_steps: 15
 ladders:
   - id: goose_feel_it_now_gain
     title: "Feel It Now (Gain Ladder)"
-    description: "Empirically verified single-pocket gain ladder (-12 / -6 / 0 dB): +3.81 dB RMS, 1.85x onset lift, 0% quiet dropouts."
+    description: "Single-pocket gain ladder (-12 / -6 / 0 dB): -12 -> 0 dB lifts +3.81 dB RMS / 1.85x onsets (8/8 renders, 0% quiet dropouts); -6 dB is an intermediate midpoint (4/8 strict order)."
     glide_steps: 15
     rungs:
       - id: quiet
@@ -42,7 +42,7 @@ ladders:
 
   - id: goose_feel_it_now_dynamic
     title: "Feel It Now (Ambient -> Peak)"
-    description: "Same-jam ambient quiet to soaring peak (+4.07 dB RMS lift, +5.4 dB mid lift) with smooth MusicCoCa glide stones."
+    description: "Same-jam train-pool quiet -> peak arc (+4.07 dB RMS lift, +6.44 dB mid lift on 4 clips x 4 seeds; ~14-18s switch lag at Coherence 100%) with MusicCoCa glide stones."
     glide_steps: 15
     rungs:
       - id: quiet
@@ -73,7 +73,7 @@ ladders:
 
   - id: goose_this_old_sea
     title: "This Old Sea (Same-Jam)"
-    description: "Clean same-jam quiet -> peak pair (+3.12 dB RMS lift, 0% quiet dropout)."
+    description: "Same-jam train-pool quiet -> peak pair (+3.12 dB RMS lift on 4 clips x 4 seeds, 0% quiet dropout)."
     glide_steps: 12
     rungs:
       - id: quiet
@@ -95,7 +95,7 @@ ladders:
 
   - id: goose_red_bird
     title: "Red Bird (Same-Jam)"
-    description: "Emotional Red Bird jam arc: mellow intro pocket -> soaring peak (+3.21 dB RMS lift)."
+    description: "Same-jam train-pool Red Bird arc: mellow intro pocket -> soaring peak (+3.21 dB RMS lift on 4 clips x 4 seeds)."
     glide_steps: 15
     rungs:
       - id: quiet
@@ -117,7 +117,7 @@ ladders:
 
   - id: goose_factory_fiction_holdout
     title: "Factory Fiction (Red Rocks)"
-    description: "Held-out Red Rocks 3-rung progression (Groove -> Build -> Peak, verified monotonic ordering)."
+    description: "Held-out Red Rocks 3-rung progression (Groove -> Build -> Peak; mean RMS -24.5 -> -22.5 -> -21.7 dBFS; original quiet rung dropped after bright-cymbal inversion)."
     glide_steps: 12
     rungs:
       - id: groove

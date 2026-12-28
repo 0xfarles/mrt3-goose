@@ -710,9 +710,9 @@ def build_deterministic_eval_batches(
     batch_size: int,
     num_batches: int | None = None,
     style_rvq_levels: int = 4,
-    cfg_musiccoca: float = 1.4,
-    cfg_audio: float = 0.6,
-    cfg_role: float = 3.6,
+    cfg_musiccoca: float = 0.0,
+    cfg_audio: float = 0.0,
+    cfg_role: float = 0.0,
 ) -> list[TrainingBatch]:
     """Build reproducible validation batches on original (unshifted) val slices when available."""
     if not val_shards:

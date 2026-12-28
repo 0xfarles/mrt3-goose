@@ -12,9 +12,10 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 | **Batch 1** | 2023 | `audio/batch1/` | 17 | 383.9 min (6.40 hrs) | 2.75 GB | 13 / 17 | 2023 Jam of the Year / top-tier heaters (`goose_batch1_r16`) |
 | **Batch 2** | 2023 | `audio/batch2/` | 21 | 369.0 min (6.15 hrs) | 2.68 GB | 17 / 21 | 2023 user favorites + melodic/chordal/quiet-to-build dynamics (0 overlap with Batch 1) |
 | **Batch 2024** | 2024 | `audio/batch_2024/` | 21 | 455.7 min (7.59 hrs) | 3.46 GB | 8 / 21 | 2024 Cotter-era debut tour & Summer Tour heaters (standalone or combined) |
+| **Batch 2026** | 2026 | `audio/raw_flac_cotter26/` | 46 | 774.9 min (12.91 hrs) | 16.86 GB | 46 / 46 | Pure 4-piece Cotter Ellis (post-March 2025, 0 guests, 96k/24-bit, excludes unseen-8) |
 | **Heldout Eval** | 2023 | `audio/heldout_eval/` | 3 | 69.5 min (1.16 hrs) | 0.50 GB | 1 / 3 | Unseen 2023 recordings reserved strictly for Gate 4 A/B ear evaluation |
 | **Total 2023 Train (B1+B2)** | **2023** | — | **38** | **752.9 min (12.55 hrs)** | **5.43 GB** | **30 / 38** | Full 38-song 2023 Ben-era corpus (0.0000% clipping) |
-| **Total All Curated Train** | **2018–2019, 2022–2024** | — | **134** | **2,480.9 min (41.35 hrs)** | **17.81 GB** | **94 / 134** | Complete 5-year multi-era corpus (stand-alone per year or combined mega-LoRA) |
+| **Total All Curated Train** | **2018–2019, 2022–2024, 2026** | — | **180** | **3255.8 min (54.26 hrs)** | **34.67 GB** | **140 / 180** | Complete 6-year multi-era corpus (stand-alone per year or combined mega-LoRA) |
 
 ---
 
@@ -215,3 +216,58 @@ Manifest of lossless soundboard FLAC batches curated for MRT3 fine-tuning and Ga
 | 1 | Tumble | 2023-04-01 | Ryman Auditorium, Nashville, TN | 21:50 | 48 kHz / 16-bit | `2023-04-01__05 - Tumble.flac` |
 | 2 | Red Bird | 2023-06-23 | Louisville Palace Theatre, Louisville, KY | 24:31 | 44.1 kHz / 16-bit | `2023-06-23__10. Red Bird.flac` |
 | 3 | Dripfield | 2023-09-26 | Fox Theater, Oakland, CA | 23:10 | 44.1 kHz / 16-bit | `2023-09-26__Goose - 2023-09-26 Fox Theater, Oakland, CA - 10 Dripfield.flac` |
+
+---
+
+## Batch 2026 (`audio/raw_flac_cotter26/` — Curated From `audio/batch_2026/`)
+
+46 curated pure 4-piece Cotter Ellis (post-March 2025, zero percussionist, zero guest horns/sit-ins) 2026 Bandcamp tracks spanning Spring, Summer, Late-Summer, and Fall 2026 — **46/46 native 96 kHz / 24-bit stereo**, virtually 0% clipping, zero collisions with the 8 unseen-title benchmark songs (excludes *So Ready* and tracks < 8:00). Locked 5-track holdout in `configs/cotter_2026_holdouts.yaml`.
+
+| # | Song | Date | Venue | Duration | Format | Filename |
+| ---: | --- | --- | --- | ---: | --- | --- |
+| 1 | Dustin Hoffman | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 14:38 | 96 kHz / 24-bit | `2026-04-10__Asheville__02_Dustin_Hoffman.flac` |
+| 2 | Spirit of the Dark Horse | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 13:02 | 96 kHz / 24-bit | `2026-04-10__Asheville__03_Spirit_of_the_Dark_Horse.flac` |
+| 3 | Rockdale | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 12:31 | 96 kHz / 24-bit | `2026-04-10__Asheville__04_Rockdale.flac` |
+| 4 | One In, One Out | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 11:34 | 96 kHz / 24-bit | `2026-04-10__Asheville__05_One_In_One_Out.flac` |
+| 5 | Elmeg The Wise | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 22:43 | 96 kHz / 24-bit | `2026-04-10__Asheville__08_Elmeg_The_Wise.flac` |
+| 6 | Big Modern! | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 24:34 | 96 kHz / 24-bit | `2026-04-10__Asheville__09_Big_Modern.flac` |
+| 7 | Animal | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 15:05 | 96 kHz / 24-bit | `2026-04-10__Asheville__10_Animal.flac` |
+| 8 | Good2B | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 17:47 | 96 kHz / 24-bit | `2026-04-10__Asheville__11_Good2B.flac` |
+| 9 | Pancakes | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 15:58 | 96 kHz / 24-bit | `2026-04-10__Asheville__12_Pancakes.flac` |
+| 10 | Arise | 2026-04-10 | Harrah's Cherokee Center, Asheville NC | 10:11 | 96 kHz / 24-bit | `2026-04-10__Asheville__13_Arise.flac` |
+| 11 | Good2B | 2026-04-18 | St. Augustine Amphitheatre, St. Augustine, FL | 29:02 | 96 kHz / 24-bit | `2026-04-18__St_Augustine__08_Good2B.flac` |
+| 12 | All I Need | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 11:45 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__01_All_I_Need.flac` |
+| 13 | Electric Avenue | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 13:53 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__02_Electric_Avenue.flac` |
+| 14 | Doc Brown | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 08:52 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__03_Doc_Brown.flac` |
+| 15 | Madalena | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 17:11 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__05_Madalena.flac` |
+| 16 | Animal | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 22:33 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__07_Animal.flac` |
+| 17 | Borne | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 17:10 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__08_Borne.flac` |
+| 18 | Into The Myst | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 16:01 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__09_Into_The_Myst.flac` |
+| 19 | Wysteria Lane | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 10:39 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__11_Wysteria_Lane.flac` |
+| 20 | Dripfield | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 17:34 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__12_Dripfield.flac` |
+| 21 | Turn On Your Love Light | 2026-04-19 | St. Augustine Amphitheatre, St. Augustine, FL | 10:36 | 96 kHz / 24-bit | `2026-04-19__St_Augustine__13_Turn_On_Your_Love_Light.flac` |
+| 22 | Red Bird | 2026-06-16 | The Dome, Virginia Beach, VA | 19:52 | 96 kHz / 24-bit | `2026-06-16__Virginia_Beach__11_Red_Bird.flac` |
+| 23 | Everything Must Go | 2026-06-24 | Firefly Distillery, North Charleston, SC | 18:07 | 96 kHz / 24-bit | `2026-06-24__Charleston__08_Everything_Must_Go.flac` |
+| 24 | Thatch | 2026-06-24 | Firefly Distillery, North Charleston, SC | 27:07 | 96 kHz / 24-bit | `2026-06-24__Charleston__09_Thatch.flac` |
+| 25 | Arcadia | 2026-06-28 | Merriweather Post Pavilion, Columbia, MD | 27:20 | 96 kHz / 24-bit | `2026-06-28__Merriweather__04_Arcadia.flac` |
+| 26 | Madhuvan | 2026-08-27 | Red Rocks Amphitheater, Morrison, CO | 26:39 | 96 kHz / 24-bit | `2026-08-27__Red_Rocks__09_Madhuvan.flac` |
+| 27 | Bear | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 12:19 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__01_Bear.flac` |
+| 28 | SOS | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 21:32 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__02_SOS.flac` |
+| 29 | Hot Love & The Lazy Poet | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 17:39 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__05_Hot_Love_The_Lazy_Poet.flac` |
+| 30 | Good Times - End Times | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 14:26 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__08_Good_Times_End_Times.flac` |
+| 31 | Hot Tea | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 16:46 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__09_Hot_Tea.flac` |
+| 32 | Dripfield | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 29:21 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__10_Dripfield.flac` |
+| 33 | Good2b | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 15:52 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__11_Good2b.flac` |
+| 34 | Burn The Witch | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 08:42 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__12_Burn_The_Witch.flac` |
+| 35 | Tumble | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 09:52 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__13_Tumble.flac` |
+| 36 | Can't Get You Out Of My Head | 2026-08-28 | Red Rocks Amphitheater, Morrison, CO | 13:10 | 96 kHz / 24-bit | `2026-08-28__Red_Rocks__14_Can_t_Get_You_Out_Of_My_Head.flac` |
+| 37 | Switchin' | 2026-11-11 | The Truth, Nashville, TN | 08:09 | 96 kHz / 24-bit | `2026-11-11__Nashville__02_Switchin.flac` |
+| 38 | Your Direction | 2026-11-11 | The Truth, Nashville, TN | 25:35 | 96 kHz / 24-bit | `2026-11-11__Nashville__03_Your_Direction.flac` |
+| 39 | Dustin Hoffman | 2026-11-11 | The Truth, Nashville, TN | 20:48 | 96 kHz / 24-bit | `2026-11-11__Nashville__06_Dustin_Hoffman.flac` |
+| 40 | Big Modern! | 2026-11-11 | The Truth, Nashville, TN | 18:47 | 96 kHz / 24-bit | `2026-11-11__Nashville__08_Big_Modern.flac` |
+| 41 | Drive | 2026-11-11 | The Truth, Nashville, TN | 18:30 | 96 kHz / 24-bit | `2026-11-11__Nashville__09_Drive.flac` |
+| 42 | Running Up That Hill | 2026-11-11 | The Truth, Nashville, TN | 12:16 | 96 kHz / 24-bit | `2026-11-11__Nashville__10_Running_Up_That_Hill.flac` |
+| 43 | Rosewood Heart | 2026-11-11 | The Truth, Nashville, TN | 23:02 | 96 kHz / 24-bit | `2026-11-11__Nashville__11_Rosewood_Heart.flac` |
+| 44 | 726 | 2026-11-11 | The Truth, Nashville, TN | 08:23 | 96 kHz / 24-bit | `2026-11-11__Nashville__12_726.flac` |
+| 45 | Big Modern! | 2026-11-11 | The Truth, Nashville, TN | 13:35 | 96 kHz / 24-bit | `2026-11-11__Nashville__13_Big_Modern.flac` |
+| 46 | How It Ends | 2026-11-11 | The Truth, Nashville, TN | 13:42 | 96 kHz / 24-bit | `2026-11-11__Nashville__14_How_It_Ends.flac` |

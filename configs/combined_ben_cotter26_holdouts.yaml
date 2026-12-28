@@ -1,0 +1,32 @@
+description: >
+  Combined permanent locked validation holdouts across 2022 + Stage A/A+ (2023 Ben) +
+  Pure 4-Piece Cotter 2026 (union of stageA_holdouts.yaml and cotter_2026_holdouts.yaml).
+  Guarantees zero track leakage on either era during Arm 3 combined training.
+
+legacy_2022_val:
+- raw_flac_2022__2022_06_10_goose_2022_06_10_legend_valley_thornville_oh_05_creatures
+- raw_flac_2022__2022_12_31_13_the_empress_of_organos
+
+holdout_a_unseen_titles:
+- raw_flac_stagea__2023_06_21_04_elizabeth
+- raw_flac_stagea__2023_06_27_06_jive_lee
+- raw_flac_stagea__2023_06_29_07_fish_in_the_sea
+- raw_flac_stagea__2023_07_01_07_so_ready
+- raw_flac_stagea__2023_09_14_06_the_empress_of_organos
+- raw_flac_stagea__2023_09_29_goose_2023_09_29_santa_barbara_bowl_santa_barbara_ca_03_time_to_flee
+- raw_flac_stagea__2023_10_27_04_creatures
+- raw_flac_stagea__2023_11_18_02_butter_rum
+- raw_flac_cotter26__2026_04_19_st_augustine_05_madalena
+- raw_flac_cotter26__2026_08_28_red_rocks_05_hot_love_the_lazy_poet
+- raw_flac_cotter26__2026_11_11_nashville_10_running_up_that_hill
+
+holdout_b_seen_titles_unseen_dates:
+- raw_flac_stagea__2023_03_08_10_drive
+- raw_flac_stagea__2023_03_24_01_rockdale
+- raw_flac_stagea__2023_03_26_01_all_i_need
+- raw_flac_stagea__2023_03_26_13_arrow
+- raw_flac_stagea__2023_04_01_07_madhuvan
+- raw_flac_stagea__2023_04_25_09_arcadia
+- raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction
+- raw_flac_cotter26__2026_04_10_asheville_02_dustin_hoffman
+- raw_flac_cotter26__2026_08_28_red_rocks_11_good2b

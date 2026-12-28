@@ -97,6 +97,13 @@ case "$ACTION" in
       --exclude='data/slices_augmented/' \
       --exclude='data/checkpoints/' \
       --exclude='data/eval/' \
+      --exclude='data/archive_vast/' \
+      --exclude='data/stageA_prep/' \
+      --exclude='data/stageA_plus_prep/' \
+      --exclude='data/raw_flac_stageA_staging/' \
+      --exclude='data/a2a_prompts/' \
+      --exclude='data/qa_batch1_audit/' \
+      --exclude='data/prompt_index.sqlite' \
       --exclude='*.wav' \
       --exclude='*.flac' \
       --exclude='*.mp3' \

@@ -5,7 +5,7 @@
 > Everything below is an exploratory hypothesis, architectural hunch, or potential experiment to investigate. Do **not** treat items here as verified recipes or mandatory rules. Promote an idea into `AGENTS.md`, configs, or production pipelines only after controlled empirical testing and ear-audits.
 
 *Status tags:* `[Idea]` · `[Ready to Test]` · `[Testing]` · `[Promoted]` · `[Parked]` · `[Disproved]`  
-*Last updated: 2026-12-28 (re-ranked & pruned after 7-thread `DEEP_RESEARCH_REPORT.md` synthesis)*
+*Last updated: 2026-12-28 (incorporated Claude's `HANDOFF_REVIEW.md` audit: Bet 3 closed, `div_2s` deprioritized, `--no-dropout` + build attribution queued)*
 
 ---
 
@@ -14,35 +14,38 @@
 1. **Real MLX Seeds (`state_62` uint32 `(1, 2)` PRNG key):** Overwrite the sampler key tensor inside `_initial_state` with `mx.random.key(seed)` (and `mx.stack([mx.random.key(seed + i) ...])` for batch-2); assert two seeds diverge and one seed repeats bit-for-bit. Measure 4-seed SD on the 8 Part 1 clips.
 2. **24-Clip Paired Manifest + Bootstrap CIs:** Sample 24 held-out 45s clips (max 2/track across 15 tracks), save per-clip/per-seed metrics, and report paired deltas with track-level bootstrap 95% CIs (fixing `onset_wins` interpretation).
 3. **Change-Response Metrics (`score_switch_response` + Common-Seed Divergence + `t80_sec`):** Port guitar A→B cross-key splices (`20s` of `45s`), post-splice onset preference, common-seed coarse-token divergence (`1s / 2s`), and seconds to 80% of steady prompt lift (`t80_sec`).
-4. **Training Housekeeping (Before Any Future GPU Run):** Fix `val_loss` / `lora_best` selection from `(1.4, 0.6, 3.6)` → `(0, 0, 0)` (`train/loop.py:766-768`), update stale dataclass defaults in `config.py`, and run `diag_position_bands.py` on `Stage A+ r=64`.
+4. **Training Housekeeping (Before Any Future GPU Run):** Fix `val_loss` / `lora_best` selection from `(1.4, 0.6, 3.6)` → `(0, 0, 0)` (`train/dataset.py:706-715`, called from `train/loop.py:307`), update stale dataclass defaults in `config.py`, and run `diag_position_bands.py` on `Stage A+ r=64`.
 
 ---
 
-## Top 3 Zero-Training Frontier Bets (Execute First — Local M5, `$0` Cloud)
+## Top 3 Zero-Training Frontier Bets (Completed on Local M5, `$0` Cloud — see `FRONTIER_BETS_RESULTS.md` & `HANDOFF_REVIEW.md`)
 
-- **`[Testing]` Bet 1 — Goose Prompt Ladder, Level Control & Live Switching / Glide:**
-  - *Mechanism:* Training slices are flat (`5` of `102` ≥6 dB source builds sit wholly inside a slice), while training refreshed MusicCoCa style every 5s from the guitar-free band mix (`r=0.495` onset density, `75–87%` energy ordering at `k=4`), and Hello A2A holds the prompt frozen.
-  - *Bet 1 A1–A5 results (`bet1_report.json`, 320 renders, real `state_62` seeds):*
-    - **A3 Level-vs-Content Control (MAJOR WIN):** Both mechanisms work independently! Scaling **one single peak prompt** (`Feel It Now`) down `-12 / -6 / 0 dB` produces a clean, monotonic **`+3.81 dB` RMS / `+7.94 dB` midrange / `1.85×` onset-rate (`1.83 → 3.39/s`)** dial with zero quiet-clip dropouts; gain-matched pairs (both normalized to `-18.0 dBFS`) *still* lift `+3.26 dB` RMS / `+1.43/s` onsets (`4/4` wins) from content alone.
-    - **A1 + A2:** All 3 train-pool same-jam pairs cleared `> +3.0 dB` (`12/12` clip wins: *Feel It Now* `+4.07`, *Red Bird* `+3.21`, *This Old Sea* `+3.12` with `0%` dropouts). Held-out *Madhuvan* lifted `+1.76 dB` (`+3.79 dB` mid), while held-out *Factory Fiction* inverted (`-1.62 dB`) because its `quiet` window had `6.9%` high-freq cymbal wash (breaking A4's quiet rung while `groove → build → peak` ordered monotonically).
-    - **A5 Switch Speed (`Coherence 100%`):** *LTW ↔ Red Bird* reached `t80` in `4.4s` build / `7.0s` release (`±0.68 dB` gap); *Feel It Now* quiet ↔ peak was slow (`17.7s / 14.0s`) due to `1.0` history inertia. Test `Coherence 80–90%` (or brief coherence dip) and `-12/-6/0 dB` gain rungs for faster switching.
-  - *Live Jam Portal path:* `javabot-cp`'s `MrtBridge` (`http://127.0.0.1:62422/api/message`) already bypasses CoreMIDI for `selectPreset` + `output_gain_db`; user's **Fishman Triple Play** hexaphonic MIDI pickup can feed clean velocity/density/polyphony straight into a lean Java portal to steer presets + fretboards without noisy audio pitch tracking.
+- **`[Promoted — Curated & Gain-Scaled Ladders]` Bet 1 — Goose Prompt Ladder, Level Control & Live Switching / Glide:**
+  - *Mechanism:* Training slices are flat (`5` of `102` ≥6 dB source builds sit wholly inside a slice; 34% of rising minutes survive inside 40s windows), while training refreshed MusicCoCa style every 5s from the guitar-free band mix, and Hello A2A holds the prompt frozen.
+  - *Bet 1 A1–A5 final results (`bet1_report.json`, 320 renders, real `state_62` seeds):*
+    - **A3 Level-vs-Content Control (Calibrated):** Scaling one peak prompt (`Feel It Now`) down `-12 / -6 / 0 dB` lifts `-12 → 0 dB` in `8/8` renders (`+3.81 dB` RMS / `+7.94 dB` mid / `1.85×` onset rate, `0%` dropouts), though the `-6 dB` middle rung ordered between them in `4/8` renders (verified two-position switch so far; level sweep not yet run on Stock). Gain-matched pairs (`-18.0 dBFS`) independently lift `+3.26 dB` RMS / `+1.43/s` onsets (`4/4` clips) from content alone.
+    - **A1 + A2 (Curation Gate Caveat):** All 3 train-pool same-jam pairs cleared `> +3.0 dB` (`12/12` clip wins: *Feel It Now* `+4.07` vs Stock `+0.87`, *Red Bird* `+3.21`, *This Old Sea* `+3.12`). Held-out *Madhuvan* lifted `+1.77 dB`, while held-out *Factory Fiction* inverted (`-1.62 dB`, failing automated `3 dB` & 4-rung gates) due to `6.9%` >4 kHz cymbal wash in its auto-picked quiet window.
+    - **A5 Switch Speed (`Coherence 100%`):** *LTW ↔ Red Bird* reached `t80` in `4.4s` build / `7.0s` release (`11–12/16` reached); *Feel It Now* took `17.7s / 14.0s` (`8/16` reached; lower Coherence untested).
+  - *Next check:* Verify exported glide stones order monotonically in level; consider bumping `GlideConfig` default period (`60s → 120s`) to match 8–18s response lag.
 
-- **`[Testing]` Bet 2 — Input Recalibration (`45–60%`) + Seeded 24-Clip & Dry-Guitar Audit:**
-  - *`seed_sd` baseline (4 real seeds × 8 clips, `seed_sd_report.json`):* `StageAPlus_def` (`+0.1671` warm onset) vs `Stock_def` (`+0.1847`) paired diff `-0.0175` (`SE 0.0159, t = -1.10, CI [-0.046, +0.008], 4/8` wins — not statistically distinguishable); within-clip seed SD `0.031–0.033`. Full 24-clip stems run (`bet2`) currently executing; dry DI stratum awaits user's 8 takes.
+- **`[Promoted — Matched Input 1.2 Parity Confirmed on Stems; Dry DI Pending]` Bet 2 — Input Recalibration (`45–60%`) + Seeded 24-Clip & Switch Audit:**
+  - *Final results (`bet2_report.json`, 672 renders across 24 clips / 15 tracks × 4 real seeds + 12 cross-key splice pairs, incl. matched `Stock_in12`):*
+    - **Matched `Input 1.2` (`StageAPlus_in12` vs `Stock_in12`, 96 renders each):** Warm onset **`+0.1342` vs `+0.1401`** (**`-0.0058`, `t=-0.78`, exact `12/24` tie, CI `[-0.0221, +0.0085]`**!), `post_onset_b_minus_a` **`+0.0941` vs `+0.1025`** (`-0.0085`, `t=-0.74`, `6/12`), identical **`1/96` drone flags**. Input knob lift on Stage A+ (`+0.0132`, `t=+2.76`, `19/24`) matches/exceeds Stock (`+0.0104`, `t=+1.74`, `17/24`).
+    - **Remaining tiny differences at matched `1.2`:** Harmonic `switch_gain` (`0.2314` vs `0.2622`, `-0.0308`, `t=-1.78`, `4/12`, CI `[-0.064, +0.0001]`) and `div_2s` (`0.6333` vs `0.7158`, `t=-4.00`, `1/12`, no audible counterpart) — clean falsifiable targets for our Cotter 2026 **`--no-dropout`** arm!
+    - **8-of-8 Drone Ear Audit (`FRONTIER_BETS_RESULTS.md` §5A):** 5/8 flags (`2/2` Stock, `3/3` `in06`) were clean false positives on quiet breaks/fades; all 3 real audible faults (`1/96` `in12`, `1/48` `in09`, `1/48` `in20`) occurred exclusively on `butter_rum`'s sudden quiet drop at `Input >= 0.9`.
+    - **Remaining control:** `--dry-dir` with user's 8 dry Fractal DI takes.
 
-- **`[Promoted — Stage 1 PASS]` Bet 3 — Guitar-Only Batch-2 Logit Guidance on the Already-Installed `.mlxfn` Export:**
-  - *Stage 1 result (`bet3_stage1_report.json`, 172 renders, real seeds `42 & 1337`, knobs `0/0/0`):* **SMASHED every gate!**
-    - `StageAPlus_s10` (`-1/-1`): warm onset `+0.1522` vs `+0.1071` (`+0.0452`, `t = +2.38`, `CI [+0.013, +0.082]`, **`7/8` clips**), drones dropped **`4/16 → 0/16`**, cross-key switch gain **`4.6×`** (`+0.041 → +0.187`), post-splice onset pref **`2×`** (`+0.034 → +0.069`), `div_1s` `0.39 → 0.56`, midrange guard `-1.67 dB` (`<= 2.0 dB` PASS).
-    - `StageAPlus_s15` (`-1.5/-1.5`) & `split15` (`-1.5/0, cutoff=3`): warm onset `+0.1670 / +0.1621` (**BEATS `Stock_s10` `+0.1601`**, `7/8` clips, `CI` strictly positive!), `split15` full onset `+0.1817` (beats Stock `+0.1736`), post-splice onset pref `2.9×` (`+0.097`), and runs at **`24.1 ms/step` (`p95 = 24.9 ms` vs `40 ms` real-time budget)** on M5 Pro!
-  - *Next step:* Bet 3 Stage 2 (test `s=1.0 / s=1.5 / split15` with active Role `3.6` + Style `1.4`, ear-audit renders blind vs batch-1, then either add a Guitar-Only Row-2 mode to local `Hello A2A.app` — controllable right from `MrtKnob.COARSE_STYLE / FINE_STYLE` via `MrtBridge`! — or distill into batch-1).
+- **`[Parked — Closed: Working Diagnostic Only]` Bet 3 — Guitar-Only Batch-2 Logit Guidance:**
+  - *Closed after `HANDOFF_REVIEW.md`:* Stage 1 (`knobs 0/0/0`) proved guitar conditioning can be amplified, **but** against `Input 1.2` + defaults (`+0.168` on those 8 clips), `s10` trails, `s15` ties (`t = -0.07`), blind multimodal ear audit tied `4–4` (note: `3/3` calibration tested gross faults only), and `in20 − in12` (`+0.003, t=+0.42`) shows extra guitar weight has stopped paying on this metric. **Skip Stage 2**; reopen *only* on switch pairs if dry DI takes show a gap `Input ≥ 0.9` cannot close.
 
 ---
 
 ## Gated Training & Data Bets (Only If Bets 1–3 Route Here)
 
-- **`[Idea]` Build-Leg Data Recovery (Promoted If Bet 1 Passes — or Immediately If Bet 1 Fails):**
-  - *Context:* Stage A source tracks contain `102` rises `≥6 dB` (`~4,100` extrapolated across the 617h library), yet only `5` sit wholly inside a training slice (`0.14h` total). First step is **attribution** (vocals vs. bleed gate vs. slicing rule) before any new demixing. Improves *how transitions sound* when the style moves.
+- **`[Ready to Test]` Build-Loss Attribution, Window-Level QA & Cotter-Era Adapter (`--no-dropout` Arm):**
+  - *Build attribution first (`HANDOFF_REVIEW.md`):* `slicer.py` does NOT cut at transitions (it splits >240s stretches evenly), so longer slices alone won't recover builds. Count lost rising minutes by cause on Stage A stems first (fixed `-30 dBFS` vocal mask firing at loud peaks vs. whole-slice `red_min_worst_5s_coherence: 0.55` gate vs. 60s floor), then move QA/energy tagging from whole slices to 40s windows with track-relative thresholds.
+  - *Clean Cotter benchmark & recipe:* Line-up note: `2024` (`audio/batch_2024`, 21 tracks) is **5-piece** (Cotter + Jeff Arevalo), whereas `2025–2026` is **4-piece** (Cotter solo, Jeff departed March 2025). Keep the 8 unseen-title songs (including `Fish In The Sea`) out of Cotter training, define a track-level Cotter holdout before slicing, test any new QA on Stage A stems first, and run **two arms on the same Cotter shards**: unchanged Stage A+ Depth-only recipe + **`--no-dropout`** (to test if frozen-trunk dropout caused the slight `Input 0.6` / early-token lag; evaluate at `Input 0.6` & `div_2s`).
+  - *Improved Mirror Live Trial:* Hello A2A's shipped default still untested live with `MRT_LOG_STEP_STATS=1`.
 
 - **`[Idea]` Depth-Only LoRA Under Stochastic DAD (`dad_alpha = 0.95 / 0.90`, Gated on Bets 2 + 3):**
   - *Scope update:* Prior failed `dad < 1.0` runs were temporal adapters with 15% corruption or silent-keys shards; a clean depth-only DAD arm was never tested (needs explicit user exception to `AGENTS.md`). Run zero-cost archive pre-check first (`diag_position_bands.json` optimal-response formula at `0.96` vs `1.0`); if positive, test 3 × 13-min arms (`0.95`, `0.90`, control `1.0`), all evaluated at `1.0`. Include `--no-dropout` control on frozen trunk.
@@ -62,8 +65,7 @@
 - **`[Idea]` Ground-Truth Demix Test & Keys-Ducking Relaxation + Role-Matched Solo Style:**
   - *Context:* `strict_clean_guitar` min-ensemble discarded energy accounts for ~4/5 of midrange keys ducking (`-0.41 dB/dB` vs guitar), and stage guitar carries 1–2 kHz drum bleed. Test on a synthetic ground-truth mix before any re-demix. Also consider role-matched style conditioning for solo-role training samples (currently all roles use full-band style).
 
-- **`[Idea]` Era-Specific Adapters (2024–2025 Cotter Ellis vs. 2022–2023 Ben Atkind) & Improved Mirror Live Trial:**
-  - *Context:* Improved Mirror (Hello A2A's shipped default) has never been evaluated here; try live with `MRT_LOG_STEP_STATS=1`. Era-specific adapters remain a fun future flavor once core bets conclude.
+- **`[Parked]` Era-Specific Adapters (Moved to `[Ready to Test]` above with Build-Leg Recovery).**
 
 ---
 

@@ -197,7 +197,12 @@ def test_dataset_energy_balance_all_7_roles_8frame_alignment_and_style_masking(
         )
 
     loaded = load_shards([shards_dir])
-    cfg = TrainDataConfig(window_frames=64)
+    cfg = TrainDataConfig(
+        window_frames=64,
+        style_range=(-1.0, 4.0),
+        audio_range=(0.0, 2.0),
+        role_range=(-1.0, 4.0),
+    )
     probs = compute_energy_sampling_weights(loaded, cfg.energy_weights)
     by_state: dict[str, float] = {}
     for s, p in zip(loaded, probs, strict=True):
@@ -414,6 +419,7 @@ def test_micro_gate3_overfit_resume_and_merged_safetensors_parity(tmp_path: Path
         style_mask_prob=0.0,
         guitar_mask_prob=0.0,
         role_mask_prob=0.0,
+        style_suffix_prob_k4=0.0,
         style_suffix_prob_k6=1.0,
         style_suffix_prob_k12=0.0,
     )
@@ -603,7 +609,9 @@ def test_sampler_caps_pitch_shifted_shard_probability(tmp_path: Path) -> None:
     loaded = load_shards([shards_dir])
 
     # Uncapped: 4/5 = 80% shifted
-    s_uncapped = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32))
+    s_uncapped = ShardBatchSampler(
+        loaded, TrainDataConfig(window_frames=32, max_shifted_prob=None)
+    )
     shifted_idx = [i for i, s in enumerate(loaded) if "__p" in s.slice_id]
     assert float(np.sum(s_uncapped.shard_probs[shifted_idx])) == pytest.approx(0.80, abs=1e-6)
 
@@ -611,15 +619,31 @@ def test_sampler_caps_pitch_shifted_shard_probability(tmp_path: Path) -> None:
     s_half = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32, max_shifted_prob=0.50))
     assert float(np.sum(s_half.shard_probs[shifted_idx])) == pytest.approx(0.50, abs=1e-6)
 
-    # Disabled (0.0): 100% originals
-    s_orig = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32, max_shifted_prob=0.0))
+    # Disabled (0.0 — also the default): 100% originals
+    s_orig = ShardBatchSampler(loaded, TrainDataConfig(window_frames=32))
     assert float(np.sum(s_orig.shard_probs[shifted_idx])) == pytest.approx(0.0, abs=1e-9)
 
     # Validation batches must evaluate strictly on original (unshifted) slices when present
+    # and default to plain conditional knobs (0.0, 0.0, 0.0) matching training distribution.
     eval_batches = build_deterministic_eval_batches(
         loaded, TrainDataConfig(window_frames=32), batch_size=2, num_batches=3
     )
     assert all("__p" not in sid for eb in eval_batches for sid in eb.slice_ids)
+    from mrt3_goose.train.dataset import pack_encoder_inputs
+
+    # Verify default eval knobs encode (0.0, 0.0, 0.0) CFG channels (channels 21..23)
+    zero_packed = pack_encoder_inputs(
+        style_tokens=np.zeros((32, 12), dtype=np.int32),
+        guitar_tokens=np.zeros((32, 8), dtype=np.int32),
+        role_id="bass+drums+other",
+        cfg_musiccoca=0.0,
+        cfg_audio=0.0,
+        cfg_role=0.0,
+    )
+    for eb in eval_batches:
+        assert np.all(eb.source_tokens[:, :, 21] == zero_packed[0, 21])
+        assert np.all(eb.source_tokens[:, :, 22] == zero_packed[0, 22])
+        assert np.all(eb.source_tokens[:, :, 23] == zero_packed[0, 23])
 
 
 def test_training_logs_step0_base_val_and_per_rvq_losses(tmp_path: Path) -> None:

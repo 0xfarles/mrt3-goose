@@ -15,8 +15,8 @@ public record GlideConfig(
 
     public static final GlideConfig DEFAULT = new GlideConfig(
             LfoShape.TYPE2_WANDER,
-            60.0,
-            3.0,
+            120.0,
+            5.0,
             0.0,
             1.0,
             true,

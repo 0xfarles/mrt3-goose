@@ -495,19 +495,19 @@ class TrainDataConfig:
     )
     roles: tuple[str, ...] = CANONICAL_ROLE_NAMES
     role_weights: dict[str, float] | None = None
-    style_range: tuple[float, float] = (-1.0, 4.0)
-    audio_range: tuple[float, float] = (0.0, 2.0)
-    role_range: tuple[float, float] = (-1.0, 4.0)
-    style_mask_prob: float = 0.15
-    guitar_mask_prob: float = 0.05
-    role_mask_prob: float = 0.20
-    style_suffix_prob_k4: float = 0.0
-    style_suffix_prob_k6: float = 0.50
-    style_suffix_prob_k12: float = 0.35
+    style_range: tuple[float, float] = (0.0, 0.0)
+    audio_range: tuple[float, float] = (0.0, 0.0)
+    role_range: tuple[float, float] = (0.0, 0.0)
+    style_mask_prob: float = 0.10
+    guitar_mask_prob: float = 0.10
+    role_mask_prob: float = 0.10
+    style_suffix_prob_k4: float = 0.50
+    style_suffix_prob_k6: float = 0.15
+    style_suffix_prob_k12: float = 0.20
     frozen_style_prob: float = 0.0
     allow_missing_explicit_val: bool = False
-    max_shifted_prob: float | None = None
-    eval_num_batches: int = 4
+    max_shifted_prob: float | None = 0.0
+    eval_num_batches: int = 8
 
     def __post_init__(self) -> None:
         if self.window_frames <= 0:
@@ -600,10 +600,10 @@ class TrainLoopConfig:
     compute_dtype: str = "bfloat16"
     base_param_dtype: str = "bfloat16"
     remat: bool = True
-    dad_alpha: float | None = None
-    eval_dad_alpha: float | None = None
+    dad_alpha: float | None = 1.0
+    eval_dad_alpha: float | None = 1.0
     dropout_enabled: bool = True
-    decoder_token_dropout_prob: float = 0.15
+    decoder_token_dropout_prob: float = 0.0
     decoder_corruption_mode: str = "random_token"
     mask_invalid_codebook_logits: bool = False
     log_every: int = 10

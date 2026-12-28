@@ -49,6 +49,7 @@ data:
   style_mask_prob: 0.0
   guitar_mask_prob: 0.0
   role_mask_prob: 0.0
+  style_suffix_prob_k4: 0.0
   style_suffix_prob_k6: 0.70    # Matches Hello A2A default style_rvq_levels = 6
   style_suffix_prob_k12: 0.30
   eval_num_batches: 4

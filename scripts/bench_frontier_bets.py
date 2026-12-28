@@ -1182,6 +1182,7 @@ def run_bet2_seeded_audit(
 
     core_arms = [
         ("Stock_in06", stock_model, 0.6),
+        ("Stock_in12", stock_model, 1.2),
         ("StageAPlus_in06", candidate_model, 0.6),
         ("StageAPlus_in12", candidate_model, 1.2),
     ]
@@ -1515,6 +1516,16 @@ def run_bet2_seeded_audit(
             arms_out["Stock_in06"]["clip_warm_means"],
             clip_to_track,
         ).to_dict(),
+        "in12_vs_stock12": paired_track_bootstrap(
+            arms_out["StageAPlus_in12"]["clip_warm_means"],
+            arms_out["Stock_in12"]["clip_warm_means"],
+            clip_to_track,
+        ).to_dict(),
+        "stock12_vs_stock06": paired_track_bootstrap(
+            arms_out["Stock_in12"]["clip_warm_means"],
+            arms_out["Stock_in06"]["clip_warm_means"],
+            clip_to_track,
+        ).to_dict(),
         "in12_vs_in06": paired_track_bootstrap(
             arms_out["StageAPlus_in12"]["clip_warm_means"],
             arms_out["StageAPlus_in06"]["clip_warm_means"],
@@ -1525,9 +1536,24 @@ def run_bet2_seeded_audit(
             switch_out["Stock_in06"]["pair_gain_means"],
             pair_to_track,
         ).to_dict(),
+        "switch_gain_in12_vs_stock12": paired_track_bootstrap(
+            switch_out["StageAPlus_in12"]["pair_gain_means"],
+            switch_out["Stock_in12"]["pair_gain_means"],
+            pair_to_track,
+        ).to_dict(),
         "switch_ons_in12_vs_stock": paired_track_bootstrap(
             switch_out["StageAPlus_in12"]["pair_ons_means"],
             switch_out["Stock_in06"]["pair_ons_means"],
+            pair_to_track,
+        ).to_dict(),
+        "switch_ons_in12_vs_stock12": paired_track_bootstrap(
+            switch_out["StageAPlus_in12"]["pair_ons_means"],
+            switch_out["Stock_in12"]["pair_ons_means"],
+            pair_to_track,
+        ).to_dict(),
+        "switch_div2_in12_vs_stock12": paired_track_bootstrap(
+            switch_out["StageAPlus_in12"]["pair_div2_means"],
+            switch_out["Stock_in12"]["pair_div2_means"],
             pair_to_track,
         ).to_dict(),
     }

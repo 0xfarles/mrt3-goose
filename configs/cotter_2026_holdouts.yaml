@@ -1,0 +1,16 @@
+description: >
+  Permanent locked track-level validation holdouts for Pure 4-Piece Cotter 2026
+  (audio/raw_flac_cotter26/, 46 curated tracks = 12.91 raw hrs). Never redraw randomly.
+  Holds out 5 long tracks spanning all 4 full shows (3 unseen titles + 2 unseen dates of
+  multi-take titles = 1.29 raw hrs), keeping all 6 standalone summer singles (Red Bird,
+  Madhuvan, Arcadia, Thatch, Everything Must Go, Good2B) and 41 total tracks (11.62 raw hrs)
+  strictly in training. Zero overlap with Stage A's 8 unseen-title benchmark songs.
+
+holdout_a_unseen_titles:
+- raw_flac_cotter26__2026_04_19_st_augustine_05_madalena
+- raw_flac_cotter26__2026_08_28_red_rocks_05_hot_love_the_lazy_poet
+- raw_flac_cotter26__2026_11_11_nashville_10_running_up_that_hill
+
+holdout_b_seen_titles_unseen_dates:
+- raw_flac_cotter26__2026_04_10_asheville_02_dustin_hoffman
+- raw_flac_cotter26__2026_08_28_red_rocks_11_good2b
