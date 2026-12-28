@@ -1,0 +1,146 @@
+# Goose Hello A2A Starter Preset Packs & Dynamic Ladders
+# Exported to ~/Documents/Magenta/magenta-rt-v3/a2a_presets/ by scripts/export_a2a_presets.py.
+# Every window uses Accomp Only (bass + drums + other, ZERO guitar) at 48 kHz stereo PCM.
+
+default_roles: [bass, drums, other]
+default_window_sec: 10.0
+default_glide_steps: 15
+
+ladders:
+  - id: goose_feel_it_now_gain
+    title: "Feel It Now (Gain Ladder)"
+    description: "Empirically verified single-pocket gain ladder (-12 / -6 / 0 dB): +3.81 dB RMS, 1.85x onset lift, 0% quiet dropouts."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "-12 dB"
+        preset_id: goose_fin_gain_quiet
+        title: "Goose: Feel It Now — Quiet (-12 dB)"
+        energy: 0.15
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+        start_sec: 100.6
+        gain_db: -12.0
+      - id: groove
+        label: "Groove"
+        subtitle: "-6 dB"
+        preset_id: goose_fin_gain_groove
+        title: "Goose: Feel It Now — Groove (-6 dB)"
+        energy: 0.52
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+        start_sec: 100.6
+        gain_db: -6.0
+      - id: peak
+        label: "Peak"
+        subtitle: "0 dB"
+        preset_id: goose_fin_gain_peak
+        title: "Goose: Feel It Now — Peak (0 dB)"
+        energy: 0.95
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+        start_sec: 100.6
+        gain_db: 0.0
+
+  - id: goose_feel_it_now_dynamic
+    title: "Feel It Now (Ambient -> Peak)"
+    description: "Same-jam ambient quiet to soaring peak (+4.07 dB RMS lift, +5.4 dB mid lift) with smooth MusicCoCa glide stones."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "Ambient"
+        preset_id: goose_fin_dyn_quiet
+        title: "Goose: Feel It Now — Ambient Quiet"
+        energy: 0.12
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+        start_sec: 63.1
+      - id: groove
+        label: "Groove"
+        subtitle: "-6 dB"
+        preset_id: goose_fin_gain_groove
+        title: "Goose: Feel It Now — Groove (-6 dB)"
+        energy: 0.52
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+        start_sec: 100.6
+        gain_db: -6.0
+      - id: peak
+        label: "Peak"
+        subtitle: "Soaring"
+        preset_id: goose_fin_gain_peak
+        title: "Goose: Feel It Now — Peak (0 dB)"
+        energy: 0.95
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003
+        start_sec: 100.6
+
+  - id: goose_this_old_sea
+    title: "This Old Sea (Same-Jam)"
+    description: "Clean same-jam quiet -> peak pair (+3.12 dB RMS lift, 0% quiet dropout)."
+    glide_steps: 12
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "Warm"
+        preset_id: goose_tos_quiet
+        title: "Goose: This Old Sea — Quiet"
+        energy: 0.20
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_01_15_13_this_old_sea__s002
+        start_sec: 13.06
+      - id: peak
+        label: "Peak"
+        subtitle: "Full"
+        preset_id: goose_tos_peak
+        title: "Goose: This Old Sea — Peak"
+        energy: 0.92
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_01_15_13_this_old_sea__s002
+        start_sec: 187.90
+
+  - id: goose_red_bird
+    title: "Red Bird (Same-Jam)"
+    description: "Emotional Red Bird jam arc: mellow intro pocket -> soaring peak (+3.21 dB RMS lift)."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "Intro"
+        preset_id: goose_rb_quiet
+        title: "Goose: Red Bird — Quiet"
+        energy: 0.20
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_09_red_bird__s003
+        start_sec: 55.60
+      - id: peak
+        label: "Peak"
+        subtitle: "Soaring"
+        preset_id: goose_rb_peak
+        title: "Goose: Red Bird — Peak"
+        energy: 0.95
+        slice_dir: data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_01_09_red_bird__s003
+        start_sec: 162.90
+
+  - id: goose_factory_fiction_holdout
+    title: "Factory Fiction (Red Rocks)"
+    description: "Held-out Red Rocks 3-rung progression (Groove -> Build -> Peak, verified monotonic ordering)."
+    glide_steps: 12
+    rungs:
+      - id: groove
+        label: "Groove"
+        subtitle: "Pocket"
+        preset_id: goose_ff_groove
+        title: "Goose: Factory Fiction — Groove"
+        energy: 0.35
+        slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s007
+        start_sec: 80.70
+      - id: build
+        label: "Build"
+        subtitle: "Drive"
+        preset_id: goose_ff_build
+        title: "Goose: Factory Fiction — Build"
+        energy: 0.68
+        slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s004
+        start_sec: 68.82
+      - id: peak
+        label: "Peak"
+        subtitle: "Peak"
+        preset_id: goose_ff_peak
+        title: "Goose: Factory Fiction — Peak"
+        energy: 0.95
+        slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s005
+        start_sec: 120.83

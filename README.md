@@ -12,6 +12,7 @@
 - **Role-flexible practice & songwriting:** Solo just `drums` to lock in pocket, `bass+drums` to comp chords, or `bass+drums+other` for a full-band Type II jam—while keeping Hello A2A's live `style`, `input_audio`, and `role` guidance knobs responsive.
 - **Swappable era/band adapters:** Each trained LoRA is only ~14 MB (`depth_decoder` r32 or `temporal_ffn` r16), so you can maintain separate adapters for different tours/eras—or adapt the exact same pipeline to *any* live band's lossless soundboards (Grateful Dead, Phish, Khruangbin, Billy Strings, etc.).
 - **10-Second Audio Prompt Roulette for Hello A2A:** Includes a lightweight local web app (`scripts/prompt_roulette.py`) that scans your raw soundboards or guitar-free demixed slices, scores musical jam pockets (`groove`, `build`, `peak`, `quiet`), snaps windows to beat transients, and lets you roll, nudge `±5s`, and save clean 48 kHz stereo WAV prompts straight into a bank for Hello A2A.
+- **MRT3 Live Console & Type-II Prompt Glide (`clients/java/`):** A general-purpose, model-agnostic Java 21 + Swing/FlatLaf live control surface (`com.mrt3:mrt-core` + `com.mrt3:mrt-ui`) that drives unmodified Hello A2A over its `:62422` dev-server hook with **Dynamic Prompt Ladders**, **LFO / Type-II Glide** trajectories, **Blind A/B** model testing, atomic role pinning, and live GPU latency + stereo I/O telemetry.
 
 ---
 
@@ -137,6 +138,53 @@ uv run python scripts/prompt_roulette.py serve --index data/prompt_index.sqlite 
 
 ---
 
+## MRT3 Live Console & Dynamic Prompt Glide (`clients/java/`)
+
+![MRT3 Live Console with Type-II Wander Glide Active](docs/images/mrt_live_console.png)
+
+### The Concept: Breaking Out of Static Backing Loops
+
+In stock Hello A2A, a single audio or text style prompt locks the rhythm section into one fixed intensity level for the entire jam. Real improv doesn't stay flat—it breathes through sparse ambient pockets, patient builds, soaring peaks, and quiet resets.
+
+Because Hello A2A re-reads user preset JSONs (`~/Documents/Magenta/magenta-rt-v3/a2a_presets/<id>.json`) fresh from disk on every `selectPreset` call with zero model reload, you can steer MRT3's dynamics continuously without modifying Hello A2A's native binary:
+
+1. **Dynamic Prompt Ladders:** `scripts/export_a2a_presets.py` encodes guitar-free (`Accomp Only`) audio windows—either distinct quiet/groove/build/peak pockets from a jam or gain-swept slices of a single pocket—into native 12-token MusicCoCa user presets plus a ladder manifest (`a2a_presets/ladders/*.json`). Jump instantly between energy rungs (`1`–`4`) while **Pin active roles** keeps your Bass/Drums/Keys toggles untouched via atomic bridge dispatch.
+2. **Smooth Stepping Stones & LFO / Type-II Glide:** Alongside discrete rungs, the exporter spherically interpolates (SLERP) between rung embeddings in MusicCoCa space and quantizes 12–15 distinct intermediate stepping-stone presets (`glide_*`). The console's **Glide Engine** traverses those stones on a live trajectory—**Type-II Wander** (a three-harmonic incommensurate wave that evolves organically without sounding mechanically periodic), **Sine**, **Triangle**, **Build (Ramp Up)**, **Release (Ramp Down)**, or **Random Walk**—enforcing configurable minimum dwell time and boundary hysteresis so the band settles naturally into each pocket before moving on. Hit **Hold** anytime to lock onto a great pocket, or nudge `◀` / `▶` manually.
+3. **Model-Agnostic Live Console & Blind A/B:** Built as a general-purpose MRT3 controller (works with Stock MRT3 or any custom `.mlxfn`), featuring one-click **Live Defaults**, **Blind A/B** mode (randomizing two local models behind hidden `Model A` / `Model B` buttons with a `Reveal` toggle for honest ear tests), stereo `IN`/`OUT` peak-hold meters, live Metal GPU `frameMs` + `resyncs` telemetry, and a collapsible **Advanced & Calibration** drawer exposing all 22 Hello A2A parameters plus live MusicCoCa tokens.
+
+### Reusable Two-Module Maven Architecture
+
+`clients/java/` is split cleanly into two Java 21 LTS Maven modules (`mvn clean install` publishes both to `mavenLocal()` so any Java desktop app or music workbench can depend on them directly):
+
+- **`com.mrt3:mrt-core` (headless, zero Swing/AWT deps):** Embedded `MrtBridgeServer` (`127.0.0.1:62422`), `MrtApi` / `HttpMrtApi` / `FakeMrtApi`, single-worker `MrtDriver` + `LatestOnly` coalescer, `PresetStore`, deterministic `GlideEngine`, and Phase 2 `TriggerTarget` seams for MIDI footswitches / guitar-to-MIDI reactive control.
+- **`com.mrt3:mrt-ui` (Swing + FlatLaf 3.6):** Embeddable `MrtConsolePanel` (`FULL` studio console or `COMPACT` vertical dock) plus `MrtStandaloneApp`.
+
+```bash
+# Build, run all JUnit/Swing tests, and install com.mrt3:{mrt-core,mrt-ui} to ~/.m2
+./clients/java/build.sh
+
+# Preview the console offline with live simulated meters & Type-II Wander (no Hello A2A needed)
+./clients/java/run-fake.sh
+
+# Export starter ladders & smooth glide stepping stones to Hello A2A's a2a_presets/
+uv run python scripts/export_a2a_presets.py --config configs/a2a_preset_packs.yaml
+
+# Run live (start console first so the :62422 bridge is listening, then open MRT3 - Hello A2A.app)
+./clients/java/run-console.sh
+```
+
+To embed the panel (or just the headless engine) in another Maven project:
+
+```xml
+<dependency>
+    <groupId>com.mrt3</groupId>
+    <artifactId>mrt-ui</artifactId> <!-- or mrt-core for headless control -->
+    <version>0.1.0-SNAPSHOT</version>
+</dependency>
+```
+
+---
+
 ## CLI Reference
 
 | Command | Purpose |
@@ -151,6 +199,8 @@ uv run python scripts/prompt_roulette.py serve --index data/prompt_index.sqlite 
 | `mrt3-export` | Merge LoRA adapter into `mrt3_base.safetensors` and run `mrt mlx export` for Apple Silicon |
 | `mrt3-eval` | Batch offline A2A rendering across candidate checkpoints + side-by-side HTML ear-eval player |
 | `scripts/prompt_roulette.py` | Index soundboards/slices and serve the local 10s Hello A2A Audio Prompt Roulette web app |
+| `scripts/export_a2a_presets.py` | Encode `Accomp Only` ladders & SLERP glide stepping stones into Hello A2A `a2a_presets/` |
+| `clients/java/run-console.sh` | Launch the standalone Java/Swing MRT3 Live Console with embedded `:62422` Hello A2A bridge |
 
 ---
 
@@ -182,7 +232,10 @@ mrt3-goose/
 ├── audio/
 │   └── BATCHES.md              # Text manifest of curated batches (all audio files are gitignored)
 ├── configs/                    # YAML configs for demix profiles, QA thresholds, augment, tokenize, LoRA
+├── clients/java/               # Reusable Java 21 Maven modules (mrt-core headless engine + mrt-ui Swing console)
+├── docs/images/                # README screenshots & visual assets
 ├── scripts/
+│   ├── export_a2a_presets.py   # Export Accomp-Only preset ladders & SLERP glide stones to Hello A2A
 │   ├── prompt_roulette.py      # CLI + local web UI for 10s Hello A2A audio prompt roulette
 │   └── cloud/                  # Vast.ai / RunPod bootstrap, sync, prep, Gate 3 overfit, and train scripts
 ├── src/mrt3_goose/
