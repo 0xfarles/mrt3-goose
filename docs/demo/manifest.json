@@ -1,6 +1,6 @@
 {
   "title": "mrt3-goose \u2014 Real-Time AI Jam-Band Accompaniment Demo",
-  "subtitle": "Same 25-second non-training electric guitar input \u2192 real-time bass, drums, and keys generated on Apple Silicon (8-bit MLX) by Magenta RealTime 3 (2.3B) and lightweight LoRA adapters. Switch models mid-phrase without losing your place.",
+  "subtitle": "Same 25-second non-training electric guitar input \u2192 real-time bass, drums, and keys generated on Apple Silicon (8-bit MLX) by Magenta RealTime 3 (2.3B) and lightweight LoRA adapters, driven by real Goose Accomp-Only audio prompts at Coherence 80% / Input 60%. Switch models mid-phrase without losing your place.",
   "hidden": true,
   "audio_format": "mp3",
   "seeds": [
@@ -9,8 +9,8 @@
   "default_model_key": "StageAPlusDepth",
   "about_paragraphs": [
     "Every clip on this page uses a 25-second isolated electric guitar excerpt strictly excluded from training: five completely unseen song titles (Creatures, Elizabeth, Jive Lee, So Ready, Butter Rum) plus three held-out 2023 performances (Rockdale, Factory Fiction at Red Rocks, Arrow).",
-    "All five models are exported 8-bit MLX (.mlxfn) bundles rendered locally on Apple Silicon under identical Hello A2A default settings (text prompt 'jam band funk rock live electric guitar groove', Style 48% / 1.4, Input 30% / 0.6, Role 92% / 3.6, Coherence 100%, style suffix k=4) and level-matched with identical linear mix gain.",
-    "Stage A+ Depth r=64 (~8.9 hrs of curated 2022\u20132023 Goose jams, including recovered loud-keys and peak stretches) is our recommended model: it matches or beats stacked temporal adapters on unseen-song loss while preserving stronger live guitar responsiveness.",
+    "All five models are exported 8-bit MLX (.mlxfn) bundles rendered locally on Apple Silicon under identical live Hello A2A settings: a 10-second guitar-free Goose Accomp-Only audio prompt from a separate song (2023-04-22 Feel It Now peak pocket), Coherence 80% (dad_alpha 0.96), Input 60% (1.2), Style 48% (1.4), Role 92% (3.6), style suffix k=4, and uniform linear mix gain across every model.",
+    "Dynamic Prompt Lift showcase: compare So Ready against So Ready (Quiet Prompt) \u2014 identical 25-second unseen guitar input, swapping only the 10-second Feel It Now audio prompt from Peak to Quiet. Stage A+ Depth r=64 shifts from a sparse, atmospheric Rhodes/synth breakdown into a driving full-band Goose peak while Stock MRT3 barely changes.",
     "Toggle Guitar Input Only (G) to hear the isolated guitar going into the model, Band Only (A) to solo the AI rhythm section, and Blind Mode (B) to compare Stock MRT3 against the Goose LoRA fine-tunes without seeing labels."
   ],
   "models": [
@@ -256,7 +256,7 @@
       "slug": "so_ready",
       "label": "So Ready",
       "tag": "Unseen Song",
-      "description": "Strictly unseen song title (2023-07-01) \u2014 upbeat funk-rock guitar pocket never heard during training.",
+      "description": "Strictly unseen song title (2023-07-01) \u2014 upbeat funk-rock guitar pocket driven by the Feel It Now Peak Accomp-Only prompt.",
       "clip_type": "full_band",
       "role": "bass+drums+other",
       "duration_sec": 25.0,
@@ -287,6 +287,46 @@
           "StageAPlusCombo": {
             "mix": "audio/so_ready__stageapluscombo__mix.mp3",
             "band": "audio/so_ready__stageapluscombo__band.mp3"
+          }
+        }
+      }
+    },
+    {
+      "clip_id": "so_ready_quiet",
+      "slug": "so_ready_quiet_prompt",
+      "label": "So Ready (Quiet Prompt)",
+      "tag": "Unseen \u00b7 Prompt Lift",
+      "description": "Identical 25s So Ready guitar input, swapping only the audio prompt to a Feel It Now Quiet Accomp-Only pocket \u2014 compare directly with So Ready above to hear Stage A+ Depth drop into a spacious ambient breakdown while Stock MRT3 barely shifts.",
+      "clip_type": "full_band",
+      "role": "bass+drums+other",
+      "duration_sec": 25.0,
+      "guitar_src": "audio/so_ready_quiet_prompt__guitar.mp3",
+      "modes": [
+        "mix",
+        "band",
+        "guitar"
+      ],
+      "tracks": {
+        "42": {
+          "Base": {
+            "mix": "audio/so_ready_quiet_prompt__base__mix.mp3",
+            "band": "audio/so_ready_quiet_prompt__base__band.mp3"
+          },
+          "Depth2022": {
+            "mix": "audio/so_ready_quiet_prompt__depth2022__mix.mp3",
+            "band": "audio/so_ready_quiet_prompt__depth2022__band.mp3"
+          },
+          "StageADepth": {
+            "mix": "audio/so_ready_quiet_prompt__stageadepth__mix.mp3",
+            "band": "audio/so_ready_quiet_prompt__stageadepth__band.mp3"
+          },
+          "StageAPlusDepth": {
+            "mix": "audio/so_ready_quiet_prompt__stageaplusdepth__mix.mp3",
+            "band": "audio/so_ready_quiet_prompt__stageaplusdepth__band.mp3"
+          },
+          "StageAPlusCombo": {
+            "mix": "audio/so_ready_quiet_prompt__stageapluscombo__mix.mp3",
+            "band": "audio/so_ready_quiet_prompt__stageapluscombo__band.mp3"
           }
         }
       }
