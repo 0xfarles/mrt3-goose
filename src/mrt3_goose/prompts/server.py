@@ -6,15 +6,21 @@ import io
 import json
 import logging
 import re
+import threading
+import time
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.request import Request, urlopen
 
+import numpy as np
 import soundfile as sf
 
-from mrt3_goose.audio import TARGET_SAMPLE_RATE, slugify_name, write_pcm_48k
+from mrt3_goose.audio import TARGET_SAMPLE_RATE, read_audio_stereo_48k, slugify_name, write_pcm_48k
 from mrt3_goose.prompts.index_store import PromptIndexStore
 from mrt3_goose.prompts.window_scorer import (
     DEFAULT_WINDOW_SEC,
@@ -23,6 +29,11 @@ from mrt3_goose.prompts.window_scorer import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_A2A_PRESETS_DIR = Path.home() / "Documents" / "Magenta" / "magenta-rt-v3" / "a2a_presets"
+DEFAULT_A2A_BRIDGE_URL = "http://127.0.0.1:62422"
+_VALID_ROLES = ("bass", "drums", "other")
+_SAFE_PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 
 def _encode_wav_bytes_48k(audio_48k_stereo: Any, subtype: str = "PCM_16") -> bytes:
@@ -78,6 +89,78 @@ def _build_safe_save_filename(
     return f"{stem}.wav"
 
 
+def _build_safe_preset_id(
+    *,
+    show_date: str,
+    song: str,
+    vibe: str,
+    start_sec: float,
+    custom_label: str = "",
+) -> str:
+    if custom_label.strip():
+        base = slugify_name(custom_label.strip())
+    else:
+        date_part = re.sub(r"[^0-9]", "", show_date)[-6:] or "jam"
+        song_part = slugify_name(song)[:20]
+        vibe_part = slugify_name(vibe)[:8]
+        base = f"{date_part}_{song_part}_{vibe_part}_{_format_mmss(start_sec)}"
+    preset_id = re.sub(r"[^a-zA-Z0-9_-]", "_", f"roulette_{base}")[:64].rstrip("_-")
+    assert _SAFE_PRESET_ID_RE.match(preset_id), f"Invalid preset ID generated: {preset_id!r}"
+    return preset_id
+
+
+def _default_http_get(url: str, timeout: float = 3.5) -> tuple[int, str]:
+    req = Request(url, method="GET")
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        return int(exc.code), body
+    except URLError as exc:
+        raise ConnectionError(str(exc.reason)) from exc
+
+
+class _LazyMusicCoCaTokenizer:
+    """Lazy-loads standalone MusicCoCa on first Send-to-A2A click and caches it in-process."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._model: Any = None
+        self._mrt_audio: Any = None
+
+    def encode_tokens(self, wav_48k_stereo: np.ndarray) -> list[int]:
+        assert wav_48k_stereo.ndim == 2 and wav_48k_stereo.shape[1] == 2, (
+            f"Expected stereo (N, 2) audio at 48 kHz, got {wav_48k_stereo.shape}"
+        )
+        with self._lock:
+            if self._model is None:
+                from magenta_rt import audio as mrt_audio
+                from magenta_rt.mlx import musiccoca
+
+                self._mrt_audio = mrt_audio
+                self._model = musiccoca.MusicCoCa()
+            emb = self._model.embed(
+                self._mrt_audio.Waveform(
+                    np.ascontiguousarray(wav_48k_stereo, dtype=np.float32), TARGET_SAMPLE_RATE
+                ),
+                pool_across_time=True,
+                use_mapper=False,
+                seed=0,
+            )
+            assert not isinstance(emb, list)
+            raw = self._model.tokenize(np.asarray(emb, dtype=np.float32)).tolist()
+        return _validate_musiccoca_tokens(raw)
+
+
+def _validate_musiccoca_tokens(tokens: list[Any]) -> list[int]:
+    ints = [int(t) for t in tokens]
+    assert len(ints) == 12, f"Expected 12 MusicCoCa tokens, got {len(ints)}"
+    for i, t in enumerate(ints):
+        assert 0 <= t < 1024, f"MusicCoCa token[{i}]={t} out of [0, 1023]"
+    return ints
+
+
 _INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -86,6 +169,7 @@ _INDEX_HTML = """<!DOCTYPE html>
 <title>mrt3-goose — 10s Audio Prompt Roulette</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0d1017; --panel: #151923; --panel-alt: #1d2331;
     --border: #2a3245; --text: #e7ecf6; --muted: #93a1ba;
     --accent: #58a6ff; --green: #2ecc71; --amber: #f5b041;
@@ -140,6 +224,21 @@ _INDEX_HTML = """<!DOCTYPE html>
   button.primary:hover { filter: brightness(1.08); }
   button.save-btn { background: rgba(46, 204, 113, 0.16); color: #7ef2ad; border-color: rgba(46, 204, 113, 0.45); font-weight: 600; }
   button.save-btn:hover { background: rgba(46, 204, 113, 0.28); }
+  button.a2a-btn { background: rgba(45, 212, 191, 0.20); color: #5eead4; border-color: rgba(45, 212, 191, 0.58); font-weight: 700; }
+  button.a2a-btn:hover { background: rgba(45, 212, 191, 0.34); border-color: #2dd4bf; }
+  button.a2a-btn:disabled { opacity: 0.55; cursor: wait; }
+  .pill-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .bridge-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    border-radius: 999px; padding: 5px 12px; cursor: pointer; border: 1px solid var(--border);
+    background: var(--panel); color: var(--muted); user-select: none;
+  }
+  .bridge-pill.live { border-color: rgba(46, 204, 113, 0.55); color: #7ef2ad; background: rgba(46, 204, 113, 0.10); }
+  .bridge-pill.wait { border-color: rgba(245, 176, 65, 0.5); color: #fcd34d; background: rgba(245, 176, 65, 0.08); }
+  .inline-check {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted);
+    cursor: pointer; user-select: none; padding: 0 4px;
+  }
   button.danger { color: #ff8e83; border-color: rgba(231, 76, 60, 0.4); }
   button.danger:hover { background: rgba(231, 76, 60, 0.16); }
   button.small { padding: 5px 10px; font-size: 12px; }
@@ -203,10 +302,13 @@ _INDEX_HTML = """<!DOCTYPE html>
 <body>
 <header>
   <div>
-    <h1>mrt3-goose — 10-Second Audio Prompt Roulette</h1>
-    <div class="subtitle">Roll statistically scored Goose jam pockets, nudge ±5s, and save clean 48 kHz stereo WAV prompts for Hello A2A.</div>
+    <h1>10-Second Audio Prompt Roulette</h1>
+    <div class="subtitle">Roll scored jam pockets, nudge ±5s, and push straight to Hello A2A live in one click (or save 48 kHz stereo WAVs).</div>
   </div>
-  <div class="summary-pill" id="indexSummary">Loading index…</div>
+  <div class="pill-row">
+    <div class="bridge-pill" id="a2aPill" title="Click to refresh Hello A2A bridge status (127.0.0.1:62422)">○ Checking A2A…</div>
+    <div class="summary-pill" id="indexSummary">Loading index…</div>
+  </div>
 </header>
 
 <div class="card">
@@ -285,7 +387,12 @@ _INDEX_HTML = """<!DOCTYPE html>
   <audio id="audio" controls preload="auto"></audio>
 
   <div class="save-bar">
-    <input id="customLabel" type="text" placeholder="Optional custom prompt name (e.g. goose_22_clav_pocket)" />
+    <input id="customLabel" type="text" placeholder="Optional custom prompt name (e.g. clav_pocket_groove)" />
+    <label class="inline-check" title="Preserve active Bass/Drums/Keys toggles in Hello A2A when pushing a prompt">
+      <input id="a2aKeepRoles" type="checkbox" checked />
+      <span>Keep Roles</span>
+    </label>
+    <button class="a2a-btn" id="btnSendA2A" title="Encode with MusicCoCa, save to a2a_presets/, and switch Hello A2A live over :62422">⚡ Send to A2A (A)</button>
     <button class="save-btn" id="btnSave">💾 Save 48 kHz WAV (S)</button>
     <a id="btnDownload" style="display:none; text-decoration:none;"><button type="button">⬇ Download WAV</button></a>
   </div>
@@ -295,7 +402,8 @@ _INDEX_HTML = """<!DOCTYPE html>
     <span><kbd>R</kbd> Roll new 10s prompt</span>
     <span><kbd>Space</kbd> Play / Pause</span>
     <span><kbd>&larr;</kbd>/<kbd>&rarr;</kbd> Nudge ±5s (<kbd>Shift</kbd> ±1s)</span>
-    <span><kbd>S</kbd> Save to Hello A2A bank</span>
+    <span><kbd>A</kbd> Send live to Hello A2A</span>
+    <span><kbd>S</kbd> Save 48 kHz WAV</span>
     <span><kbd>D</kbd> Dismiss window</span>
   </div>
 </div>
@@ -441,12 +549,14 @@ function renderSaved(items) {
         <div class="saved-sub">${it.duration_sec}s · ${it.sample_rate / 1000} kHz ${it.channels}ch · ${it.size_kb} KB</div>
       </div>
       <div class="saved-actions">
+        <button class="small a2a-btn" data-send-a2a="${encodeURIComponent(it.filename)}" title="Encode & send straight to live Hello A2A">⚡ A2A</button>
         <button class="small" data-play="${encodeURIComponent(it.filename)}">▶ Play</button>
         <a href="/api/saved/${encodeURIComponent(it.filename)}" download="${it.filename}" style="text-decoration:none;"><button class="small" type="button">⬇</button></a>
         <button class="small" data-copy="${it.path}">Copy Path</button>
         <button class="small danger" data-del="${encodeURIComponent(it.filename)}">✕</button>
       </div>
     `;
+    row.querySelector("[data-send-a2a]").onclick = () => sendSavedToA2A(it.filename);
     row.querySelector("[data-play]").onclick = () => {
       const a = document.getElementById("audio");
       a.src = `/api/saved/${encodeURIComponent(it.filename)}?_=${Date.now()}`;
@@ -539,12 +649,93 @@ async function dismissCurrent() {
   await roll();
 }
 
+async function refreshA2AStatus() {
+  const pill = document.getElementById("a2aPill");
+  try {
+    const res = await fetch("/api/a2a/status");
+    const st = await res.json();
+    if (st.reachable && st.connected) {
+      pill.className = "bridge-pill live";
+      pill.textContent = st.model ? `● A2A Live (${st.model.slice(0, 18)})` : "● A2A Live";
+    } else if (st.reachable) {
+      pill.className = "bridge-pill wait";
+      pill.textContent = "◐ Bridge Ready (Open A2A)";
+    } else {
+      pill.className = "bridge-pill";
+      pill.textContent = "○ A2A Bridge Offline (:62422)";
+    }
+  } catch {
+    pill.className = "bridge-pill";
+    pill.textContent = "○ A2A Bridge Offline (:62422)";
+  }
+}
+
+async function sendCurrentToA2A() {
+  if (!current) return;
+  const btn = document.getElementById("btnSendA2A");
+  const dur = parseFloat(document.getElementById("fDur").value || "10");
+  const kdb = parseFloat(document.getElementById("fKeysDb").value || "0");
+  const label = document.getElementById("customLabel").value.trim();
+  const keepRoles = document.getElementById("a2aKeepRoles").checked;
+  btn.disabled = true;
+  setStatus("Encoding 10s pocket via MusicCoCa & sending to Hello A2A…");
+  try {
+    const res = await fetch("/api/send_a2a", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        track_id: current.track_id,
+        start_sec: current.start_sec,
+        duration_sec: dur,
+        other_gain_db: kdb,
+        vibe: current.vibe,
+        custom_label: label,
+        pin_roles: keepRoles,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatus(data.error || "Failed sending to Hello A2A.", true);
+    } else {
+      setStatus(data.message, !data.sent_live);
+    }
+    refreshA2AStatus();
+  } catch (err) {
+    setStatus(`Send to A2A failed: ${err}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function sendSavedToA2A(filename) {
+  const keepRoles = document.getElementById("a2aKeepRoles").checked;
+  setStatus(`Encoding ${filename} & sending to Hello A2A…`);
+  try {
+    const res = await fetch("/api/send_a2a", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ saved_filename: filename, pin_roles: keepRoles }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatus(data.error || "Failed sending saved WAV to Hello A2A.", true);
+    } else {
+      setStatus(data.message, !data.sent_live);
+    }
+    refreshA2AStatus();
+  } catch (err) {
+    setStatus(`Send to A2A failed: ${err}`, true);
+  }
+}
+
 document.getElementById("btnRoll").onclick = roll;
 document.getElementById("btnBack5").onclick = () => nudge(-5);
 document.getElementById("btnFwd5").onclick = () => nudge(5);
+document.getElementById("btnSendA2A").onclick = sendCurrentToA2A;
 document.getElementById("btnSave").onclick = saveCurrent;
 document.getElementById("btnDismiss").onclick = dismissCurrent;
 document.getElementById("btnRefreshSaved").onclick = loadMeta;
+document.getElementById("a2aPill").onclick = refreshA2AStatus;
 document.getElementById("fDur").onchange = () => current && renderCurrent(true);
 document.getElementById("fKeysDb").onchange = () => current && renderCurrent(true);
 
@@ -568,11 +759,12 @@ document.addEventListener("keydown", (e) => {
   }
   else if (e.code === "ArrowLeft") { e.preventDefault(); nudge(e.shiftKey ? -1 : -5); }
   else if (e.code === "ArrowRight") { e.preventDefault(); nudge(e.shiftKey ? 1 : 5); }
+  else if (e.code === "KeyA") { e.preventDefault(); sendCurrentToA2A(); }
   else if (e.code === "KeyS") { e.preventDefault(); saveCurrent(); }
   else if (e.code === "KeyD") { e.preventDefault(); dismissCurrent(); }
 });
 
-loadMeta().then(() => roll());
+loadMeta().then(() => { refreshA2AStatus(); roll(); });
 </script>
 </body>
 </html>
@@ -582,11 +774,26 @@ loadMeta().then(() => roll());
 class PromptRouletteApp:
     """Transport-agnostic API logic for Prompt Roulette (also directly unit-testable)."""
 
-    def __init__(self, store: PromptIndexStore, save_dir: Path, subtype: str = "PCM_16") -> None:
+    def __init__(
+        self,
+        store: PromptIndexStore,
+        save_dir: Path,
+        subtype: str = "PCM_16",
+        *,
+        presets_dir: Path = DEFAULT_A2A_PRESETS_DIR,
+        bridge_url: str = DEFAULT_A2A_BRIDGE_URL,
+        token_encoder: Callable[[np.ndarray], list[int]] | None = None,
+        http_get: Callable[[str, float], tuple[int, str]] | None = None,
+    ) -> None:
         self.store = store
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
         self.subtype = subtype
+        self.presets_dir = Path(presets_dir)
+        self.bridge_url = bridge_url.rstrip("/")
+        self._tokenizer = _LazyMusicCoCaTokenizer()
+        self._token_encoder = token_encoder
+        self._http_get = http_get or _default_http_get
 
     def resolve_saved_path(self, raw_name: str) -> Path | None:
         name = Path(unquote(raw_name)).name
@@ -598,9 +805,14 @@ class PromptRouletteApp:
         return candidate
 
     def get_meta(self) -> dict[str, Any]:
+        resolved = self.save_dir.resolve()
+        try:
+            display_dir = str(resolved.relative_to(Path.cwd().resolve()))
+        except ValueError:
+            display_dir = str(resolved)
         return {
             "summary": self.store.get_summary(),
-            "save_dir": str(self.save_dir.resolve()),
+            "save_dir": display_dir,
             "saved": _list_saved_prompts(self.save_dir),
         }
 
@@ -695,6 +907,134 @@ class PromptRouletteApp:
             "duration_sec": round(audio.shape[0] / float(TARGET_SAMPLE_RATE), 3),
         }
 
+    def bridge_status(self) -> dict[str, Any]:
+        """Probe the local Hello A2A bridge (`127.0.0.1:62422/api/status`)."""
+        try:
+            code, body = self._http_get(f"{self.bridge_url}/api/status", 0.8)
+            data = json.loads(body) if body else {}
+            state = data.get("state") or {}
+            return {
+                "reachable": 200 <= code < 500,
+                "connected": bool(data.get("connected", False)),
+                "model": str(state.get("model", "")),
+                "roles": [r for r in (state.get("roles") or []) if r in _VALID_ROLES],
+                "prompt": str(state.get("prompt", "")),
+            }
+        except Exception:
+            return {
+                "reachable": False,
+                "connected": False,
+                "model": "",
+                "roles": [],
+                "prompt": "",
+            }
+
+    def send_to_a2a(
+        self,
+        *,
+        track_id: str = "",
+        start_sec: float = 0.0,
+        duration_sec: float = DEFAULT_WINDOW_SEC,
+        other_gain_db: float = 0.0,
+        vibe: str = "groove",
+        custom_label: str = "",
+        saved_filename: str = "",
+        pin_roles: bool = True,
+    ) -> dict[str, Any]:
+        """Encode snippet to 12 MusicCoCa tokens, write `a2a_presets/<id>.json`, and push live."""
+        if saved_filename.strip():
+            wav_path = self.resolve_saved_path(saved_filename)
+            if wav_path is None or not wav_path.is_file():
+                raise KeyError(f"Saved WAV not found: {saved_filename}")
+            audio, sr = read_audio_stereo_48k(wav_path)
+            assert sr == TARGET_SAMPLE_RATE, f"Expected {TARGET_SAMPLE_RATE} Hz, got {sr}"
+            stem = wav_path.stem
+            preset_id = _build_safe_preset_id(
+                show_date="", song=stem, vibe="", start_sec=0.0, custom_label=stem
+            )
+            title = f"Roulette: {stem}"
+        else:
+            track = self.store.get_track(track_id)
+            if track is None:
+                raise KeyError(f"Unknown track_id: {track_id}")
+            dur = min(30.0, max(2.0, float(duration_sec)))
+            kdb = min(12.0, max(-12.0, float(other_gain_db)))
+            audio = render_snippet_48k(
+                Path(track.source_path),
+                source_mode=track.source_mode,
+                start_sec=float(start_sec),
+                duration_sec=dur,
+                other_gain_db=kdb,
+            )
+            preset_id = _build_safe_preset_id(
+                show_date=track.show_date,
+                song=track.song,
+                vibe=vibe,
+                start_sec=float(start_sec),
+                custom_label=custom_label,
+            )
+            title = (
+                custom_label.strip()
+                if custom_label.strip()
+                else f"Roulette: {track.song} ({vibe} @ {_format_mmss(start_sec)})"
+            )
+
+        encoder = self._token_encoder or self._tokenizer.encode_tokens
+        tokens = _validate_musiccoca_tokens(encoder(audio))
+
+        self.presets_dir.mkdir(parents=True, exist_ok=True)
+        preset_path = self.presets_dir / f"{preset_id}.json"
+        payload = {
+            "title": title,
+            "tokens": tokens,
+            "roles": list(_VALID_ROLES),
+            "created": round(time.time(), 3),
+        }
+        tmp_path = preset_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp_path.replace(preset_path)
+
+        # Probe bridge and push live via atomic /api/preset?id=...&roles=...
+        status = self.bridge_status()
+        sent_live = False
+        bridge_error = ""
+        if status["reachable"] and status["connected"]:
+            params: dict[str, str] = {"id": preset_id}
+            if pin_roles:
+                active_roles = status["roles"]
+                params["roles"] = ",".join(active_roles) if active_roles else "auto"
+            url = f"{self.bridge_url}/api/preset?{urlencode(params)}"
+            try:
+                code, body = self._http_get(url, 4.0)
+                reply = json.loads(body) if body else {}
+                sent_live = (code == 200) and bool(reply.get("ok", False))
+                if not sent_live:
+                    bridge_error = str(reply.get("error") or f"HTTP {code}")
+            except Exception as exc:
+                bridge_error = str(exc)
+
+        if sent_live:
+            msg = f"⚡ Live in Hello A2A! ({title})"
+        elif status["reachable"]:
+            detail = f" ({bridge_error})" if bridge_error else " — open Hello A2A to connect"
+            msg = f"Saved preset {preset_id}.json{detail}"
+        else:
+            msg = (
+                f"Saved preset {preset_id}.json to a2a_presets/ "
+                "(start ./clients/java/run-console.sh before Hello A2A for 1-click live switching)"
+            )
+
+        return {
+            "ok": True,
+            "preset_id": preset_id,
+            "title": title,
+            "preset_path": str(preset_path.resolve()),
+            "tokens": tokens,
+            "sent_live": sent_live,
+            "bridge_connected": bool(status["connected"]),
+            "message": msg,
+        }
+
     def dismiss(self, window_id: int) -> dict[str, Any]:
         ok = self.store.dismiss_window(int(window_id))
         return {"ok": ok, "window_id": int(window_id)}
@@ -718,8 +1058,17 @@ class PromptRouletteServer(ThreadingHTTPServer):
         store: PromptIndexStore,
         save_dir: Path,
         subtype: str = "PCM_16",
+        *,
+        presets_dir: Path = DEFAULT_A2A_PRESETS_DIR,
+        bridge_url: str = DEFAULT_A2A_BRIDGE_URL,
     ) -> None:
-        self.app = PromptRouletteApp(store=store, save_dir=save_dir, subtype=subtype)
+        self.app = PromptRouletteApp(
+            store=store,
+            save_dir=save_dir,
+            subtype=subtype,
+            presets_dir=presets_dir,
+            bridge_url=bridge_url,
+        )
         self.store = store
         self.save_dir = self.app.save_dir
         self.subtype = subtype
@@ -775,6 +1124,10 @@ class _PromptRouletteHandler(BaseHTTPRequestHandler):
 
         if path == "/api/meta":
             self._send_json(self.server.app.get_meta())
+            return
+
+        if path == "/api/a2a/status":
+            self._send_json(self.server.app.bridge_status())
             return
 
         if path == "/api/roll":
@@ -859,6 +1212,29 @@ class _PromptRouletteHandler(BaseHTTPRequestHandler):
             self._send_json(res)
             return
 
+        if path == "/api/send_a2a":
+            body = self._read_json_body()
+            try:
+                res = self.server.app.send_to_a2a(
+                    track_id=str(body.get("track_id", "")),
+                    start_sec=float(body.get("start_sec", 0.0)),
+                    duration_sec=float(body.get("duration_sec", DEFAULT_WINDOW_SEC)),
+                    other_gain_db=float(body.get("other_gain_db", 0.0)),
+                    vibe=str(body.get("vibe", "groove")),
+                    custom_label=str(body.get("custom_label", "")),
+                    saved_filename=str(body.get("saved_filename", "")),
+                    pin_roles=bool(body.get("pin_roles", True)),
+                )
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                return
+            except Exception as exc:
+                logger.exception("Failed sending prompt to Hello A2A")
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_json(res)
+            return
+
         if path == "/api/dismiss":
             body = self._read_json_body()
             self._send_json(self.server.app.dismiss(int(body.get("window_id", 0))))
@@ -887,6 +1263,15 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     subtype: str = "PCM_16",
+    presets_dir: Path = DEFAULT_A2A_PRESETS_DIR,
+    bridge_url: str = DEFAULT_A2A_BRIDGE_URL,
 ) -> PromptRouletteServer:
     """Create a configured PromptRouletteServer bound to host:port."""
-    return PromptRouletteServer((host, port), store=store, save_dir=save_dir, subtype=subtype)
+    return PromptRouletteServer(
+        (host, port),
+        store=store,
+        save_dir=save_dir,
+        subtype=subtype,
+        presets_dir=presets_dir,
+        bridge_url=bridge_url,
+    )

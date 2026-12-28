@@ -122,15 +122,17 @@ uv run mrt3-eval data/qa/slices/<heldout_slice>/guitar.wav --models Base=mrt3_ba
 
 Then select `mrt3_goose_batch1` in **Hello A2A**, plug in your guitar, and jam.
 
-### 4. 10-Second Audio Prompt Roulette (Optional Local Web App)
+### 4. 10-Second Audio Prompt Roulette & One-Click Live Send to Hello A2A
 
-Hello A2A also accepts **10-second WAV audio style prompts** in addition to text prompts. `scripts/prompt_roulette.py` indexes either guitar-free demixed accompaniment slices (`data/qa/slices`) or your raw soundboard catalog (`audio/`) using fast CPU DSP scoring (filtering out silence, crowd applause, and stage banter, classifying track-relative `groove` / `build` / `peak` / `quiet` pockets, and snapping starts to local transients):
+![10-Second Audio Prompt Roulette with Live Send to Hello A2A](docs/images/prompt_roulette.png)
+
+Hello A2A accepts **10-second audio style prompts** in addition to text prompts. `scripts/prompt_roulette.py` indexes either guitar-free demixed accompaniment slices (`data/qa/slices`) or your raw soundboard catalog (`audio/`) using fast CPU DSP scoring (filtering out silence, crowd applause, and stage banter, classifying track-relative `groove` / `build` / `peak` / `quiet` pockets, and snapping starts to local transients):
 
 ```bash
 uv run python scripts/prompt_roulette.py index --index data/prompt_index.sqlite --demixed-roots data/qa/slices --raw-roots audio/batch_2022 audio/batch1 audio/batch2 --workers 8
 ```
 
-Then launch the local dark-mode roulette UI (`http://127.0.0.1:8765`) to roll diversity-weighted 10-second snippets (`R`), nudge `±5s` (`←`/`→`), dismiss duds (`D`), and save clean 48 kHz stereo WAV prompts (`S`) straight into `data/a2a_prompts/`:
+Then launch the local dark-mode roulette UI (`http://127.0.0.1:8765`) to roll diversity-weighted 10-second snippets (`R`), nudge `±5s` (`←`/`→`), dismiss duds (`D`), save clean 48 kHz stereo WAVs (`S`), or hit **`⚡ Send to A2A` (`A`)** to encode the pocket on the fly with MusicCoCa, save it into `a2a_presets/`, and switch the live band immediately over the `:62422` bridge (while **Keep Roles** preserves your active Bass/Drums/Keys toggles so Hello A2A can stay quietly in the background):
 
 ```bash
 uv run python scripts/prompt_roulette.py serve --index data/prompt_index.sqlite --save-dir data/a2a_prompts --open

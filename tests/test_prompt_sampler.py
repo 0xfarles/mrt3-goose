@@ -207,5 +207,72 @@ def test_demixed_slice_keys_boost_and_server_e2e(tmp_path: Path) -> None:
     dres = app.dismiss(win["window_id"])
     assert dres["ok"] is True
     assert app.get_meta()["summary"]["dismissed_windows"] == 1
+
+    # 1-click Send to A2A (live bridge connected + pinned roles preserved)
+    import json
+
+    presets_dir = tmp_path / "a2a_presets"
+    bridge_calls: list[str] = []
+
+    def fake_http_get(url: str, timeout: float) -> tuple[int, str]:
+        bridge_calls.append(url)
+        if url.endswith("/api/status"):
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "model": "mrt3_custom_a2a_b8",
+                            "roles": ["bass", "drums"],
+                            "prompt": "old",
+                        },
+                    }
+                ),
+            )
+        return 200, json.dumps({"ok": True, "connected": True, "delivered": True})
+
+    a2a_app = PromptRouletteApp(
+        store=store,
+        save_dir=save_dir,
+        presets_dir=presets_dir,
+        bridge_url="http://127.0.0.1:62422",
+        token_encoder=lambda wav: [100 + i for i in range(12)],
+        http_get=fake_http_get,
+    )
+    pushed = a2a_app.send_to_a2a(
+        track_id=win["track_id"],
+        start_sec=win["start_sec"],
+        duration_sec=10.0,
+        other_gain_db=1.0,
+        vibe=win["vibe"],
+        custom_label="rockdale_live_test",
+        pin_roles=True,
+    )
+    assert pushed["ok"] is True
+    assert pushed["sent_live"] is True
+    assert pushed["preset_id"] == "roulette_rockdale_live_test"
+    preset_file = Path(pushed["preset_path"])
+    assert preset_file.is_file()
+    preset_json = json.loads(preset_file.read_text(encoding="utf-8"))
+    assert len(preset_json["tokens"]) == 12
+    assert any(
+        "/api/preset?id=roulette_rockdale_live_test&roles=bass%2Cdrums" in c for c in bridge_calls
+    ), bridge_calls
+
+    # Saved WAV -> Send to A2A also works cleanly when bridge is offline (still saves preset JSON)
+    offline_app = PromptRouletteApp(
+        store=store,
+        save_dir=save_dir,
+        presets_dir=presets_dir,
+        token_encoder=lambda wav: [200 + i for i in range(12)],
+        http_get=lambda url, timeout: (_ for _ in ()).throw(ConnectionError("refused")),
+    )
+    pushed_saved = offline_app.send_to_a2a(saved_filename=saved["filename"])
+    assert pushed_saved["ok"] is True
+    assert pushed_saved["sent_live"] is False
+    assert Path(pushed_saved["preset_path"]).is_file()
+
     assert app.delete_saved(saved["filename"]) == saved["filename"]
     assert not saved_path.exists()

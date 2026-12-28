@@ -18,7 +18,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from mrt3_goose.prompts.index_store import PromptIndexStore
-from mrt3_goose.prompts.server import create_server
+from mrt3_goose.prompts.server import (
+    DEFAULT_A2A_BRIDGE_URL,
+    DEFAULT_A2A_PRESETS_DIR,
+    create_server,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -116,6 +120,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="WAV PCM subtype for streamed/saved 48 kHz stereo prompts (default: PCM_16).",
     )
     p_srv.add_argument(
+        "--presets-dir",
+        type=Path,
+        default=DEFAULT_A2A_PRESETS_DIR,
+        help="Hello A2A user presets folder for 1-click Send to A2A.",
+    )
+    p_srv.add_argument(
+        "--bridge-url",
+        type=str,
+        default=DEFAULT_A2A_BRIDGE_URL,
+        help="Local Hello A2A bridge URL (default: http://127.0.0.1:62422).",
+    )
+    p_srv.add_argument(
         "--open",
         action="store_true",
         help="Open the roulette UI automatically in your default browser.",
@@ -167,13 +183,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             subtype=args.subtype,
+            presets_dir=args.presets_dir,
+            bridge_url=args.bridge_url,
         )
         url = f"http://{args.host}:{args.port}/"
         print(
-            f"Serving Goose 10s Audio Prompt Roulette at {url}\n"
-            f"  Index:    {args.index} ({summary['total_tracks']} tracks, "
+            f"Serving 10s Audio Prompt Roulette at {url}\n"
+            f"  Index:      {args.index} ({summary['total_tracks']} tracks, "
             f"{summary['active_windows']} windows)\n"
-            f"  Save dir: {args.save_dir.resolve()}\n"
+            f"  Save dir:   {args.save_dir.resolve()}\n"
+            f"  A2A bridge: {args.bridge_url} -> presets {args.presets_dir}\n"
             f"  Press Ctrl+C to stop."
         )
         if args.open:
