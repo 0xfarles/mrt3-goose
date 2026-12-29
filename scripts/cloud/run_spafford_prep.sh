@@ -36,6 +36,7 @@ WORK_BASE="data/spafford26_prep"
 SHARDS_DIR="data/shards_spafford26"
 MAGENTA_HOME="${MAGENTA_RT_HOME:-/workspace/magenta-rt-v3}"
 CHUNK_SIZE=10
+DEMIX_JOBS=1
 FIVE_TRACK_CHECK=0
 KEEP_FLAC_SLICES=1
 WORKERS="$(nproc 2>/dev/null || echo 8)"
@@ -52,12 +53,13 @@ while [[ $# -gt 0 ]]; do
     --shards-dir) SHARDS_DIR="$2"; shift 2 ;;
     --magenta-home) MAGENTA_HOME="$2"; shift 2 ;;
     --chunk-size) CHUNK_SIZE="$2"; shift 2 ;;
+    --demix-jobs) DEMIX_JOBS="$2"; shift 2 ;;
     --five-track-check) FIVE_TRACK_CHECK=1; shift ;;
     --no-keep-flac-slices) KEEP_FLAC_SLICES=0; shift ;;
     --workers) WORKERS="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      echo "Usage: run_spafford_prep.sh [--raw-dir DIR] [--shards-dir DIR] [--chunk-size 10] [--five-track-check] [--no-keep-flac-slices] [--dry-run]"
+      echo "Usage: run_spafford_prep.sh [--raw-dir DIR] [--shards-dir DIR] [--chunk-size 10] [--demix-jobs 1] [--five-track-check] [--no-keep-flac-slices] [--dry-run]"
       exit 0
       ;;
     *) echo "Error: unknown argument '$1'" >&2; exit 1 ;;
@@ -136,15 +138,24 @@ for (( idx=0; idx<${#CHUNK_NAMES[@]}; idx++ )); do
   done
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "  [DRY-RUN] Would demix (${PROFILE}) -> QA -> tokenize green (0 dB) -> archive green+yellow FLACs -> cleanup stems for ${chunk_name}"
+    echo "  [DRY-RUN] Would demix (${PROFILE}, jobs=${DEMIX_JOBS}) -> QA -> tokenize green (0 dB) -> archive green+yellow FLACs -> cleanup stems for ${chunk_name}"
     continue
   fi
 
   t_chunk_start="$(date +%s)"
 
   # 1. Demix chunk (resumable per track; soxr VHQ -> 48 kHz enforced in audio.py)
-  echo "==> [${chunk_name} 1/4] Demixing ($((end - start)) tracks, profile=${PROFILE})..."
-  .venv/bin/mrt3-demix "${chunk_raw}" --out-dir "${chunk_stems}" --profile "${PROFILE}" --device cuda
+  echo "==> [${chunk_name} 1/4] Demixing ($((end - start)) tracks, profile=${PROFILE}, jobs=${DEMIX_JOBS})..."
+  if [[ "${DEMIX_JOBS}" -gt 1 ]]; then
+    # Each track resolves to its own unique <stems>/<track_id>/ and temp dir;
+    # checkpoints are already cached on disk (read-only), keeping 4x A100 workers race-free.
+    find "${chunk_raw}" -maxdepth 1 -type l -iname "*.flac" -print0 | sort -z | \
+      OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+      xargs -0 -n 1 -P "${DEMIX_JOBS}" -I{} \
+        .venv/bin/mrt3-demix "{}" --out-dir "${chunk_stems}" --profile "${PROFILE}" --device cuda
+  else
+    .venv/bin/mrt3-demix "${chunk_raw}" --out-dir "${chunk_stems}" --profile "${PROFILE}" --device cuda
+  fi
 
   # 2. Vocal slicing + bidirectional bleed QA (verified Phase 1 qa_default.yaml rules)
   echo "==> [${chunk_name} 2/4] Vocal slicing + bidirectional bleed QA..."
