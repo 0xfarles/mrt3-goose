@@ -1,0 +1,16 @@
+description: >
+  Permanent locked track-level validation holdouts for Pure 4-Piece Spafford 2025-2026
+  (audio/raw_flac_spafford/, 31 unique curated tracks = 13.25 raw hrs, 5.67 GB).
+  Never redraw randomly. Holds out 5 diverse tracks (4 unseen titles spanning fusion,
+  huge dynamic build, funk/trance, and pure instrumental across 2025+2026 + 1 unseen
+  date of multi-take America = 1.93 raw hrs / 14.6%), leaving 26 tracks (11.32 raw hrs,
+  ~8.8 expected curated vocal-free hrs) strictly in training. Zero overlap with Goose.
+
+holdout_a_unseen_titles:
+- raw_flac_spafford__2025_06_22_nashua_center_for_the_ar_09_reds_jam
+- raw_flac_spafford__2025_12_07_bells_eccentric_cafe_03_duncans_uncle
+- raw_flac_spafford__2026_03_06_state_theatre_09_galisteo_way
+- raw_flac_spafford__2026_11_18_heartwood_soundstage_06_minds_unchained
+
+holdout_b_seen_titles_unseen_dates:
+- raw_flac_spafford__2026_07_10_essex_experience_04_america

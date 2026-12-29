@@ -10,7 +10,7 @@
 
 - **Live jam-band accompaniment on your Mac:** Plug your electric guitar into Hello A2A and play with a responsive AI rhythm section (`bass`, `drums`, `other`/keys, or any subset of the three) that reacts to your phrasing, chord changes, tension/release builds, and tempo feel in real time.
 - **Role-flexible practice & songwriting:** Solo just `drums` to lock in pocket, `bass+drums` to comp chords, or `bass+drums+other` for a full-band Type II jam—while keeping Hello A2A's live `style`, `input_audio`, and `role` guidance knobs responsive.
-- **Swappable era/band adapters:** Each trained LoRA is only ~14 MB (`depth_decoder` r32 or `temporal_ffn` r16), so you can maintain separate adapters for different tours/eras—or adapt the exact same pipeline to *any* live band's lossless soundboards (Grateful Dead, Phish, Khruangbin, Billy Strings, etc.).
+- **Swappable era/band adapters (Goose + Spafford):** Each trained LoRA is only ~14–28 MB (`depth_decoder` r32/r64 or `temporal_ffn` r16), so you can maintain separate adapters for different tours/eras or entirely different bands—starting with **Goose** and expanding to **Spafford** (a pure 4-piece guitar/bass/drums/keys quartet mapping 1:1 onto MRT3's four-stem formulation), or adapt the exact same pipeline to *any* live band's lossless soundboards.
 - **10-Second Audio Prompt Roulette for Hello A2A:** Includes a lightweight local web app (`scripts/prompt_roulette.py`) that scans your raw soundboards or guitar-free demixed slices, scores musical jam pockets (`groove`, `build`, `peak`, `quiet`), snaps windows to beat transients, and lets you roll, nudge `±5s`, and save clean 48 kHz stereo WAV prompts straight into a bank for Hello A2A.
 - **MRT3 Live Console & Type-II Prompt Glide (`clients/java/`):** A general-purpose, model-agnostic Java 21 + Swing/FlatLaf live control surface (`com.mrt3:mrt-core` + `com.mrt3:mrt-ui`) that drives unmodified Hello A2A over its `:62422` dev-server hook with **Dynamic Prompt Ladders**, **LFO / Type-II Glide** trajectories, **Blind A/B** model testing, atomic role pinning, and live GPU latency + stereo I/O telemetry.
 
@@ -202,6 +202,9 @@ To embed the panel (or just the headless engine) in another Maven project:
 | `mrt3-eval` | Batch offline A2A rendering across candidate checkpoints + side-by-side HTML ear-eval player |
 | `scripts/prompt_roulette.py` | Index soundboards/slices and serve the local 10s Hello A2A Audio Prompt Roulette web app |
 | `scripts/export_a2a_presets.py` | Encode `Accomp Only` ladders & SLERP glide stepping stones into Hello A2A `a2a_presets/` |
+| `scripts/probe_spafford_track.py` | Phase 1 local A/B demix (`standard` vs. `strict_clean_guitar`), bleed QA, and vocal peak-bleed probe |
+| `scripts/curate_spafford_catalog.py` | Cached Bandcamp metadata curator, outlier filter, Jam Guide, and interactive local HTML shopper UI |
+| `scripts/ingest_spafford.py` | SHA-256 deduplicating lossless ingest, Vorbis tag audit, and canonical hardlinking for Spafford FLACs |
 | `clients/java/run-console.sh` | Launch the standalone Java/Swing MRT3 Live Console with embedded `:62422` Hello A2A bridge |
 
 ---
@@ -221,6 +224,14 @@ All current training and evaluation batches are curated from lossless live sound
 | **Heldout Eval** | 2023 | 3 | 1.16 hrs | Unseen 2023 recordings (`Tumble`, `Red Bird`, `Dripfield`) strictly excluded from training for Gate 4 ear eval | [Heldout Eval table](audio/BATCHES.md#heldout-eval-audioheldout_eval) |
 | **All Curated Train** | **2018–2019, 2022–2024** | **134** | **41.35 hrs** | **~18–20 hrs clean vocal-free slices → ~90–100 hrs pitch-augmented across 7 A2A roles** | [Summary](audio/BATCHES.md#summary) |
 
+### Multi-Band Expansion: Spafford (Pure 4-Piece 2025–2026)
+
+Spafford's dedicated 4-piece lineup (**Brian Moss** guitar, **Shon Gordon** bass, **Cory Schechtman** keys, **Nick Tkachyk** drums) eliminates dual-guitar overlap and silent-keys stretches while delivering massive Type-II jam density:
+
+- **Local Feasibility Probe (`scripts/probe_spafford_track.py`):** A/B testing on a single 18.4-minute 2026 Bandcamp FLAC (*Shelter In Place*, 48 kHz stereo, 0 clips, 15.2 dB crest) confirmed **`strict_clean_guitar`** out-of-the-box: **77.5% vocal-free yield** (`14.2m`), **6/6 green** (`0.063` median guitar→keys coherence, `0.153` max worst-5s), **100% active-keys coverage** (`-27.9 dBFS`), and textbook `1 quiet / 2 groove / 2 build / 1 peak` energy balance.
+- **Bandcamp Curator & Interactive Shopper (`scripts/curate_spafford_catalog.py`):** Scans & caches `spaffordmusic.bandcamp.com` (`2024-09-01` onward), automatically flags guest sit-ins, horn/sax appearances, dual-keys reunions, and fill-ins, and generates a zero-dependency local HTML shopper (`data/spafford_curation/spafford_shopper.html`) with live budget/hour caps and vibe filters.
+- **Standalone V1 Corpus (`scripts/ingest_spafford.py`, `configs/spafford_holdouts.yaml`):** **31 unique lossless tracks (`13.25` raw hrs, `5.67 GB`, `0` clips)** spanning 35% fusion/melodic builds, 32% funk/trance, 19% pure instrumental improv, and 14% dark/space jams — with 5 locked holdouts (`1.93` hrs / `14.6%`) and dedicated cloud prep/train scripts (`scripts/cloud/run_spafford_{prep,train}.sh`).
+
 ---
 
 ## Repository Layout
@@ -237,7 +248,10 @@ mrt3-goose/
 ├── clients/java/               # Reusable Java 21 Maven modules (mrt-core headless engine + mrt-ui Swing console)
 ├── docs/images/                # README screenshots & visual assets
 ├── scripts/
+│   ├── curate_spafford_catalog.py # Cached Spafford Bandcamp curator & interactive local HTML shopper UI
 │   ├── export_a2a_presets.py   # Export Accomp-Only preset ladders & SLERP glide stones to Hello A2A
+│   ├── ingest_spafford.py      # SHA-256 deduplicating Spafford lossless ingest & audio quality audit
+│   ├── probe_spafford_track.py # Local A/B demix & bleed QA feasibility probe for new bands/tracks
 │   ├── prompt_roulette.py      # CLI + local web UI for 10s Hello A2A audio prompt roulette
 │   └── cloud/                  # Vast.ai / RunPod bootstrap, sync, prep, Gate 3 overfit, and train scripts
 ├── src/mrt3_goose/
