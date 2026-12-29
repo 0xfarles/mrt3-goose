@@ -187,36 +187,49 @@ ckpt_root = Path(sys.argv[3])
 choice_out = Path(sys.argv[4])
 
 f4 = diag.get("finding4_input_listening", {})
+f1 = diag.get("finding1_knob_kl", {})
 best_by_arm = {}
 for arm_tag, arm_dir in (("drop1", "cotter26_depth_r64_drop1"), ("drop0", "cotter26_depth_r64_drop0")):
     cands = []
     for name, metrics in f4.items():
         if not name.startswith(f"{arm_tag}_s"):
             continue
-        p0 = metrics.get("holdout_a_p0_ce") or metrics.get("p0_ce") or metrics.get("val_p0_ce")
+        p0 = metrics.get("plain0_real_ce")
+        if p0 is None:
+            p0 = metrics.get("holdout_a_unseen_titles_p0_ce")
         if p0 is None:
             continue
         step = int(name.split("_s")[1])
         cands.append((float(p0), step, name, metrics))
     if not cands:
-        step = 2400
-        adapter_path = ckpt_root / arm_dir / "checkpoints" / f"lora_step_{step:06d}.safetensors"
-        best_by_arm[arm_tag] = {"name": f"{arm_tag}_s{step}", "step": step, "p0_ce": None, "adapter": str(adapter_path)}
-    else:
-        cands.sort(key=lambda x: x[0])
-        p0, step, name, _ = cands[0]
-        adapter_path = ckpt_root / arm_dir / "checkpoints" / f"lora_step_{step:06d}.safetensors"
-        best_by_arm[arm_tag] = {"name": name, "step": step, "p0_ce": p0, "adapter": str(adapter_path)}
+        raise RuntimeError(
+            f"No diagnostic metrics found for arm '{arm_tag}' in {sys.argv[2]} "
+            f"(available keys: {sorted(f4.keys())})"
+        )
+    cands.sort(key=lambda x: x[0])
+    p0, step, name, best_m = cands[0]
+    adapter_path = ckpt_root / arm_dir / "checkpoints" / f"lora_step_{step:06d}.safetensors"
+    best_by_arm[arm_tag] = {
+        "name": name,
+        "step": step,
+        "plain0_real_ce": p0,
+        "holdout_a_p0_ce": best_m.get("holdout_a_unseen_titles_p0_ce"),
+        "holdout_b_p0_ce": best_m.get("holdout_b_seen_titles_unseen_dates_p0_ce"),
+        "guided_real_ce": best_m.get("guided_real_ce"),
+        "guided_shuf_delta": best_m.get("guided_shuf_delta"),
+        "aud_kl": (f1.get(name) or {}).get("in_audio_0.3_1.4"),
+        "adapter": str(adapter_path),
+    }
 
-    merged_out = ckpt_root / f"merged_cotter26_{arm_tag}_s{best_by_arm[arm_tag]['step']}.safetensors"
-    if not merged_out.exists() and Path(best_by_arm[arm_tag]["adapter"]).exists():
-        lora_params, lora_cfg = load_lora_safetensors(Path(best_by_arm[arm_tag]["adapter"]))
+    merged_out = ckpt_root / f"merged_cotter26_{arm_tag}_s{step}.safetensors"
+    if not merged_out.exists() and adapter_path.exists():
+        lora_params, lora_cfg = load_lora_safetensors(adapter_path)
         merge_lora_to_safetensors(base_ckpt, lora_params, lora_cfg, merged_out)
     best_by_arm[arm_tag]["merged"] = str(merged_out)
 
-d1 = best_by_arm["drop1"]["p0_ce"]
-d0 = best_by_arm["drop0"]["p0_ce"]
-winner = "drop0" if (d0 is not None and (d1 is None or d0 < d1)) else "drop1"
+d1 = best_by_arm["drop1"]["plain0_real_ce"]
+d0 = best_by_arm["drop0"]["plain0_real_ce"]
+winner = "drop0" if d0 < d1 else "drop1"
 choice_out.write_text(json.dumps({"best_by_arm": best_by_arm, "winner": winner}, indent=2) + "\n")
 print("--no-dropout" if winner == "drop0" else "--dropout")
 PY
@@ -244,19 +257,73 @@ if [[ "${SKIP_COMBINED}" -eq 0 && -d "data/shards_2022" && -d "data/shards_stage
   COMBINED_SHARDS="data/shards_2022,data/shards_stageA,data/shards_stageA_plus,${COTTER_SHARDS}"
   run_arm "combined_ben_cotter26_r64" "${MAX_STEPS_COMBINED}" "${COMBINED_HOLDOUT}" "${COMBINED_SHARDS}" "${WINNING_DROPOUT_FLAG}"
 
-  COMB_ADAPTER="${CKPT_ROOT}/combined_ben_cotter26_r64/checkpoints/$(printf 'lora_step_%06d.safetensors' "${MAX_STEPS_COMBINED}")"
-  COMB_MERGED="${CKPT_ROOT}/merged_combined_ben_cotter26_s${MAX_STEPS_COMBINED}.safetensors"
-  if [[ -f "${COMB_ADAPTER}" && ! -f "${COMB_MERGED}" ]]; then
-    echo "==> Merging Arm 3 combined checkpoint -> ${COMB_MERGED}..."
-    .venv/bin/python - "${BASE_CKPT}" "${COMB_ADAPTER}" "${COMB_MERGED}" <<'PY'
-import sys
+  COMB_ADAPTER_ARGS=()
+  for st in 1600 2000 2400 2800 3200; do
+    p="${CKPT_ROOT}/combined_ben_cotter26_r64/checkpoints/$(printf 'lora_step_%06d.safetensors' "${st}")"
+    if [[ -f "${p}" ]]; then
+      COMB_ADAPTER_ARGS+=("comb_s${st}=${p}")
+    fi
+  done
+
+  if [[ ! -f "${EVAL_OUT}/diag_combined_ben_cotter26.json" && "${#COMB_ADAPTER_ARGS[@]}" -gt 0 ]]; then
+    echo ""
+    echo "================================================================"
+    echo " [$(date -u +%H:%M:%SZ)] fp32 DIAG: Arm 3 Combined Ben+Cotter26"
+    echo "================================================================"
+    .venv/bin/python scripts/diag_post_train.py \
+      --checkpoint "${BASE_CKPT}" \
+      --shards-dir data/shards_2022 data/shards_stageA data/shards_stageA_plus "${COTTER_SHARDS}" \
+      --holdout-manifest "${COMBINED_HOLDOUT}" \
+      --dtype float32 \
+      --out-json "${EVAL_OUT}/diag_combined_ben_cotter26.json" \
+      --adapters "${COMB_ADAPTER_ARGS[@]}"
+  fi
+
+  .venv/bin/python - "${BASE_CKPT}" "${EVAL_OUT}/diag_combined_ben_cotter26.json" "${CKPT_ROOT}" "${EVAL_OUT}/best_combined_choice.json" <<'PY'
+import json, sys
 from pathlib import Path
 from mrt3_goose.train.lora import load_lora_safetensors, merge_lora_to_safetensors
 
-lora_params, lora_cfg = load_lora_safetensors(Path(sys.argv[2]))
-merge_lora_to_safetensors(Path(sys.argv[1]), lora_params, lora_cfg, Path(sys.argv[3]))
+base_ckpt = Path(sys.argv[1])
+diag = json.loads(Path(sys.argv[2]).read_text())
+ckpt_root = Path(sys.argv[3])
+choice_out = Path(sys.argv[4])
+
+f4 = diag.get("finding4_input_listening", {})
+f1 = diag.get("finding1_knob_kl", {})
+cands = []
+for name, metrics in f4.items():
+    if not name.startswith("comb_s"):
+        continue
+    p0 = metrics.get("plain0_real_ce")
+    if p0 is None:
+        continue
+    step = int(name.split("_s")[1])
+    cands.append((float(p0), step, name, metrics))
+if not cands:
+    raise RuntimeError(f"No Arm 3 combined metrics in {sys.argv[2]} (keys={sorted(f4.keys())})")
+cands.sort(key=lambda x: x[0])
+p0, step, name, best_m = cands[0]
+adapter_path = ckpt_root / "combined_ben_cotter26_r64" / "checkpoints" / f"lora_step_{step:06d}.safetensors"
+merged_out = ckpt_root / f"merged_combined_ben_cotter26_s{step}.safetensors"
+if not merged_out.exists() and adapter_path.exists():
+    lora_params, lora_cfg = load_lora_safetensors(adapter_path)
+    merge_lora_to_safetensors(base_ckpt, lora_params, lora_cfg, merged_out)
+rec = {
+    "name": name,
+    "step": step,
+    "plain0_real_ce": p0,
+    "holdout_a_p0_ce": best_m.get("holdout_a_unseen_titles_p0_ce"),
+    "holdout_b_p0_ce": best_m.get("holdout_b_seen_titles_unseen_dates_p0_ce"),
+    "guided_real_ce": best_m.get("guided_real_ce"),
+    "guided_shuf_delta": best_m.get("guided_shuf_delta"),
+    "aud_kl": (f1.get(name) or {}).get("in_audio_0.3_1.4"),
+    "adapter": str(adapter_path),
+    "merged": str(merged_out),
+}
+choice_out.write_text(json.dumps(rec, indent=2) + "\n")
+print(f"Best Arm 3 combined: {name} plain0_real_ce={p0:.4f} -> {merged_out}")
 PY
-  fi
 else
   echo ">>> [INFO] Skipping Arm 3 combined run (either --skip-combined or Stage A+ shards not present)."
 fi

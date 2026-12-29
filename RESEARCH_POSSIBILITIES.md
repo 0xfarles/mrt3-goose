@@ -65,6 +65,11 @@
 - **`[Idea]` Ground-Truth Demix Test & Keys-Ducking Relaxation + Role-Matched Solo Style:**
   - *Context:* `strict_clean_guitar` min-ensemble discarded energy accounts for ~4/5 of midrange keys ducking (`-0.41 dB/dB` vs guitar), and stage guitar carries 1–2 kHz drum bleed. Test on a synthetic ground-truth mix before any re-demix. Also consider role-matched style conditioning for solo-role training samples (currently all roles use full-band style).
 
+- **`[Ready to Test]` MusicCoCa Resampler Skew, Live Prompt Gain Steering & Guitar-In-Prompt Test (`PROMPT_ROULETTE_REVIEW.md`):**
+  - *Resampler skew (`D4`):* `soxr VHQ` 16 kHz (training shards) vs. `resampy` (`magenta_rt` default) gives cosine `0.980` (`8/24` first-4 token matches). Both Prompt Roulette and `export_a2a_presets.py` now match training (`soxr VHQ` 16 kHz) via shared `src/mrt3_goose/export/a2a_presets.py`; run a quick `a2a_file_to_file` ear check to see if the difference is audible.
+  - *Live prompt gain steering (`D3`):* Whole-mix `-6 / -12 dB` shifts MusicCoCa (`cosine 0.977 / 0.914`) and reliably drives Bet 1's gain ladder; Prompt Roulette now exposes 1-click `-12 / -6 / 0 dB` Gain Ladder building from any demixed pocket.
+  - *Guitar-containing prompts (`D1`):* Adding `guitar.flac` back shifts MusicCoCa almost as far as an unrelated window (`cosine 0.47` vs `0.40`). Ear-check whether guitar-containing prompts leak guitar texture into `other` on the fine-tune.
+
 - **`[Parked]` Era-Specific Adapters (Moved to `[Ready to Test]` above with Build-Leg Recovery).**
 
 ---

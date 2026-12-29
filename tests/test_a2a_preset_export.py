@@ -170,3 +170,44 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     )
     assert summary["dry_run"] is True
     assert not out_dir.exists()
+
+
+def test_prepare_musiccoca_10s_mono_16k_crops_and_tiles() -> None:
+    sr = TARGET_SAMPLE_RATE
+    t15 = np.arange(15 * sr, dtype=np.float64) / sr
+    wav15 = np.stack([0.2 * np.sin(2 * np.pi * 220 * t15)] * 2, axis=1).astype(np.float32)
+    wav10 = wav15[: 10 * sr]
+    wav4 = wav15[: 4 * sr]
+
+    m15 = exp.prepare_musiccoca_10s_mono_16k(wav15)
+    m10 = exp.prepare_musiccoca_10s_mono_16k(wav10)
+    m4 = exp.prepare_musiccoca_10s_mono_16k(wav4)
+
+    assert m15.shape == (160_000,)
+    assert m10.shape == (160_000,)
+    assert m4.shape == (160_000,)
+    # 15 s input crops to exact first 10 s -> bit-identical to 10 s input (B1)
+    assert np.array_equal(m15, m10)
+    assert np.isfinite(m4).all()
+
+
+def test_export_gain_ladder_from_slice_writes_rungs_and_stones(tmp_path: Path) -> None:
+    sdir = tmp_path / "raw_flac_cotter26__2026_04_10_asheville_09_big_modern__s001"
+    _make_synthetic_slice(sdir, amp=0.30, dur_sec=12.0)
+    out_dir = tmp_path / "a2a_presets"
+    res = exp.export_gain_ladder_from_slice(
+        sdir,
+        start_sec=1.0,
+        title="Goose: Big Modern!",
+        out_dir=out_dir,
+        encoder=FakeMusicCoCaEncoder(),
+        glide_steps=6,
+    )
+    assert res["ladder_count"] == 1
+    manifest = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
+    assert [r["id"] for r in manifest["rungs"]] == ["quiet", "groove", "peak"]
+    assert len(manifest["glideSteps"]) >= 2
+    for pid in res["rung_preset_ids"]:
+        data = json.loads((out_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        assert len(data["tokens"]) == 12
+        assert data["provenance"]["resampler"] == "soxr_vhq_16k"

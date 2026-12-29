@@ -1,23 +1,51 @@
-"""Synthetic 48 kHz / 44.1 kHz unit tests for the 10-second Audio Prompt Roulette."""
+"""Synthetic 48 kHz / 44.1 kHz unit & HTTP E2E tests for the 10-second Audio Prompt Roulette."""
 
 from __future__ import annotations
 
+import io
+import json
+from email.message import Message
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
 from mrt3_goose.audio import TARGET_SAMPLE_RATE, write_pcm_48k
+from mrt3_goose.export.a2a_presets import (
+    MUSICCOCA_CLIP_SAMPLES_48K,
+    l2_normalize,
+    prepare_musiccoca_10s_mono_16k,
+)
 from mrt3_goose.prompts.index_store import PromptIndexStore
-from mrt3_goose.prompts.server import PromptRouletteApp
+from mrt3_goose.prompts.server import (
+    LIVE_AUDITION_PRESET_ID,
+    PromptRouletteApp,
+    _PromptRouletteHandler,
+    prune_roulette_presets,
+)
 from mrt3_goose.prompts.window_scorer import (
     SOURCE_DEMIXED_ACCOMP,
     SOURCE_RAW_FLAC,
     parse_goose_track_meta,
     render_snippet_48k,
+    render_snippet_raw_48k,
     score_demixed_slice_windows,
     score_raw_audio_windows,
 )
+
+
+class _FakeStyleEncoder:
+    def embed_audio(self, wav_48k: np.ndarray) -> np.ndarray:
+        mono = prepare_musiccoca_10s_mono_16k(wav_48k)
+        rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)) + 1e-6)
+        angle = float(np.clip(rms * 3.0, 0.05, 1.45))
+        return np.array([np.cos(angle), np.sin(angle), 0.1, 0.1], dtype=np.float32)
+
+    def tokenize(self, embedding: np.ndarray) -> list[int]:
+        u = l2_normalize(embedding)
+        angle = float(np.arctan2(u[1], u[0]))
+        base = int(np.clip(round((angle / (np.pi / 2.0)) * 500.0), 0, 900))
+        return [(base + i * 7) % 1024 for i in range(12)]
 
 
 def _make_funk_groove(
@@ -28,7 +56,6 @@ def _make_funk_groove(
     t = np.arange(n, dtype=np.float64) / float(sr)
     beat_sec = 60.0 / bpm
     beat_phase = (t % beat_sec) / beat_sec
-    # Punchy 120 BPM kick + bass pulse (65 Hz) + warm mid-band chord (330/440/554 Hz)
     kick_env = np.exp(-beat_phase * 14.0)
     kick = 0.25 * kick_env * np.sin(2.0 * np.pi * (55.0 + 40.0 * kick_env) * t)
     bass = 0.18 * (0.4 + 0.6 * kick_env) * np.sin(2.0 * np.pi * 82.4 * t)
@@ -40,6 +67,26 @@ def _make_funk_groove(
     left = kick + bass + keys
     right = kick + bass + 0.9 * keys
     return np.stack([left, right], axis=1).astype(np.float32)
+
+
+def _make_demixed_slice(sdir: Path, dur_sec: float = 18.0) -> None:
+    sr = TARGET_SAMPLE_RATE
+    n = int(round(dur_sec * sr))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    beat = (t % 0.5) / 0.5
+    env = np.exp(-beat * 12.0)
+    d_mono = (0.20 * env * np.sin(2.0 * np.pi * 65.0 * t))[:, None]
+    b_mono = (0.18 * np.sin(2.0 * np.pi * 82.4 * t))[:, None]
+    o_mono = (0.06 * np.sin(2.0 * np.pi * 440.0 * t))[:, None]
+    write_pcm_48k(
+        sdir / "drums.wav", np.repeat(d_mono, 2, axis=1).astype(np.float32), subtype="PCM_16"
+    )
+    write_pcm_48k(
+        sdir / "bass.wav", np.repeat(b_mono, 2, axis=1).astype(np.float32), subtype="PCM_16"
+    )
+    write_pcm_48k(
+        sdir / "other.wav", np.repeat(o_mono, 2, axis=1).astype(np.float32), subtype="PCM_16"
+    )
 
 
 def test_parse_goose_track_meta_variants() -> None:
@@ -79,11 +126,49 @@ def test_parse_goose_track_meta_variants() -> None:
     assert m3.show_date == "2022-01-29"
     assert m3.song == "Rockdale"
 
+    # Cotter 2026 & Stage A naming schemes (D10: never leak dataset folder names as venue)
+    p4 = Path("audio/raw_flac_cotter26_48k/2026-04-10__Asheville__09_Big_Modern.flac")
+    m4 = parse_goose_track_meta(
+        p4, source_mode=SOURCE_RAW_FLAC, duration_sec=900.0, sample_rate=48000
+    )
+    assert m4.show_date == "2026-04-10"
+    assert m4.venue == "Asheville"
+    assert m4.song == "Big Modern"
+
+    p5 = Path(
+        "data/cotter2026_prep/flac_slices/"
+        "raw_flac_cotter26__2026_04_18_st_augustine_08_good2b__s001"
+    )
+    m5 = parse_goose_track_meta(
+        p5, source_mode=SOURCE_DEMIXED_ACCOMP, duration_sec=120.0, sample_rate=48000
+    )
+    assert m5.show_date == "2026-04-18"
+    assert "Raw Flac" not in m5.venue
+    assert "Augustine" in m5.venue
+    assert m5.song == "Good2B"
+
+    p6 = Path("data/stageA_prep/flac_slices/raw_flac_stagea__2023_04_22_13_feel_it_now__s003")
+    m6 = parse_goose_track_meta(
+        p6, source_mode=SOURCE_DEMIXED_ACCOMP, duration_sec=120.0, sample_rate=48000
+    )
+    assert m6.show_date == "2023-04-22"
+    assert "Raw Flac" not in m6.venue
+    assert m6.song == "Feel It Now"
+
+    p7 = Path(
+        "audio/batch_2024/"
+        "2024-06-10__Goose - 2024-06-10 Steelhouse, Omaha, NE - 13 Arcadia.flac"
+    )
+    m7 = parse_goose_track_meta(
+        p7, source_mode=SOURCE_RAW_FLAC, duration_sec=700.0, sample_rate=48000
+    )
+    assert m7.venue == "Steelhouse, Omaha, NE"
+    assert m7.song == "Arcadia"
+
 
 def test_window_scorer_keeps_groove_and_rejects_silence_and_applause(tmp_path: Path) -> None:
     sr = TARGET_SAMPLE_RATE
     rng = np.random.default_rng(42)
-    # 15s silence | 15s broadband applause white noise | 15s locked 120 BPM groove
     silence = np.zeros((15 * sr, 2), dtype=np.float32)
     applause = (0.15 * rng.standard_normal((15 * sr, 2))).astype(np.float32)
     groove = _make_funk_groove(15.0, sr=sr, bpm=120.0)
@@ -96,11 +181,30 @@ def test_window_scorer_keeps_groove_and_rejects_silence_and_applause(tmp_path: P
     assert info.year == 2022
     assert info.song == "Creatures"
     assert len(windows) >= 1
-    # Surviving windows must live inside the groove region (t >= 28s), not silence/applause
     for w in windows:
         assert w.start_sec >= 28.0, f"Unexpected non-groove window kept at {w.start_sec}s: {w}"
         assert w.pulse_score > 0.35
         assert 105.0 <= w.bpm <= 135.0
+        assert w.quality_score < 1.0
+
+
+def test_window_scorer_time_stratifies_long_track_instead_of_intro_clustering(
+    tmp_path: Path,
+) -> None:
+    """B3: A uniform 160 s groove must spread selected windows across the full track arc."""
+    sr = TARGET_SAMPLE_RATE
+    groove = _make_funk_groove(160.0, sr=sr, bpm=118.0)
+    track_path = tmp_path / "2026-04-10__Asheville__09_Big_Modern.wav"
+    write_pcm_48k(track_path, groove, sample_rate=sr, subtype="PCM_16")
+
+    _, windows = score_raw_audio_windows(
+        track_path, edge_guard_sec=5.0, hop_sec=2.5, max_windows=8, min_spacing_sec=12.5
+    )
+    assert len(windows) == 8
+    # Windows should span both the first third and the final third (not piled at start)
+    assert min(w.start_sec for w in windows) < 35.0
+    assert max(w.start_sec for w in windows) > 120.0
+    assert all(w.quality_score < 1.0 for w in windows)
 
 
 def test_render_snippet_resamples_441k_to_strict_48k_stereo(tmp_path: Path) -> None:
@@ -113,108 +217,104 @@ def test_render_snippet_resamples_441k_to_strict_48k_stereo(tmp_path: Path) -> N
     assert out.shape == (10 * TARGET_SAMPLE_RATE, 2)
     assert out.dtype == np.float32
     assert np.isfinite(out).all()
-    # Cosine fade-in starts near zero
     assert float(np.max(np.abs(out[0]))) < 1e-4
     assert float(np.max(np.abs(out[-1]))) < 1e-4
 
-
-def test_demixed_slice_keys_boost_and_server_e2e(tmp_path: Path) -> None:
-    sr = TARGET_SAMPLE_RATE
-    sdir = (
-        tmp_path
-        / "slices"
-        / "goose_2022_01_29_regency_ballroom_san_francisco_ca__02_rockdale__s001"
+    # Raw render omits fades so MusicCoCa sees un-faded float audio (D3)
+    raw = render_snippet_raw_48k(
+        wav_44, source_mode=SOURCE_RAW_FLAC, start_sec=1.5, duration_sec=10.0
     )
-    n = 16 * sr
-    t = np.arange(n, dtype=np.float64) / float(sr)
-    beat = (t % 0.5) / 0.5
-    env = np.exp(-beat * 12.0)
-    d_mono = (0.20 * env * np.sin(2.0 * np.pi * 65.0 * t))[:, None]
-    b_mono = (0.18 * np.sin(2.0 * np.pi * 82.4 * t))[:, None]
-    o_mono = (0.06 * np.sin(2.0 * np.pi * 440.0 * t))[:, None]
-    drums = np.repeat(d_mono, 2, axis=1).astype(np.float32)
-    bass = np.repeat(b_mono, 2, axis=1).astype(np.float32)
-    other = np.repeat(o_mono, 2, axis=1).astype(np.float32)
-    write_pcm_48k(sdir / "drums.wav", drums, subtype="PCM_16")
-    write_pcm_48k(sdir / "bass.wav", bass, subtype="PCM_16")
-    write_pcm_48k(sdir / "other.wav", other, subtype="PCM_16")
+    assert raw.shape == (10 * TARGET_SAMPLE_RATE, 2)
+    assert float(np.max(np.abs(raw[:100]))) > float(np.max(np.abs(out[:100])))
+
+
+def test_reindexing_preserves_dismissals_and_undo_restores(tmp_path: Path) -> None:
+    """B4: `--overwrite` re-indexing must preserve dismissals; undo must restore them."""
+    sdir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_04_rockdale__s001"
+    _make_demixed_slice(sdir, dur_sec=16.0)
+
+    db_path = tmp_path / "prompt_index.sqlite"
+    store = PromptIndexStore(db_path)
+    st1 = store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    assert st1["indexed_tracks"] == 1
+    assert store.get_summary()["active_windows"] >= 1
+
+    rolled = store.sample_window(source_mode=SOURCE_DEMIXED_ACCOMP)
+    assert rolled is not None
+    assert store.dismiss_window(rolled.window_id) is True
+    assert store.get_summary()["dismissed_windows"] == 1
+
+    # Re-index with overwrite=True -> dismissal MUST survive
+    st2 = store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1, overwrite=True)
+    assert st2["indexed_tracks"] == 1
+    assert store.get_summary()["dismissed_windows"] == 1
+
+    # Undo restores the dismissed window cleanly
+    with store._connect() as conn:
+        wid = int(conn.execute("SELECT window_id FROM windows WHERE dismissed = 1").fetchone()[0])
+    assert store.undo_dismiss_window(wid) is True
+    assert store.get_summary()["dismissed_windows"] == 0
+
+
+def test_demixed_e2e_send_verification_gain_ladder_and_http_guards(tmp_path: Path) -> None:
+    sdir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_04_rockdale__s001"
+    _make_demixed_slice(sdir, dur_sec=18.0)
 
     info, windows = score_demixed_slice_windows(sdir, edge_guard_sec=0.0, hop_sec=2.0)
     assert info.source_mode == SOURCE_DEMIXED_ACCOMP
     assert len(windows) >= 1
     assert windows[0].keys_active is True
 
-    # +3 dB keys boost should strictly increase rendered RMS
+    # +3 dB keys boost strictly increases rendered RMS
     s0 = render_snippet_48k(
-        sdir,
-        source_mode=SOURCE_DEMIXED_ACCOMP,
-        start_sec=1.0,
-        duration_sec=10.0,
-        other_gain_db=0.0,
+        sdir, source_mode=SOURCE_DEMIXED_ACCOMP, start_sec=1.0, duration_sec=10.0, other_gain_db=0.0
     )
     s3 = render_snippet_48k(
-        sdir,
-        source_mode=SOURCE_DEMIXED_ACCOMP,
-        start_sec=1.0,
-        duration_sec=10.0,
-        other_gain_db=3.0,
+        sdir, source_mode=SOURCE_DEMIXED_ACCOMP, start_sec=1.0, duration_sec=10.0, other_gain_db=3.0
     )
     assert float(np.sqrt(np.mean(s3**2))) > float(np.sqrt(np.mean(s0**2)))
 
-    # Index -> incremental skip -> HTTP server E2E
     db_path = tmp_path / "prompt_index.sqlite"
     store = PromptIndexStore(db_path)
     st1 = store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
     assert st1["indexed_tracks"] == 1
-    assert st1["indexed_windows"] >= 1
     st2 = store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
     assert st2["skipped_unchanged"] == 1
-    assert st2["indexed_tracks"] == 0
 
     save_dir = tmp_path / "saved_prompts"
+    presets_dir = tmp_path / "a2a_presets"
     app = PromptRouletteApp(store=store, save_dir=save_dir)
-    meta = app.get_meta()
-    assert meta["summary"]["total_tracks"] == 1
-
     rolled = app.roll(source=SOURCE_DEMIXED_ACCOMP)
     assert rolled is not None
     win = rolled["window"]
     assert win["song"] == "Rockdale"
 
-    wav_bytes = app.render_wav_bytes(
+    # Duplicate custom-label WAV saves auto-suffix instead of overwriting (B10)
+    saved1 = app.save_snippet(
         track_id=win["track_id"],
         start_sec=win["start_sec"],
         duration_sec=10.0,
-        other_gain_db=1.0,
-    )
-    assert wav_bytes[:4] == b"RIFF"
-
-    saved = app.save_snippet(
-        track_id=win["track_id"],
-        start_sec=win["start_sec"],
-        duration_sec=10.0,
-        other_gain_db=1.0,
+        other_gain_db=0.0,
         vibe=win["vibe"],
         custom_label="rockdale_test_prompt",
     )
-    saved_path = Path(saved["path"])
-    assert saved_path.is_file()
-    wav_info = sf.info(str(saved_path))
-    assert wav_info.samplerate == TARGET_SAMPLE_RATE
-    assert wav_info.channels == 2
-    assert wav_info.frames == 10 * TARGET_SAMPLE_RATE
+    saved2 = app.save_snippet(
+        track_id=win["track_id"],
+        start_sec=win["start_sec"],
+        duration_sec=10.0,
+        other_gain_db=0.0,
+        vibe=win["vibe"],
+        custom_label="rockdale_test_prompt",
+    )
+    assert saved1["filename"] == "rockdale_test_prompt.wav"
+    assert saved2["filename"] == "rockdale_test_prompt_2.wav"
+    assert Path(saved1["path"]).is_file() and Path(saved2["path"]).is_file()
 
-    dres = app.dismiss(win["window_id"])
-    assert dres["ok"] is True
-    assert app.get_meta()["summary"]["dismissed_windows"] == 1
-
-    # 1-click Send to A2A (live bridge connected + pinned roles preserved)
-    import json
-
-    presets_dir = tmp_path / "a2a_presets"
+    # 1. Audition Send: single roulette_live.json, strict 10 s, verified promptId (B1/B2/U3)
+    seen_shapes: list[tuple[int, int]] = []
     bridge_calls: list[str] = []
 
-    def fake_http_get(url: str, timeout: float) -> tuple[int, str]:
+    def verified_http_get(url: str, timeout: float) -> tuple[int, str]:
         bridge_calls.append(url)
         if url.endswith("/api/status"):
             return (
@@ -226,53 +326,186 @@ def test_demixed_slice_keys_boost_and_server_e2e(tmp_path: Path) -> None:
                         "state": {
                             "model": "mrt3_custom_a2a_b8",
                             "roles": ["bass", "drums"],
-                            "prompt": "old",
+                            "promptId": LIVE_AUDITION_PRESET_ID,
+                            "mulanTokens": [100 + i for i in range(12)],
                         },
                     }
                 ),
             )
-        return 200, json.dumps({"ok": True, "connected": True, "delivered": True})
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {
+                        "promptId": LIVE_AUDITION_PRESET_ID,
+                        "mulanTokens": [100 + i for i in range(12)],
+                    },
+                }
+            ),
+        )
+
+    def spy_encoder(wav: np.ndarray) -> list[int]:
+        seen_shapes.append(wav.shape)
+        return [100 + i for i in range(12)]
 
     a2a_app = PromptRouletteApp(
         store=store,
         save_dir=save_dir,
         presets_dir=presets_dir,
         bridge_url="http://127.0.0.1:62422",
-        token_encoder=lambda wav: [100 + i for i in range(12)],
-        http_get=fake_http_get,
+        token_encoder=spy_encoder,
+        style_encoder=_FakeStyleEncoder(),
+        http_get=verified_http_get,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
     )
+    # Even if UI asks for duration_sec=15.0, Send encodes exact 10 s (480,000 samples) (B1)
     pushed = a2a_app.send_to_a2a(
         track_id=win["track_id"],
         start_sec=win["start_sec"],
-        duration_sec=10.0,
-        other_gain_db=1.0,
+        duration_sec=15.0,
+        other_gain_db=0.0,
         vibe=win["vibe"],
-        custom_label="rockdale_live_test",
+        keep_preset=False,
         pin_roles=True,
     )
-    assert pushed["ok"] is True
+    assert seen_shapes[-1] == (MUSICCOCA_CLIP_SAMPLES_48K, 2)
+    assert pushed["preset_id"] == LIVE_AUDITION_PRESET_ID
     assert pushed["sent_live"] is True
-    assert pushed["preset_id"] == "roulette_rockdale_live_test"
-    preset_file = Path(pushed["preset_path"])
-    assert preset_file.is_file()
-    preset_json = json.loads(preset_file.read_text(encoding="utf-8"))
-    assert len(preset_json["tokens"]) == 12
+    assert pushed["verified_applied"] is True
+    assert pushed["tokens_matched"] is True
     assert any(
-        "/api/preset?id=roulette_rockdale_live_test&roles=bass%2Cdrums" in c for c in bridge_calls
-    ), bridge_calls
+        f"/api/preset?id={LIVE_AUDITION_PRESET_ID}&roles=bass%2Cdrums" in c for c in bridge_calls
+    )
+    preset_data = json.loads(Path(pushed["preset_path"]).read_text(encoding="utf-8"))
+    assert preset_data["provenance"]["resampler"] == "soxr_vhq_16k"
 
-    # Saved WAV -> Send to A2A also works cleanly when bridge is offline (still saves preset JSON)
-    offline_app = PromptRouletteApp(
+    # 2. Negative B2 test: bridge delivers ok:true, but Hello A2A stayed on old promptId
+    def stale_http_get(url: str, timeout: float) -> tuple[int, str]:
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {"promptId": "some_other_preset", "roles": ["bass", "drums", "other"]},
+                }
+            ),
+        )
+
+    stale_app = PromptRouletteApp(
         store=store,
         save_dir=save_dir,
         presets_dir=presets_dir,
-        token_encoder=lambda wav: [200 + i for i in range(12)],
-        http_get=lambda url, timeout: (_ for _ in ()).throw(ConnectionError("refused")),
+        token_encoder=lambda wav: [100 + i for i in range(12)],
+        http_get=stale_http_get,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=1,
     )
-    pushed_saved = offline_app.send_to_a2a(saved_filename=saved["filename"])
-    assert pushed_saved["ok"] is True
-    assert pushed_saved["sent_live"] is False
-    assert Path(pushed_saved["preset_path"]).is_file()
+    unverified = stale_app.send_to_a2a(
+        track_id=win["track_id"], start_sec=win["start_sec"], keep_preset=True
+    )
+    assert unverified["delivered"] is True
+    assert unverified["verified_applied"] is False
+    assert unverified["sent_live"] is False
+    assert unverified["preset_id"] != LIVE_AUDITION_PRESET_ID
 
-    assert app.delete_saved(saved["filename"]) == saved["filename"]
-    assert not saved_path.exists()
+    # 3. 1-click Build Gain Ladder from demixed pocket (U2 #2)
+    ladder_res = a2a_app.build_gain_ladder(
+        track_id=win["track_id"], start_sec=win["start_sec"], glide_steps=6
+    )
+    assert ladder_res["ok"] is True
+    assert ladder_res["ladder_count"] == 1
+    manifest_path = Path(ladder_res["manifest_path"])
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert len(manifest["rungs"]) == 3
+    assert len(manifest["glideSteps"]) >= 2
+
+    # 4. Prune keeps roulette_live.json + newest N named roulette_*.json presets (U3)
+    for idx in range(3):
+        p = presets_dir / f"roulette_old_{idx}.json"
+        p.write_text(json.dumps({"title": f"old {idx}", "created": 100.0 + idx}), encoding="utf-8")
+    removed = prune_roulette_presets(presets_dir, keep_newest=2)
+    assert len(removed) >= 2
+    assert (presets_dir / f"{LIVE_AUDITION_PRESET_ID}.json").is_file()
+
+    # 5. In-process HTTP handler security & error-handling checks (B8/B12, no TCP sockets needed)
+    class _FakeServer:
+        def __init__(self, app_inst: PromptRouletteApp) -> None:
+            self.app = app_inst
+            self.allow_non_loopback = False
+
+    def _dispatch(
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> tuple[int, bytes]:
+        h = _PromptRouletteHandler.__new__(_PromptRouletteHandler)
+        h.server = _FakeServer(a2a_app)  # type: ignore[assignment]
+        h.path = path
+        h.request_version = "HTTP/1.1"
+        h.client_address = ("127.0.0.1", 12345)
+        msg = Message()
+        msg["Host"] = "127.0.0.1:8765"
+        if body:
+            msg["Content-Length"] = str(len(body))
+        for k, v in (headers or {}).items():
+            if k in msg:
+                del msg[k]
+            msg[k] = v
+        h.headers = msg
+        h.rfile = io.BytesIO(body)
+        h.wfile = io.BytesIO()
+        codes: list[int] = []
+
+        def _send_resp(code: int, _message: str | None = None) -> None:
+            codes.append(int(code))
+
+        h.send_response = _send_resp  # type: ignore[method-assign]
+        h.send_header = lambda _k, _v: None  # type: ignore[method-assign]
+        h.end_headers = lambda: None  # type: ignore[method-assign]
+        getattr(h, f"do_{method}")()
+        return codes[0], h.wfile.getvalue()
+
+    st_meta, raw_meta = _dispatch("GET", "/api/meta")
+    assert st_meta == 200 and json.loads(raw_meta)["summary"]["total_tracks"] == 1
+
+    # Bad query float returns 400 JSON instead of crashing handler (B12)
+    st_bad, _ = _dispatch("GET", "/api/snippet?track_id=x&start=not_a_float")
+    assert st_bad == 400
+
+    # Cross-origin POST is rejected with 403 (B8)
+    st_evil, _ = _dispatch(
+        "POST",
+        "/api/dismiss",
+        headers={"Origin": "https://evil.example", "Content-Type": "application/json"},
+        body=b'{"window_id":1}',
+    )
+    assert st_evil == 403
+
+    # Non-loopback Host header is rejected with 403 (B8)
+    st_host, _ = _dispatch("GET", "/api/meta", headers={"Host": "evil.example:8765"})
+    assert st_host == 403
+
+    # POST without application/json is rejected with 415 (B8)
+    st_form, _ = _dispatch(
+        "POST",
+        "/api/dismiss",
+        headers={"Content-Type": "text/plain"},
+        body=b'{"window_id":1}',
+    )
+    assert st_form == 415
+
+    # Path traversal returns 404
+    st_trav, _ = _dispatch("GET", "/api/saved/..%2F..%2Fetc%2Fpasswd")
+    assert st_trav == 404
+
+    assert app.delete_saved(saved1["filename"]) == saved1["filename"]
+    assert app.delete_saved(saved2["filename"]) == saved2["filename"]

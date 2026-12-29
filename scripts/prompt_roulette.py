@@ -2,17 +2,18 @@
 """CLI entrypoint for the Intelligent 10-Second Goose Audio Prompt Roulette.
 
 Examples:
-  # Index local demixed slices + raw FLAC catalog:
-  uv run python scripts/prompt_roulette.py index --demixed-roots data/qa/slices --raw-roots audio
+  # Index demixed slices + 48 kHz raw FLACs (preserving dismissals):
+  uv run python scripts/prompt_roulette.py index --demixed-roots data/qa/slices --prune
 
   # Launch local web UI (defaults to http://127.0.0.1:8765):
-  uv run python scripts/prompt_roulette.py serve --save-dir data/a2a_prompts
+  uv run python scripts/prompt_roulette.py serve --save-dir data/a2a_prompts --open
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import sys
 import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
@@ -21,7 +22,9 @@ from mrt3_goose.prompts.index_store import PromptIndexStore
 from mrt3_goose.prompts.server import (
     DEFAULT_A2A_BRIDGE_URL,
     DEFAULT_A2A_PRESETS_DIR,
+    _is_loopback_host,
     create_server,
+    prune_roulette_presets,
 )
 
 
@@ -44,14 +47,14 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         type=Path,
         default=[],
-        help="Directories containing demixed QA slices ({bass,drums,other}.wav).",
+        help="Directories containing demixed QA slices ({bass,drums,other}.{wav,flac}).",
     )
     p_idx.add_argument(
         "--raw-roots",
         nargs="*",
         type=Path,
         default=[],
-        help="Directories containing raw soundboard FLAC/WAV tracks (e.g. audio/2022 audio/2023).",
+        help="Directories containing raw soundboard FLAC/WAV tracks (prefer 48 kHz dirs).",
     )
     p_idx.add_argument(
         "--years",
@@ -81,8 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument(
         "--workers",
         type=int,
-        default=6,
-        help="Parallel CPU workers for DSP scanning (default: 6).",
+        default=4,
+        help="Parallel CPU workers for DSP scanning (default: 4).",
     )
     p_idx.add_argument(
         "--limit",
@@ -93,7 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument(
         "--overwrite",
         action="store_true",
-        help="Re-score files even if already present and unchanged in the index.",
+        help="Re-score files even if unchanged (preserves saved dismissals).",
+    )
+    p_idx.add_argument(
+        "--prune",
+        action="store_true",
+        help="Remove indexed tracks whose files no longer exist on disk.",
     )
 
     p_srv = sub.add_parser("serve", help="Run the local web UI to audition and save 10s prompts.")
@@ -111,6 +119,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_srv.add_argument(
         "--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1)"
+    )
+    p_srv.add_argument(
+        "--allow-lan",
+        action="store_true",
+        help="Explicitly allow binding to a non-loopback address (disables Host/Origin check).",
     )
     p_srv.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     p_srv.add_argument(
@@ -130,6 +143,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=DEFAULT_A2A_BRIDGE_URL,
         help="Local Hello A2A bridge URL (default: http://127.0.0.1:62422).",
+    )
+    p_srv.add_argument(
+        "--prune-presets",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Keep only newest N named roulette_*.json presets in --presets-dir before serving.",
     )
     p_srv.add_argument(
         "--open",
@@ -158,18 +178,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
             years=args.years,
             overwrite=args.overwrite,
+            prune=args.prune,
         )
         summary = store.get_summary()
         print(
             f"Index complete in {stats['elapsed_sec']}s: "
             f"discovered={stats['discovered']} indexed={stats['indexed_tracks']} "
-            f"skipped={stats['skipped_unchanged']} failed={stats['failed']} | "
+            f"skipped={stats['skipped_unchanged']} pruned={stats['pruned_tracks']} "
+            f"failed={stats['failed']} | "
             f"total_tracks={summary['total_tracks']} unique_songs={summary['unique_songs']} "
             f"active_windows={summary['active_windows']} vibes={summary['vibes']}"
         )
         return 0
 
     if args.cmd == "serve":
+        if not _is_loopback_host(args.host) and not args.allow_lan:
+            print(
+                f"Refusing to bind write/delete endpoints to non-loopback host '{args.host}' "
+                "without --allow-lan.",
+                file=sys.stderr,
+            )
+            return 2
+
+        if args.prune_presets is not None:
+            removed = prune_roulette_presets(args.presets_dir, keep_newest=args.prune_presets)
+            if removed:
+                print(f"Pruned {len(removed)} older roulette presets from {args.presets_dir}")
+
         store = PromptIndexStore(args.index)
         summary = store.get_summary()
         if summary["active_windows"] == 0:
@@ -185,6 +220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             subtype=args.subtype,
             presets_dir=args.presets_dir,
             bridge_url=args.bridge_url,
+            allow_non_loopback=args.allow_lan,
         )
         url = f"http://{args.host}:{args.port}/"
         print(
