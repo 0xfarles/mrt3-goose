@@ -1,0 +1,79 @@
+description: >
+  Symmetric local Apple Silicon MLX benchmark for Pure 4-Piece Cotter 2026 &
+  Combined Ben+Cotter 2026 adapters. Uses 10 strictly held-out 45.0s guitar clips
+  across all 5 locked Cotter 2026 holdout tracks (2 distinct slices/track, zero
+  overlap with training or Stage A's 24-clip benchmark) plus a strictly non-holdout
+  Pure 4-Piece Cotter 2026 Accomp-Only groove prompt (0 dB, 10.0s, keys_active=1).
+
+seconds: 45.0
+
+cotter26_groove_prompt:
+  prompt_id: cotter26_big_modern_groove
+  slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_09_big_modern__s004
+  start_sec: 28.4
+  duration_sec: 10.0
+
+ben_reference_slices:
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_24_01_rockdale__s001
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_10_27_04_creatures__s001
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_06_21_04_elizabeth__s001
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_06_27_06_jive_lee__s001
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_07_01_07_so_ready__s001
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_11_18_02_butter_rum__s001
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s001
+  - data/stageA_prep/flac_slices/raw_flac_stagea__2023_03_26_13_arrow__s001
+
+clips:
+  # Holdout A: unseen titles (3 tracks x 2 slices = 6 clips)
+  - clip_id: madalena__s002
+    track_id: raw_flac_cotter26__2026_04_19_st_augustine_05_madalena
+    bucket: holdout_a
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_19_st_augustine_05_madalena__s002
+    start_sec: 15.0
+  - clip_id: madalena__s004
+    track_id: raw_flac_cotter26__2026_04_19_st_augustine_05_madalena
+    bucket: holdout_a
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_19_st_augustine_05_madalena__s004
+    start_sec: 15.0
+  - clip_id: hot_love__s002
+    track_id: raw_flac_cotter26__2026_08_28_red_rocks_05_hot_love_the_lazy_poet
+    bucket: holdout_a
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_08_28_red_rocks_05_hot_love_the_lazy_poet__s002
+    start_sec: 15.0
+  - clip_id: hot_love__s003
+    track_id: raw_flac_cotter26__2026_08_28_red_rocks_05_hot_love_the_lazy_poet
+    bucket: holdout_a
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_08_28_red_rocks_05_hot_love_the_lazy_poet__s003
+    start_sec: 15.0
+  - clip_id: running_up__s001
+    track_id: raw_flac_cotter26__2026_11_11_nashville_10_running_up_that_hill
+    bucket: holdout_a
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_11_11_nashville_10_running_up_that_hill__s001
+    start_sec: 15.0
+  - clip_id: running_up__s002
+    track_id: raw_flac_cotter26__2026_11_11_nashville_10_running_up_that_hill
+    bucket: holdout_a
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_11_11_nashville_10_running_up_that_hill__s002
+    start_sec: 15.0
+
+  # Holdout B: unseen dates of multi-take titles (2 tracks x 2 slices = 4 clips)
+  - clip_id: dustin__s002
+    track_id: raw_flac_cotter26__2026_04_10_asheville_02_dustin_hoffman
+    bucket: holdout_b
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_02_dustin_hoffman__s002
+    start_sec: 15.0
+  - clip_id: dustin__s004
+    track_id: raw_flac_cotter26__2026_04_10_asheville_02_dustin_hoffman
+    bucket: holdout_b
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_02_dustin_hoffman__s004
+    start_sec: 15.0
+  - clip_id: good2b__s001
+    track_id: raw_flac_cotter26__2026_08_28_red_rocks_11_good2b
+    bucket: holdout_b
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_08_28_red_rocks_11_good2b__s001
+    start_sec: 15.0
+  - clip_id: good2b__s003
+    track_id: raw_flac_cotter26__2026_08_28_red_rocks_11_good2b
+    bucket: holdout_b
+    slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_08_28_red_rocks_11_good2b__s003
+    start_sec: 15.0

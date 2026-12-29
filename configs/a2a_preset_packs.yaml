@@ -144,3 +144,96 @@ ladders:
         energy: 0.95
         slice_dir: data/stageA_plus_prep/flac_slices/raw_flac_stagea__2023_10_06_goose_2023_10_06_red_rocks_amphitheatre_morrison_co_13_factory_fiction__s005
         start_sec: 120.83
+
+  - id: cotter26_big_modern_gain
+    title: "Cotter '26: Big Modern! (Gain Ladder)"
+    description: "Pure 4-piece Cotter 2026 Asheville Big Modern! pocket (-12 / -6 / 0 dB gain ladder; zero percussion, keys active at -7.9 dB)."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "-12 dB"
+        preset_id: cotter26_bm_gain_quiet
+        title: "Cotter '26: Big Modern! — Quiet (-12 dB)"
+        energy: 0.15
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_09_big_modern__s004
+        start_sec: 28.4
+        gain_db: -12.0
+      - id: groove
+        label: "Groove"
+        subtitle: "-6 dB"
+        preset_id: cotter26_bm_gain_groove
+        title: "Cotter '26: Big Modern! — Groove (-6 dB)"
+        energy: 0.52
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_09_big_modern__s004
+        start_sec: 28.4
+        gain_db: -6.0
+      - id: peak
+        label: "Peak"
+        subtitle: "0 dB"
+        preset_id: cotter26_bm_gain_peak
+        title: "Cotter '26: Big Modern! — Peak (0 dB)"
+        energy: 0.95
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_09_big_modern__s004
+        start_sec: 28.4
+        gain_db: 0.0
+
+  - id: cotter26_sos_dynamic
+    title: "Cotter '26: SOS Red Rocks (Dynamic)"
+    description: "Pure 4-piece Cotter 2026 Red Rocks SOS same-jam arc: quiet (-23.0 dBFS) -> groove (-21.0 dBFS) -> soaring peak (-16.9 dBFS), 6.1 dB natural spread."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "Space"
+        preset_id: cotter26_sos_quiet
+        title: "Cotter '26: SOS — Quiet"
+        energy: 0.15
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_08_28_red_rocks_02_sos__s002
+        start_sec: 6.1
+      - id: groove
+        label: "Groove"
+        subtitle: "Pocket"
+        preset_id: cotter26_sos_groove
+        title: "Cotter '26: SOS — Groove"
+        energy: 0.52
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_08_28_red_rocks_02_sos__s002
+        start_sec: 20.6
+      - id: peak
+        label: "Peak"
+        subtitle: "Soaring"
+        preset_id: cotter26_sos_peak
+        title: "Cotter '26: SOS — Peak"
+        energy: 0.95
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_08_28_red_rocks_02_sos__s002
+        start_sec: 98.2
+
+  - id: cotter26_elmeg_dynamic
+    title: "Cotter '26: Elmeg Asheville (Dynamic)"
+    description: "Pure 4-piece Cotter 2026 Asheville Elmeg The Wise same-jam arc: quiet (-23.9 dBFS) -> build (-21.0 dBFS) -> peak (-17.8 dBFS), 6.1 dB natural spread."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "Ambient"
+        preset_id: cotter26_elmeg_quiet
+        title: "Cotter '26: Elmeg — Quiet"
+        energy: 0.15
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_08_elmeg_the_wise__s002
+        start_sec: 168.3
+      - id: build
+        label: "Build"
+        subtitle: "Lift"
+        preset_id: cotter26_elmeg_build
+        title: "Cotter '26: Elmeg — Build"
+        energy: 0.55
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_08_elmeg_the_wise__s002
+        start_sec: 95.6
+      - id: peak
+        label: "Peak"
+        subtitle: "Peak"
+        preset_id: cotter26_elmeg_peak
+        title: "Cotter '26: Elmeg — Peak"
+        energy: 0.95
+        slice_dir: data/cotter2026_prep/flac_slices/raw_flac_cotter26__2026_04_10_asheville_08_elmeg_the_wise__s002
+        start_sec: 8.3
