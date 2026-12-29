@@ -122,11 +122,11 @@ public final class GlideArcCanvas extends JComponent {
                 g2.draw(line);
             }
 
-            // Live playhead dot
+            // Live playhead dot (uses accumulated phase matching per-cycle previewCurve)
             if (snapshot != null) {
-                double phase = (cfg.shape() == LfoShape.RAMP_UP || cfg.shape() == LfoShape.RAMP_DOWN)
-                        ? Math.min(1.0, snapshot.elapsedSec() / Math.max(1.0, cfg.periodSec()))
-                        : (snapshot.elapsedSec() / Math.max(1.0, cfg.periodSec())) % 1.0;
+                double phase = cfg.shape().isOneShotRamp()
+                        ? Math.min(1.0, Math.max(0.0, snapshot.phase()))
+                        : (snapshot.phase() - Math.floor(snapshot.phase()));
                 int dotX = padLeft + (int) Math.round(phase * pw);
                 int dotY = mapY(snapshot.normalizedPos(), padTop, ph);
                 Color dotColor = snapshot.holding()

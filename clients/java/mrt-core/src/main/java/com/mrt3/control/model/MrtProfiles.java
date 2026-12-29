@@ -52,19 +52,20 @@ public final class MrtProfiles {
     });
 
     /**
-     * Checks whether the reported knobs match the key calibration targets of a
-     * profile (within tolerance).
+     * Checks whether the reported knobs strictly match every target knob of a
+     * profile within half a quantization step ({@code step * 0.5}). A missing
+     * knob is treated as a mismatch.
      */
     public static boolean matches(Map<MrtKnob, Double> reported, Map<MrtKnob, Double> target) {
-        if (reported == null || reported.isEmpty()) {
+        if (reported == null || reported.isEmpty() || target == null || target.isEmpty()) {
             return false;
         }
         for (Map.Entry<MrtKnob, Double> e : target.entrySet()) {
             Double actual = reported.get(e.getKey());
-            if (actual == null) {
-                continue;
+            if (actual == null || !Double.isFinite(actual)) {
+                return false;
             }
-            double tol = Math.max(0.015, e.getKey().step() * 1.5);
+            double tol = e.getKey().step() * 0.5;
             if (Math.abs(actual - e.getValue()) > tol) {
                 return false;
             }

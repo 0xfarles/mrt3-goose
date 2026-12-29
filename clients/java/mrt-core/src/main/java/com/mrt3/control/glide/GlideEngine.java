@@ -1,6 +1,7 @@
 package com.mrt3.control.glide;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -12,7 +13,13 @@ import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.Supplier;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import com.mrt3.control.api.LatestOnly;
+import com.mrt3.control.api.MrtApi;
 import com.mrt3.control.api.MrtDriver;
+import com.mrt3.control.model.MrtReply;
 import com.mrt3.control.model.MrtRole;
 import com.mrt3.control.preset.PresetLadder;
 import com.mrt3.control.spi.TriggerEvent;
@@ -21,16 +28,30 @@ import com.mrt3.control.spi.TriggerTarget;
 /**
  * Deterministic LFO &amp; Type-II Glide preset scheduler for Hello A2A.
  *
- * <p>Evaluates the configured {@link LfoShape} over a {@link PresetLadder}'s
- * discrete rungs or smooth interpolated stepping stones, enforces a minimum
- * dwell time ({@code minDwellSec}) plus boundary hysteresis so MRT3 always
- * settles into each musical pocket, and emits atomic {@code selectPreset}
- * commands through {@link MrtDriver}.
+ * <p>Key guarantees:
+ * <ul>
+ *   <li>Accumulates continuous cycle {@code phase} so changing {@code periodSec}
+ *       mid-glide bends tempo seamlessly with zero position jump.</li>
+ *   <li>Resets one-shot ramps ({@link LfoShape#RAMP_UP}, {@link LfoShape#RAMP_DOWN})
+ *       on {@link #start()} so consecutive builds/releases always run cleanly.</li>
+ *   <li>Holds manual rung/step moves during active glide for {@value #MANUAL_HOLD_SEC} s,
+ *       then eases smoothly back to the LFO over {@value #MANUAL_EASE_SEC} s.</li>
+ *   <li>Coalesces preset dispatches via {@link LatestOnly}, inspects {@link MrtReply}
+ *       (clearing {@code activePresetId} on failure/non-apply), and invokes external
+ *       suppliers and listeners strictly outside {@code synchronized (this)}.</li>
+ * </ul>
  */
 public final class GlideEngine implements TriggerTarget, AutoCloseable {
 
+    private static final Logger LOG = LoggerFactory.getLogger(GlideEngine.class);
     private static final int PREVIEW_SAMPLES = 96;
     private static final double HYSTERESIS = 0.03;
+
+    public static final double MANUAL_HOLD_SEC = 20.0;
+    public static final double MANUAL_EASE_SEC = 8.0;
+
+    private record PresetDispatch(String presetId, boolean pinRoles) {
+    }
 
     private final MrtDriver driver;
     private final DoubleSupplier clockSeconds;
@@ -39,17 +60,30 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private final List<Consumer<GlideSnapshot>> listeners = new CopyOnWriteArrayList<>();
 
+    private final Object dispatchLock = new Object();
+    private final LatestOnly<PresetDispatch> presetCoalescer;
+
     private PresetLadder ladder;
     private GlideConfig config = GlideConfig.DEFAULT;
 
     private boolean running;
     private boolean holding;
     private double elapsedSec;
+    private double phase;
+    private int previewCycle;
     private double lastTickSec = Double.NaN;
     private double lastSwitchSec = Double.NEGATIVE_INFINITY;
     private double normalizedPos;
     private int activeStepIndex;
     private String activePresetId = "";
+
+    private boolean manualOverrideActive;
+    private double manualOverridePos;
+    private double manualHoldUntilSec;
+    private double manualEaseEndSec;
+
+    private double pendingEnergyTarget = Double.NaN;
+    private ScheduledFuture<?> energyFlushTask;
 
     private Random walkRng = new Random(GlideConfig.DEFAULT.randomSeed());
     private double walkPos = 0.5;
@@ -75,6 +109,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             t.setDaemon(true);
             return t;
         });
+        this.presetCoalescer = new LatestOnly<>(this::sendCoalescedPreset);
         recomputePreviewLocked();
     }
 
@@ -82,7 +117,13 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         if (listener != null) {
             listeners.add(listener);
             GlideSnapshot snap = snapshot();
-            deliver.accept(() -> listener.accept(snap));
+            deliver.accept(() -> {
+                try {
+                    listener.accept(snap);
+                } catch (RuntimeException e) {
+                    LOG.warn("GlideEngine listener threw on register", e);
+                }
+            });
         }
     }
 
@@ -90,125 +131,228 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         listeners.remove(listener);
     }
 
-    public synchronized void setLadder(PresetLadder nextLadder) {
-        this.ladder = nextLadder;
-        List<String> steps = stepsLocked();
-        if (steps.isEmpty()) {
-            this.activeStepIndex = 0;
-            this.activePresetId = "";
-        } else {
-            this.activeStepIndex = Math.min(this.activeStepIndex, steps.size() - 1);
-            this.activePresetId = steps.get(this.activeStepIndex);
+    public void setLadder(PresetLadder nextLadder) {
+        GlideSnapshot snap;
+        synchronized (this) {
+            boolean changed = !Objects.equals(
+                    this.ladder == null ? null : this.ladder.id(),
+                    nextLadder == null ? null : nextLadder.id());
+            this.ladder = nextLadder;
+            List<String> steps = stepsLocked();
+            if (steps.isEmpty()) {
+                this.activeStepIndex = 0;
+                this.activePresetId = "";
+            } else if (changed) {
+                // Clear activePresetId so the new ladder's first step always dispatches
+                this.activeStepIndex = 0;
+                this.activePresetId = "";
+                this.manualOverrideActive = false;
+                this.pendingEnergyTarget = Double.NaN;
+            } else {
+                this.activeStepIndex = Math.min(this.activeStepIndex, steps.size() - 1);
+            }
+            recomputePreviewLocked();
+            snap = snapshotLocked();
         }
-        recomputePreviewLocked();
-        notifyListenersLocked();
+        deliverSnapshot(snap);
     }
 
     public synchronized PresetLadder ladder() {
         return ladder;
     }
 
-    public synchronized void setConfig(GlideConfig nextConfig) {
+    public void setConfig(GlideConfig nextConfig) {
         if (nextConfig == null) {
             return;
         }
-        boolean shapeChanged = nextConfig.shape() != this.config.shape()
-                || nextConfig.randomSeed() != this.config.randomSeed();
-        this.config = nextConfig;
-        if (shapeChanged) {
-            this.walkRng = new Random(nextConfig.randomSeed());
-            this.walkPos = 0.5;
+        GlideSnapshot snap;
+        synchronized (this) {
+            boolean shapeChanged = nextConfig.shape() != this.config.shape()
+                    || nextConfig.randomSeed() != this.config.randomSeed();
+            this.config = nextConfig;
+            if (shapeChanged) {
+                this.walkRng = new Random(nextConfig.randomSeed());
+                this.walkPos = 0.5;
+                if (nextConfig.shape().isOneShotRamp()) {
+                    this.previewCycle = 0;
+                }
+            }
+            recomputePreviewLocked();
+            snap = snapshotLocked();
         }
-        recomputePreviewLocked();
-        notifyListenersLocked();
+        deliverSnapshot(snap);
     }
 
     public synchronized GlideConfig config() {
         return config;
     }
 
-    public synchronized void start() {
-        if (stepsLocked().isEmpty()) {
-            return;
+    public void start() {
+        PresetDispatch dispatch;
+        GlideSnapshot snap;
+        synchronized (this) {
+            if (stepsLocked().isEmpty()) {
+                return;
+            }
+            double now = clockSeconds.getAsDouble();
+            if (config.shape().isOneShotRamp()) {
+                // Always restart Build/Release one-shot ramps cleanly from t = 0
+                this.elapsedSec = 0.0;
+                this.phase = 0.0;
+                this.previewCycle = 0;
+                this.lastSwitchSec = Double.NEGATIVE_INFINITY;
+                recomputePreviewLocked();
+            }
+            this.manualOverrideActive = false;
+            this.pendingEnergyTarget = Double.NaN;
+            this.running = true;
+            this.holding = false;
+            this.lastTickSec = now;
+            ensureTickScheduledLocked();
+            dispatch = evaluateAndDispatchLocked(now, true);
+            snap = snapshotLocked();
         }
-        double now = clockSeconds.getAsDouble();
-        this.running = true;
-        this.holding = false;
-        this.lastTickSec = now;
-        ensureTickScheduledLocked();
-        evaluateAndDispatchLocked(now, true);
-        notifyListenersLocked();
+        dispatchOutsideLock(dispatch);
+        deliverSnapshot(snap);
     }
 
-    public synchronized void stop() {
-        this.running = false;
-        this.holding = false;
-        this.lastTickSec = Double.NaN;
-        cancelTickLocked();
-        notifyListenersLocked();
-    }
-
-    public synchronized void toggleHold() {
-        if (!running) {
-            return;
+    public void stop() {
+        GlideSnapshot snap;
+        synchronized (this) {
+            this.running = false;
+            this.holding = false;
+            this.manualOverrideActive = false;
+            this.lastTickSec = Double.NaN;
+            cancelTickLocked();
+            snap = snapshotLocked();
         }
-        this.holding = !this.holding;
-        this.lastTickSec = clockSeconds.getAsDouble();
-        notifyListenersLocked();
+        deliverSnapshot(snap);
     }
 
-    public synchronized void setHolding(boolean hold) {
-        if (!running) {
-            return;
+    public void toggleHold() {
+        GlideSnapshot snap;
+        synchronized (this) {
+            if (!running) {
+                return;
+            }
+            this.holding = !this.holding;
+            this.lastTickSec = clockSeconds.getAsDouble();
+            snap = snapshotLocked();
         }
-        this.holding = hold;
-        this.lastTickSec = clockSeconds.getAsDouble();
-        notifyListenersLocked();
+        deliverSnapshot(snap);
     }
 
-    public synchronized void resetHome() {
-        this.elapsedSec = 0.0;
-        this.walkRng = new Random(config.randomSeed());
-        this.walkPos = 0.5;
-        this.lastSwitchSec = Double.NEGATIVE_INFINITY;
-        double now = clockSeconds.getAsDouble();
-        this.lastTickSec = now;
-        evaluateAndDispatchLocked(now, running);
-        notifyListenersLocked();
+    public void setHolding(boolean hold) {
+        GlideSnapshot snap;
+        synchronized (this) {
+            if (!running) {
+                return;
+            }
+            this.holding = hold;
+            this.lastTickSec = clockSeconds.getAsDouble();
+            snap = snapshotLocked();
+        }
+        deliverSnapshot(snap);
+    }
+
+    public void resetHome() {
+        PresetDispatch dispatch;
+        GlideSnapshot snap;
+        synchronized (this) {
+            this.elapsedSec = 0.0;
+            this.phase = 0.0;
+            this.previewCycle = 0;
+            this.walkRng = new Random(config.randomSeed());
+            this.walkPos = 0.5;
+            this.manualOverrideActive = false;
+            this.pendingEnergyTarget = Double.NaN;
+            this.lastSwitchSec = Double.NEGATIVE_INFINITY;
+            double now = clockSeconds.getAsDouble();
+            this.lastTickSec = now;
+            recomputePreviewLocked();
+            dispatch = evaluateAndDispatchLocked(now, running);
+            snap = snapshotLocked();
+        }
+        dispatchOutsideLock(dispatch);
+        deliverSnapshot(snap);
     }
 
     /** Manually steps the playhead up or down by {@code deltaSteps} and immediately dispatches. */
-    public synchronized void nudge(int deltaSteps) {
-        List<String> steps = stepsLocked();
-        if (steps.isEmpty()) {
-            return;
+    public void nudge(int deltaSteps) {
+        PresetDispatch dispatch;
+        GlideSnapshot snap;
+        synchronized (this) {
+            List<String> steps = stepsLocked();
+            if (steps.isEmpty()) {
+                return;
+            }
+            int nextIdx = Math.max(0, Math.min(steps.size() - 1, activeStepIndex + deltaSteps));
+            this.activeStepIndex = nextIdx;
+            this.normalizedPos = steps.size() == 1 ? 0.0 : (double) nextIdx / (steps.size() - 1);
+            this.walkPos = this.normalizedPos;
+            double now = clockSeconds.getAsDouble();
+            this.lastSwitchSec = now;
+            this.pendingEnergyTarget = Double.NaN;
+            if (running) {
+                engageManualOverrideLocked(now, this.normalizedPos);
+            }
+            dispatch = markDispatchLocked(steps.get(nextIdx));
+            snap = snapshotLocked();
         }
-        int nextIdx = Math.max(0, Math.min(steps.size() - 1, activeStepIndex + deltaSteps));
-        this.activeStepIndex = nextIdx;
-        this.normalizedPos = steps.size() == 1 ? 0.0 : (double) nextIdx / (steps.size() - 1);
-        this.walkPos = this.normalizedPos;
-        this.lastSwitchSec = clockSeconds.getAsDouble();
-        dispatchStepLocked(steps.get(nextIdx));
-        notifyListenersLocked();
+        dispatchOutsideLock(dispatch);
+        deliverSnapshot(snap);
     }
 
-    /** Jump directly to a discrete rung index (0-based) on the current ladder. */
-    public synchronized void jumpToRung(int rungIndex) {
-        if (ladder == null || ladder.rungs().isEmpty()) {
-            return;
+    /**
+     * Jumps directly to a discrete rung index (0-based) on the current ladder.
+     * Invalid out-of-range indices are ignored.
+     */
+    public void jumpToRung(int rungIndex) {
+        PresetDispatch dispatch;
+        GlideSnapshot snap;
+        synchronized (this) {
+            if (ladder == null || rungIndex < 0 || rungIndex >= ladder.rungs().size()) {
+                return;
+            }
+            var rung = ladder.rungs().get(rungIndex);
+            List<String> steps = stepsLocked();
+            int mappedStep = ladder.stepIndexForRung(rungIndex, config.useGlideStones());
+            if (!steps.isEmpty()) {
+                this.activeStepIndex = Math.max(0, Math.min(steps.size() - 1, mappedStep));
+                this.normalizedPos = steps.size() == 1
+                        ? rung.energy()
+                        : (double) this.activeStepIndex / (steps.size() - 1);
+            } else {
+                this.normalizedPos = rung.energy();
+            }
+            this.walkPos = this.normalizedPos;
+            double now = clockSeconds.getAsDouble();
+            this.lastSwitchSec = now;
+            this.pendingEnergyTarget = Double.NaN;
+            if (running) {
+                engageManualOverrideLocked(now, this.normalizedPos);
+            }
+            dispatch = markDispatchLocked(rung.presetId());
+            snap = snapshotLocked();
         }
-        int clamped = Math.max(0, Math.min(ladder.rungs().size() - 1, rungIndex));
-        var rung = ladder.rungs().get(clamped);
-        this.normalizedPos = rung.energy();
-        this.walkPos = rung.energy();
-        List<String> steps = stepsLocked();
-        if (!steps.isEmpty()) {
-            this.activeStepIndex = Math.max(0, Math.min(steps.size() - 1,
-                    (int) Math.round(rung.energy() * (steps.size() - 1))));
+        dispatchOutsideLock(dispatch);
+        deliverSnapshot(snap);
+    }
+
+    /** Steps up or down by discrete ladder rungs (distinct from fine stone {@link #nudge}). */
+    public void stepRung(int deltaRungs) {
+        int targetRung;
+        synchronized (this) {
+            if (ladder == null || ladder.rungs().isEmpty()) {
+                return;
+            }
+            int cur = ladder.nearestRungIndex(normalizedPos);
+            if (cur < 0) {
+                cur = 0;
+            }
+            targetRung = Math.max(0, Math.min(ladder.rungs().size() - 1, cur + deltaRungs));
         }
-        this.lastSwitchSec = clockSeconds.getAsDouble();
-        dispatchStepLocked(rung.presetId());
-        notifyListenersLocked();
+        jumpToRung(targetRung);
     }
 
     /**
@@ -216,26 +360,53 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
      * automatically at 10 Hz when running, and callable directly in unit tests
      * with a deterministic clock.
      */
-    public synchronized void tick() {
-        if (!running) {
-            return;
-        }
-        double now = clockSeconds.getAsDouble();
-        if (Double.isNaN(lastTickSec)) {
-            lastTickSec = now;
-        }
-        double dt = Math.max(0.0, now - lastTickSec);
-        lastTickSec = now;
-        if (!holding) {
-            elapsedSec += dt;
-            if (config.shape() == LfoShape.RANDOM_WALK && dt > 0.0) {
-                double stepScale = Math.sqrt(dt / Math.max(1.0, config.periodSec())) * 0.85;
-                double meanPull = (0.5 - walkPos) * 0.08 * dt;
-                walkPos = Math.max(0.0, Math.min(1.0, walkPos + meanPull + walkRng.nextGaussian() * stepScale));
+    public void tick() {
+        PresetDispatch dispatch = null;
+        GlideSnapshot snap = null;
+        synchronized (this) {
+            double now = clockSeconds.getAsDouble();
+            if (!Double.isNaN(pendingEnergyTarget)
+                    && (now - lastSwitchSec) >= config.minDwellSec()) {
+                double target = pendingEnergyTarget;
+                pendingEnergyTarget = Double.NaN;
+                dispatch = applyEnergyLocked(target, now);
+                snap = snapshotLocked();
             }
-            evaluateAndDispatchLocked(now, false);
+            if (running) {
+                if (Double.isNaN(lastTickSec)) {
+                    lastTickSec = now;
+                }
+                double dt = Math.max(0.0, now - lastTickSec);
+                lastTickSec = now;
+                if (!holding) {
+                    elapsedSec += dt;
+                    double p = Math.max(1.0, config.periodSec());
+                    phase += dt / p;
+                    if (!config.shape().isOneShotRamp()) {
+                        int nextCycle = (int) Math.floor(phase);
+                        if (nextCycle != previewCycle) {
+                            previewCycle = nextCycle;
+                            recomputePreviewLocked();
+                        }
+                    }
+                    if (config.shape() == LfoShape.RANDOM_WALK && dt > 0.0) {
+                        double stepScale = Math.sqrt(dt / p) * 0.85;
+                        double meanPull = (0.5 - walkPos) * 0.08 * dt;
+                        walkPos = Math.max(0.0, Math.min(1.0,
+                                walkPos + meanPull + walkRng.nextGaussian() * stepScale));
+                    }
+                    PresetDispatch lfoDispatch = evaluateAndDispatchLocked(now, false);
+                    if (lfoDispatch != null) {
+                        dispatch = lfoDispatch;
+                    }
+                }
+                snap = snapshotLocked();
+            }
         }
-        notifyListenersLocked();
+        dispatchOutsideLock(dispatch);
+        if (snap != null) {
+            deliverSnapshot(snap);
+        }
     }
 
     @Override
@@ -244,46 +415,230 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             return;
         }
         switch (event.kind()) {
-            case NEXT_RUNG -> nudge(1);
-            case PREV_RUNG -> nudge(-1);
+            case NEXT_RUNG -> stepRung(1);
+            case PREV_RUNG -> stepRung(-1);
+            case NEXT_STEP -> nudge(1);
+            case PREV_STEP -> nudge(-1);
             case JUMP_RUNG -> jumpToRung(event.index());
             case TOGGLE_GLIDE -> {
+                boolean wasRunning;
                 synchronized (this) {
-                    if (running) {
-                        stop();
-                    } else {
-                        start();
-                    }
+                    wasRunning = running;
+                }
+                if (wasRunning) {
+                    stop();
+                } else {
+                    start();
                 }
             }
             case HOLD_GLIDE -> toggleHold();
+            case HOLD_ON -> setHolding(true);
+            case HOLD_OFF -> setHolding(false);
             case TOGGLE_PLAY -> {
-                var latest = driver.latestReply();
+                var latest = driver == null ? null : driver.latestReply();
                 boolean playing = latest != null && latest.state() != null && latest.state().playing();
-                driver.submit(playing ? com.mrt3.control.api.MrtApi::stop : com.mrt3.control.api.MrtApi::play);
+                if (driver != null) {
+                    driver.submit(playing ? MrtApi::stop : MrtApi::play);
+                }
             }
             case SET_ENERGY -> setDirectEnergy(event.value());
         }
     }
 
-    private synchronized void setDirectEnergy(double energy) {
-        List<String> steps = stepsLocked();
-        if (steps.isEmpty()) {
-            return;
+    private void setDirectEnergy(double energy) {
+        PresetDispatch dispatch = null;
+        GlideSnapshot snap;
+        synchronized (this) {
+            List<String> steps = stepsLocked();
+            if (steps.isEmpty()) {
+                return;
+            }
+            double clamped = Math.max(0.0, Math.min(1.0, energy));
+            double now = clockSeconds.getAsDouble();
+            this.normalizedPos = clamped;
+            if (running) {
+                engageManualOverrideLocked(now, clamped);
+            }
+            int idx = (int) Math.round(clamped * (steps.size() - 1));
+            if (idx == activeStepIndex && steps.get(idx).equals(activePresetId)) {
+                this.pendingEnergyTarget = Double.NaN;
+            } else if ((now - lastSwitchSec) >= config.minDwellSec()) {
+                this.pendingEnergyTarget = Double.NaN;
+                dispatch = applyEnergyLocked(clamped, now);
+            } else {
+                // Save trailing energy target so final pedal resting position is never lost
+                this.pendingEnergyTarget = clamped;
+                long delayMs = Math.max(25L,
+                        (long) Math.ceil((config.minDwellSec() - (now - lastSwitchSec)) * 1000.0) + 15L);
+                scheduleEnergyFlushLocked(delayMs);
+            }
+            snap = snapshotLocked();
         }
-        double clamped = Math.max(0.0, Math.min(1.0, energy));
-        this.normalizedPos = clamped;
-        int idx = (int) Math.round(clamped * (steps.size() - 1));
-        double now = clockSeconds.getAsDouble();
-        if (idx != activeStepIndex && (now - lastSwitchSec) >= config.minDwellSec()) {
-            activeStepIndex = idx;
-            lastSwitchSec = now;
-            dispatchStepLocked(steps.get(idx));
-        }
-        notifyListenersLocked();
+        dispatchOutsideLock(dispatch);
+        deliverSnapshot(snap);
     }
 
     public synchronized GlideSnapshot snapshot() {
+        return snapshotLocked();
+    }
+
+    @Override
+    public void close() {
+        stop();
+        synchronized (this) {
+            if (energyFlushTask != null) {
+                energyFlushTask.cancel(false);
+                energyFlushTask = null;
+            }
+        }
+        synchronized (dispatchLock) {
+            presetCoalescer.dropWaiting();
+        }
+        scheduler.shutdownNow();
+    }
+
+    // -------------------------------------------------------------- internals
+
+    private void safeTick() {
+        try {
+            tick();
+        } catch (Throwable t) {
+            LOG.warn("GlideEngine tick threw unexpectedly", t);
+        }
+    }
+
+    private void engageManualOverrideLocked(double nowSec, double targetPos) {
+        this.manualOverrideActive = true;
+        this.manualOverridePos = Math.max(0.0, Math.min(1.0, targetPos));
+        this.manualHoldUntilSec = nowSec + MANUAL_HOLD_SEC;
+        this.manualEaseEndSec = this.manualHoldUntilSec + MANUAL_EASE_SEC;
+    }
+
+    private PresetDispatch applyEnergyLocked(double clampedEnergy, double nowSec) {
+        List<String> steps = stepsLocked();
+        if (steps.isEmpty()) {
+            return null;
+        }
+        this.normalizedPos = clampedEnergy;
+        int idx = (int) Math.round(clampedEnergy * (steps.size() - 1));
+        if (idx != activeStepIndex || !steps.get(idx).equals(activePresetId)) {
+            this.activeStepIndex = idx;
+            this.lastSwitchSec = nowSec;
+            return markDispatchLocked(steps.get(idx));
+        }
+        return null;
+    }
+
+    private PresetDispatch evaluateAndDispatchLocked(double nowSec, boolean forceDispatch) {
+        List<String> steps = stepsLocked();
+        if (steps.isEmpty()) {
+            return null;
+        }
+        double raw = config.shape() == LfoShape.RANDOM_WALK
+                ? walkPos
+                : config.shape().evaluatePhase(phase);
+        double lfoPos = Math.max(0.0, Math.min(1.0, config.minPos() + raw * (config.maxPos() - config.minPos())));
+
+        if (manualOverrideActive && !forceDispatch) {
+            if (nowSec < manualHoldUntilSec) {
+                this.normalizedPos = manualOverridePos;
+                return null;
+            } else if (nowSec < manualEaseEndSec) {
+                double u = (nowSec - manualHoldUntilSec) / Math.max(0.1, manualEaseEndSec - manualHoldUntilSec);
+                double blend = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0.0, Math.min(1.0, u)));
+                this.normalizedPos = manualOverridePos + (lfoPos - manualOverridePos) * blend;
+            } else {
+                manualOverrideActive = false;
+                this.normalizedPos = lfoPos;
+            }
+        } else {
+            this.normalizedPos = lfoPos;
+        }
+
+        int n = steps.size();
+        int targetIdx = n == 1 ? 0 : (int) Math.round(normalizedPos * (n - 1));
+        targetIdx = Math.max(0, Math.min(n - 1, targetIdx));
+
+        if (!forceDispatch && targetIdx != activeStepIndex) {
+            double currentCenter = n == 1 ? 0.0 : (double) activeStepIndex / (n - 1);
+            double halfBin = n == 1 ? 1.0 : 0.5 / (n - 1);
+            if (Math.abs(normalizedPos - currentCenter) < halfBin + HYSTERESIS) {
+                return null;
+            }
+            if ((nowSec - lastSwitchSec) < config.minDwellSec()) {
+                return null;
+            }
+        }
+
+        if (forceDispatch || targetIdx != activeStepIndex || !steps.get(targetIdx).equals(activePresetId)) {
+            this.activeStepIndex = targetIdx;
+            this.lastSwitchSec = nowSec;
+            return markDispatchLocked(steps.get(targetIdx));
+        }
+        return null;
+    }
+
+    private PresetDispatch markDispatchLocked(String presetId) {
+        this.activePresetId = presetId == null ? "" : presetId;
+        if (driver == null || presetId == null || presetId.isBlank()) {
+            return null;
+        }
+        return new PresetDispatch(presetId, config.pinRoles());
+    }
+
+    private void dispatchOutsideLock(PresetDispatch dispatch) {
+        if (dispatch == null || driver == null) {
+            return;
+        }
+        synchronized (dispatchLock) {
+            presetCoalescer.offer(dispatch);
+        }
+    }
+
+    private boolean sendCoalescedPreset(PresetDispatch req, Runnable answered) {
+        Set<MrtRole> pinned = null;
+        if (req.pinRoles()) {
+            try {
+                pinned = activeRolesSupplier.get();
+            } catch (RuntimeException e) {
+                LOG.warn("activeRolesSupplier threw; dispatching unpinned preset", e);
+            }
+        }
+        Set<MrtRole> finalPinned = pinned;
+        return driver.submit(
+                api -> api.selectPreset(req.presetId(), finalPinned),
+                reply -> {
+                    synchronized (dispatchLock) {
+                        answered.run();
+                    }
+                    handlePresetReply(req.presetId(), reply);
+                });
+    }
+
+    private void handlePresetReply(String presetId, MrtReply reply) {
+        boolean failed = reply == null || !reply.ok() || Boolean.FALSE.equals(reply.applied());
+        if (!failed) {
+            return;
+        }
+        LOG.warn("GlideEngine preset '{}' did not apply: {}",
+                presetId, reply == null ? "null reply" : reply.describe());
+        GlideSnapshot snap = null;
+        synchronized (this) {
+            if (presetId.equals(this.activePresetId)) {
+                this.activePresetId = "";
+                snap = snapshotLocked();
+            }
+        }
+        if (snap != null) {
+            deliverSnapshot(snap);
+        }
+    }
+
+    private List<String> stepsLocked() {
+        return ladder == null ? List.of() : ladder.effectiveSteps(config.useGlideStones());
+    }
+
+    private GlideSnapshot snapshotLocked() {
         List<String> steps = stepsLocked();
         double now = clockSeconds.getAsDouble();
         double sinceSwitch = Double.isFinite(lastSwitchSec) ? Math.max(0.0, now - lastSwitchSec) : 0.0;
@@ -299,68 +654,14 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 rungLabel,
                 elapsedSec,
                 sinceSwitch,
-                previewCurve);
-    }
-
-    @Override
-    public void close() {
-        stop();
-        scheduler.shutdownNow();
-    }
-
-    // -------------------------------------------------------------- internals
-
-    private void evaluateAndDispatchLocked(double nowSec, boolean forceDispatch) {
-        List<String> steps = stepsLocked();
-        if (steps.isEmpty()) {
-            return;
-        }
-        double raw = config.shape() == LfoShape.RANDOM_WALK
-                ? walkPos
-                : config.shape().evaluate(elapsedSec, config.periodSec());
-        double mapped = config.minPos() + raw * (config.maxPos() - config.minPos());
-        this.normalizedPos = Math.max(0.0, Math.min(1.0, mapped));
-
-        int n = steps.size();
-        int targetIdx = n == 1 ? 0 : (int) Math.round(normalizedPos * (n - 1));
-        targetIdx = Math.max(0, Math.min(n - 1, targetIdx));
-
-        if (!forceDispatch && targetIdx != activeStepIndex) {
-            // Apply boundary hysteresis so noise right near a midpoint doesn't ping-pong
-            double currentCenter = n == 1 ? 0.0 : (double) activeStepIndex / (n - 1);
-            double halfBin = n == 1 ? 1.0 : 0.5 / (n - 1);
-            if (Math.abs(normalizedPos - currentCenter) < halfBin + HYSTERESIS) {
-                return;
-            }
-            if ((nowSec - lastSwitchSec) < config.minDwellSec()) {
-                return;
-            }
-        }
-
-        if (forceDispatch || targetIdx != activeStepIndex || !steps.get(targetIdx).equals(activePresetId)) {
-            this.activeStepIndex = targetIdx;
-            this.lastSwitchSec = nowSec;
-            dispatchStepLocked(steps.get(targetIdx));
-        }
-    }
-
-    private void dispatchStepLocked(String presetId) {
-        this.activePresetId = presetId;
-        if (driver == null || presetId == null || presetId.isBlank()) {
-            return;
-        }
-        Set<MrtRole> pinned = config.pinRoles() ? activeRolesSupplier.get() : null;
-        driver.submit(api -> api.selectPreset(presetId, pinned));
-    }
-
-    private List<String> stepsLocked() {
-        return ladder == null ? List.of() : ladder.effectiveSteps(config.useGlideStones());
+                previewCurve,
+                phase);
     }
 
     private void recomputePreviewLocked() {
         double[] curve = new double[PREVIEW_SAMPLES];
         if (config.shape() == LfoShape.RANDOM_WALK) {
-            Random previewRng = new Random(config.randomSeed());
+            Random previewRng = new Random(config.randomSeed() + 31L * previewCycle);
             double pos = 0.5;
             double dt = config.periodSec() / PREVIEW_SAMPLES;
             double stepScale = Math.sqrt(dt / Math.max(1.0, config.periodSec())) * 0.85;
@@ -370,9 +671,10 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                         pos + (0.5 - pos) * 0.08 * dt + previewRng.nextGaussian() * stepScale));
             }
         } else {
+            double baseCycle = config.shape().isOneShotRamp() ? 0.0 : previewCycle;
             for (int i = 0; i < PREVIEW_SAMPLES; i++) {
-                double t = (config.periodSec() * i) / (PREVIEW_SAMPLES - 1);
-                double raw = config.shape().evaluate(t, config.periodSec());
+                double p = baseCycle + (double) i / (PREVIEW_SAMPLES - 1);
+                double raw = config.shape().evaluatePhase(p);
                 curve[i] = config.minPos() + raw * (config.maxPos() - config.minPos());
             }
         }
@@ -380,10 +682,10 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     }
 
     private void ensureTickScheduledLocked() {
-        if (tickTask != null && !tickTask.isCancelled()) {
+        if (tickTask != null && !tickTask.isCancelled() && !tickTask.isDone()) {
             return;
         }
-        tickTask = scheduler.scheduleAtFixedRate(this::tick, 100L, 100L, TimeUnit.MILLISECONDS);
+        tickTask = scheduler.scheduleAtFixedRate(this::safeTick, 100L, 100L, TimeUnit.MILLISECONDS);
     }
 
     private void cancelTickLocked() {
@@ -393,14 +695,28 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         }
     }
 
-    private void notifyListenersLocked() {
-        if (listeners.isEmpty()) {
+    private void scheduleEnergyFlushLocked(long delayMs) {
+        if (energyFlushTask != null && !energyFlushTask.isDone()) {
+            energyFlushTask.cancel(false);
+        }
+        try {
+            energyFlushTask = scheduler.schedule(this::safeTick, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) {
+            // scheduler shutting down
+        }
+    }
+
+    private void deliverSnapshot(GlideSnapshot snap) {
+        if (snap == null || listeners.isEmpty()) {
             return;
         }
-        GlideSnapshot snap = snapshot();
         deliver.accept(() -> {
             for (Consumer<GlideSnapshot> listener : listeners) {
-                listener.accept(snap);
+                try {
+                    listener.accept(snap);
+                } catch (RuntimeException e) {
+                    LOG.warn("GlideEngine listener threw exception", e);
+                }
             }
         });
     }

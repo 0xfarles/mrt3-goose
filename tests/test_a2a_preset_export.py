@@ -125,6 +125,8 @@ def test_export_writes_hello_a2a_presets_and_ladder_manifest(tmp_path: Path) -> 
     assert manifest["schemaVersion"] == 1
     assert [r["presetId"] for r in manifest["rungs"]] == ["test_quiet", "test_peak"]
     assert len(manifest["glideSteps"]) == 6
+    assert manifest["rungs"][0]["stepIndex"] == 0
+    assert manifest["rungs"][-1]["stepIndex"] == len(manifest["glideSteps"]) - 1
     for stone_id in manifest["glideSteps"]:
         assert stone_id.startswith("glide_test_ladder_s")
         assert (out_dir / f"{stone_id}.json").is_file()

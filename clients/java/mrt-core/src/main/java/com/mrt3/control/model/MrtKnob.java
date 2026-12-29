@@ -8,6 +8,11 @@ import java.util.Locale;
  * <p>Every entry binds a stable HTTP query key (`param`), the native Hello A2A
  * `A2aParamIndex` (or `-1` for message-only controls like Mirror), an optional
  * dedicated JS message type, numeric range/step, and UI grouping.
+ *
+ * <p><b>Ordering invariant:</b> {@link #MIRROR_MODE} MUST precede
+ * {@link #LIVE_INPUT_STYLE} because switching Hello A2A out of Improved Mirror
+ * ({@code 1 -> 0}) restores its saved classic mirror value in
+ * {@code HelloA2aController.mm:updateMirrorGuidance}.
  */
 public enum MrtKnob {
 
@@ -26,8 +31,8 @@ public enum MrtKnob {
     COARSE_STYLE("coarse_style", "Coarse Style", 74, "setCoarseStyle", -1.0, 1.0, 0.01, true, "", Group.ADVANCED),
     FINE_STYLE("fine_style", "Fine Style", 75, "setFineStyle", -1.0, 1.0, 0.01, true, "", Group.ADVANCED),
     COARSE_FINE_CUTOFF("coarse_fine_cutoff", "Coarse/Fine Cutoff", 76, null, 0.0, 12.0, 1.0, true, "", Group.ADVANCED),
-    LIVE_INPUT_STYLE("live_input_style", "Classic Mirror", 73, null, 0.0, 1.0, 0.01, true, "", Group.ADVANCED),
     MIRROR_MODE("mirror_mode", "Mirror Mode (0=Classic, 1=Improved)", 79, null, 0.0, 1.0, 1.0, true, "", Group.ADVANCED),
+    LIVE_INPUT_STYLE("live_input_style", "Classic Mirror", 73, null, 0.0, 1.0, 0.01, true, "", Group.ADVANCED),
     STYLE_LINKED("style_linked", "Style Linked", 80, null, 0.0, 1.0, 1.0, true, "", Group.ADVANCED),
     AUTO_INC_VARIANT("auto_inc_variant", "Auto-Inc Variant", 69, null, 0.0, 1.0, 1.0, true, "", Group.ADVANCED),
     AUTO_INC_SUB_VARIANT("auto_inc_sub_variant", "Auto-Inc Sub", 70, null, 0.0, 1.0, 1.0, true, "", Group.ADVANCED),

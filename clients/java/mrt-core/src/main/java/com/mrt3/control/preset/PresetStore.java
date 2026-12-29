@@ -67,7 +67,7 @@ public final class PresetStore {
         return presetTitles.getOrDefault(presetId, presetId == null ? "" : presetId);
     }
 
-    /** Returns built-in demo ladders for `--fake` offline UI mode when no disk manifests exist. */
+    /** Returns built-in demo ladders for {@code --fake} offline UI mode when no disk manifests exist. */
     public static List<PresetLadder> demoLadders() {
         List<String> stones = new ArrayList<>();
         for (int i = 0; i < 15; i++) {
@@ -79,9 +79,9 @@ public final class PresetStore {
                 "Dynamic Pocket (Gain Ladder)",
                 "Demo ladder (-12 / -6 / 0 dB) with 15 smooth glide stepping stones",
                 List.of(
-                        new LadderRung("quiet", "Quiet", "-12 dB", "pocket_gain_quiet", 0.15),
-                        new LadderRung("groove", "Groove", "-6 dB", "pocket_gain_groove", 0.52),
-                        new LadderRung("peak", "Peak", "0 dB", "pocket_gain_peak", 0.95)),
+                        new LadderRung("quiet", "Quiet", "-12 dB", "pocket_gain_quiet", 0.15, 0),
+                        new LadderRung("groove", "Groove", "-6 dB", "pocket_gain_groove", 0.52, 7),
+                        new LadderRung("peak", "Peak", "0 dB", "pocket_gain_peak", 0.95, 14)),
                 stones);
         PresetLadder ambientArc = new PresetLadder(
                 1,
@@ -89,8 +89,8 @@ public final class PresetStore {
                 "Ambient -> Soaring (Dynamic Arc)",
                 "Demo intro pocket -> soaring peak ladder",
                 List.of(
-                        new LadderRung("quiet", "Quiet", "Intro", "arc_ambient_quiet", 0.20),
-                        new LadderRung("peak", "Peak", "Soaring", "arc_soaring_peak", 0.95)),
+                        new LadderRung("quiet", "Quiet", "Intro", "arc_ambient_quiet", 0.20, -1),
+                        new LadderRung("peak", "Peak", "Soaring", "arc_soaring_peak", 0.95, -1)),
                 List.of());
         return List.of(pocketGain, ambientArc);
     }
@@ -155,6 +155,22 @@ public final class PresetStore {
                 String id = root.path("id").asText("");
                 String title = root.path("title").asText(id);
                 String desc = root.path("description").asText("");
+
+                List<String> rawGlideSteps = new ArrayList<>();
+                List<String> glideSteps = new ArrayList<>();
+                Map<Integer, Integer> rawToFilteredIdx = new LinkedHashMap<>();
+                JsonNode glideNode = root.get("glideSteps");
+                if (glideNode != null && glideNode.isArray()) {
+                    for (int i = 0; i < glideNode.size(); i++) {
+                        String sid = glideNode.get(i).asText("");
+                        rawGlideSteps.add(sid);
+                        if (!sid.isBlank() && (knownPresets.isEmpty() || knownPresets.containsKey(sid))) {
+                            rawToFilteredIdx.put(i, glideSteps.size());
+                            glideSteps.add(sid);
+                        }
+                    }
+                }
+
                 List<LadderRung> rungs = new ArrayList<>();
                 JsonNode rungsNode = root.get("rungs");
                 if (rungsNode != null && rungsNode.isArray()) {
@@ -167,24 +183,22 @@ public final class PresetStore {
                             LOG.warn("Ladder {} references missing preset {}", id, presetId);
                             continue;
                         }
+                        int rawStepIdx = r.has("stepIndex") && r.get("stepIndex").isInt()
+                                ? r.get("stepIndex").asInt()
+                                : -1;
+                        int stepIdx = rawStepIdx >= 0
+                                ? rawToFilteredIdx.getOrDefault(rawStepIdx, -1)
+                                : -1;
                         rungs.add(new LadderRung(
                                 r.path("id").asText(presetId),
                                 r.path("label").asText(presetId),
                                 r.path("subtitle").asText(""),
                                 presetId,
-                                r.path("energy").asDouble(0.5)));
+                                r.path("energy").asDouble(0.5),
+                                stepIdx));
                     }
                 }
-                List<String> glideSteps = new ArrayList<>();
-                JsonNode glideNode = root.get("glideSteps");
-                if (glideNode != null && glideNode.isArray()) {
-                    for (JsonNode s : glideNode) {
-                        String sid = s.asText("");
-                        if (!sid.isBlank() && (knownPresets.isEmpty() || knownPresets.containsKey(sid))) {
-                            glideSteps.add(sid);
-                        }
-                    }
-                }
+
                 if (!rungs.isEmpty()) {
                     out.add(new PresetLadder(version, id, title, desc, rungs, glideSteps));
                 }

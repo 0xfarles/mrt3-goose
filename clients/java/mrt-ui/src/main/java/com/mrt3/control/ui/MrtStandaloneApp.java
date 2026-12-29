@@ -5,9 +5,7 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.swing.JFrame;
@@ -20,7 +18,6 @@ import com.mrt3.control.api.MrtApi;
 import com.mrt3.control.api.MrtDriver;
 import com.mrt3.control.bridge.MrtBridgeServer;
 import com.mrt3.control.glide.GlideEngine;
-import com.mrt3.control.model.MrtRole;
 import com.mrt3.control.preset.PresetStore;
 
 /**
@@ -41,7 +38,7 @@ public final class MrtStandaloneApp {
     }
 
     public static void main(String[] args) {
-        List<String> flags = splitArgs(args);
+        List<String> flags = args == null ? List.of() : List.of(args);
         boolean fake = flags.contains("--fake");
         boolean noBridge = flags.contains("--no-bridge");
         boolean compact = flags.contains("--compact");
@@ -92,7 +89,7 @@ public final class MrtStandaloneApp {
                     driver,
                     () -> {
                         MrtConsolePanel p = panelRef.get();
-                        return p == null ? Set.of(MrtRole.BASS, MrtRole.DRUMS, MrtRole.OTHER) : p.activeRoles();
+                        return p == null ? null : p.activeRoles();
                     },
                     SwingUtilities::invokeLater);
 
@@ -115,6 +112,8 @@ public final class MrtStandaloneApp {
                 @Override
                 public void windowClosed(WindowEvent e) {
                     console.close();
+                    glide.close();
+                    driver.close();
                     if (finalBridge != null) {
                         finalBridge.close();
                     }
@@ -123,28 +122,6 @@ public final class MrtStandaloneApp {
             driver.startPolling(250L);
             frame.setVisible(true);
         });
-    }
-
-    private static List<String> splitArgs(String[] args) {
-        List<String> out = new ArrayList<>();
-        if (args == null) {
-            return out;
-        }
-        for (String arg : args) {
-            if (arg == null || arg.isBlank()) {
-                continue;
-            }
-            if (arg.startsWith("--") && arg.contains(" ")) {
-                for (String part : arg.trim().split("\\s+")) {
-                    if (!part.isBlank()) {
-                        out.add(part);
-                    }
-                }
-            } else {
-                out.add(arg.trim());
-            }
-        }
-        return out;
     }
 
     private static String flagValue(List<String> flags, String key) {

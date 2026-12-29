@@ -4,4 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 mvn -q -DskipTests install
-exec mvn -q -pl mrt-ui exec:exec -Dmrt.args="$*"
+mvn -q -pl mrt-ui dependency:build-classpath -Dmdep.outputFile=target/runtime.cp
+exec java --enable-native-access=ALL-UNNAMED \
+    -cp "mrt-ui/target/classes:mrt-core/target/classes:$(cat mrt-ui/target/runtime.cp)" \
+    com.mrt3.control.ui.MrtStandaloneApp "$@"

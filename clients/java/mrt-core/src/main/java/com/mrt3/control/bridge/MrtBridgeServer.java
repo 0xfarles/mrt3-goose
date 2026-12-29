@@ -13,10 +13,13 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -25,6 +28,8 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mrt3.control.model.MrtKnob;
 import com.mrt3.control.model.MrtRole;
 import com.sun.net.httpserver.HttpExchange;
@@ -39,23 +44,27 @@ import com.sun.net.httpserver.HttpServer;
  * and {@code window.handleNativeEvent} and forwards queued commands over
  * {@code window.webkit.messageHandlers.auHost.postMessage(...)}.
  *
- * <p>Key upgrades over single-file bridges:
+ * <p>Key invariants:
  * <ul>
- *   <li>Instance-based &amp; {@link AutoCloseable} (bind port {@code 0} in tests).</li>
- *   <li>Single source of truth for knobs via {@link MrtKnob}.</li>
- *   <li>Atomic {@code /api/preset?id=...&amp;roles=...} dispatching {@code selectPreset}
- *       + optional {@code setRoles} in one JS turn (zero role flicker).</li>
- *   <li>{@code /api/model?name=...} and {@code /api/reset} support.</li>
- *   <li>Separate {@code /__bridge/telemetry} channel (~10 Hz peaks + GPU frame ms).</li>
- *   <li>Auto-discovers Hello A2A in {@code /Applications}, {@code ~/Applications},
- *       and {@code ~/Downloads}.</li>
+ *   <li>Only pages with {@code window.webkit.messageHandlers.auHost} poll the queue.</li>
+ *   <li>Per-page {@code sid} session ID supersedes stale pollers immediately on relaunch
+ *       and resets stale state/telemetry.</li>
+ *   <li>Per-command IDs are removed from the queue on {@code 504} timeout so timed-out
+ *       commands never fire late on reconnect.</li>
+ *   <li>{@code /api/model} rejects with {@code 409 Conflict} while {@code loading == true}.</li>
+ *   <li>{@code /api/preset} waits for {@code state.promptId == id} and reports {@code applied}.</li>
+ *   <li>{@code /api/knobs} always emits {@link MrtKnob#MIRROR_MODE} before {@link MrtKnob#LIVE_INPUT_STYLE}.</li>
  * </ul>
  */
 public final class MrtBridgeServer implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(MrtBridgeServer.class);
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     public static final int DEFAULT_PORT = 62422;
+
+    private record QueuedCmd(long id, String json) {
+    }
 
     private final Path uiDir;
     private final int requestedPort;
@@ -64,13 +73,18 @@ public final class MrtBridgeServer implements AutoCloseable {
     private final String bridgeJs;
 
     private final Object lock = new Object();
-    private final List<String> queue = new ArrayList<>();
-    private long queuedSeq;
-    private long deliveredSeq;
+    private final List<QueuedCmd> queue = new ArrayList<>();
+    private final Set<Long> deliveredIds = new HashSet<>();
+    private long nextCmdId;
+    private String activeSessionId = "";
+    private long pollEpoch;
     private String stateJson = "{}";
     private long stateSeq;
     private String telemetryJson = "{}";
     private long lastPollMs;
+
+    private volatile long deliveryTimeoutMs = 3000L;
+    private volatile long applyWaitMs = 2500L;
 
     private final List<HttpServer> servers = new ArrayList<>();
     private ExecutorService executor;
@@ -86,6 +100,11 @@ public final class MrtBridgeServer implements AutoCloseable {
         this.bindIpv6 = bindIpv6;
         this.daemonThreads = daemonThreads;
         this.bridgeJs = buildBridgeJs();
+    }
+
+    void setTimeoutsForTest(long deliveryTimeoutMs, long applyWaitMs) {
+        this.deliveryTimeoutMs = Math.max(50L, deliveryTimeoutMs);
+        this.applyWaitMs = Math.max(50L, applyWaitMs);
     }
 
     /**
@@ -153,7 +172,9 @@ public final class MrtBridgeServer implements AutoCloseable {
                 v6.start();
                 servers.add(v6);
             } catch (IOException e) {
-                LOG.debug("IPv6 loopback ::1:{} unavailable ({}); IPv4 active.", boundPort, e.getMessage());
+                LOG.warn("IPv6 loopback ::1:{} unavailable ({}); IPv4 active. "
+                        + "If Hello A2A resolves localhost to ::1, restart after freeing ::1.",
+                        boundPort, e.getMessage());
             }
         }
         LOG.info("MrtBridgeServer listening on http://127.0.0.1:{} (ui={})", boundPort, uiDir);
@@ -223,11 +244,19 @@ public final class MrtBridgeServer implements AutoCloseable {
             String origin = ex.getRequestHeaders().getFirst("Origin");
             boolean ownOrigin = origin == null
                     || origin.matches("(?i)http://(localhost|127\\.0\\.0\\.1|\\[::1\\]):" + boundPort);
+            String fetchSite = ex.getRequestHeaders().getFirst("Sec-Fetch-Site");
 
             if (path.startsWith("/api/")) {
                 if (origin != null) {
                     send(ex, 403, "application/json",
                             "{\"ok\":false,\"error\":\"browser requests are not allowed\"}\n");
+                    return;
+                }
+                if (fetchSite != null && !fetchSite.isBlank()
+                        && !fetchSite.equalsIgnoreCase("none")
+                        && !fetchSite.equalsIgnoreCase("same-origin")) {
+                    send(ex, 403, "application/json",
+                            "{\"ok\":false,\"error\":\"cross-site Sec-Fetch-Site rejected\"}\n");
                     return;
                 }
                 handleApi(ex, path.substring(5));
@@ -244,14 +273,18 @@ public final class MrtBridgeServer implements AutoCloseable {
                     send(ex, 403, "text/plain", "forbidden");
                     return;
                 }
+                Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+                String sid = q.getOrDefault("sid", "").trim();
                 String body = new String(readAll(ex.getRequestBody(), 262144), StandardCharsets.UTF_8).trim();
                 synchronized (lock) {
-                    if (body.startsWith("{") && body.endsWith("}")) {
-                        stateJson = body;
-                        stateSeq++;
+                    if (acceptSessionPostLocked(sid)) {
+                        if (isJsonObject(body)) {
+                            stateJson = body;
+                            stateSeq++;
+                        }
+                        lastPollMs = System.currentTimeMillis();
+                        lock.notifyAll();
                     }
-                    lastPollMs = System.currentTimeMillis();
-                    lock.notifyAll();
                 }
                 send(ex, 200, "text/plain", "ok");
             } else if (path.equals("/__bridge/telemetry")) {
@@ -259,12 +292,16 @@ public final class MrtBridgeServer implements AutoCloseable {
                     send(ex, 403, "text/plain", "forbidden");
                     return;
                 }
+                Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+                String sid = q.getOrDefault("sid", "").trim();
                 String body = new String(readAll(ex.getRequestBody(), 16384), StandardCharsets.UTF_8).trim();
                 synchronized (lock) {
-                    if (body.startsWith("{") && body.endsWith("}")) {
-                        telemetryJson = body;
+                    if (acceptSessionPostLocked(sid)) {
+                        if (isJsonObject(body)) {
+                            telemetryJson = body;
+                        }
+                        lastPollMs = System.currentTimeMillis();
                     }
-                    lastPollMs = System.currentTimeMillis();
                 }
                 send(ex, 200, "text/plain", "ok");
             } else {
@@ -280,6 +317,17 @@ public final class MrtBridgeServer implements AutoCloseable {
         } finally {
             ex.close();
         }
+    }
+
+    private boolean acceptSessionPostLocked(String sid) {
+        if (sid.isEmpty()) {
+            return true; // legacy / test caller without session ID
+        }
+        if (activeSessionId.isEmpty() || !connectedLocked()) {
+            activeSessionId = sid;
+            return true;
+        }
+        return activeSessionId.equals(sid);
     }
 
     private void serveUiFile(HttpExchange ex, String path) throws IOException {
@@ -307,30 +355,70 @@ public final class MrtBridgeServer implements AutoCloseable {
     }
 
     private void handleNext(HttpExchange ex) throws IOException, InterruptedException {
-        String out;
-        long upTo;
+        Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+        String sid = q.getOrDefault("sid", "").trim();
+
+        List<QueuedCmd> batch;
+        long myEpoch;
+        boolean superseded = false;
+
         synchronized (lock) {
+            if (!sid.isEmpty() && !sid.equals(activeSessionId)) {
+                // Fresh Hello A2A page load supersedes any prior session immediately
+                activeSessionId = sid;
+                stateJson = "{}";
+                telemetryJson = "{}";
+                stateSeq++;
+            }
+            myEpoch = ++pollEpoch;
             lastPollMs = System.currentTimeMillis();
             lock.notifyAll();
+
             long deadline = System.currentTimeMillis() + 20000;
-            while (queue.isEmpty() && !servers.isEmpty()) {
+            while (queue.isEmpty() && !servers.isEmpty() && pollEpoch == myEpoch) {
                 long left = deadline - System.currentTimeMillis();
                 if (left <= 0) {
                     break;
                 }
                 lock.wait(left);
             }
-            out = "[" + String.join(",", queue) + "]";
-            queue.clear();
-            upTo = queuedSeq;
-            lastPollMs = System.currentTimeMillis();
-        }
-        send(ex, 200, "application/json", out);
-        synchronized (lock) {
-            if (upTo > deliveredSeq) {
-                deliveredSeq = upTo;
+            if (pollEpoch != myEpoch) {
+                superseded = true;
+                batch = List.of();
+            } else {
+                batch = new ArrayList<>(queue);
+                queue.clear();
+                lastPollMs = System.currentTimeMillis();
             }
-            lock.notifyAll();
+        }
+
+        if (superseded) {
+            ex.getResponseHeaders().set("X-Bridge-Superseded", "1");
+            send(ex, 200, "application/json", "[]");
+            return;
+        }
+
+        StringBuilder out = new StringBuilder("[");
+        for (int i = 0; i < batch.size(); i++) {
+            if (i > 0) {
+                out.append(',');
+            }
+            out.append(batch.get(i).json());
+        }
+        out.append(']');
+        send(ex, 200, "application/json", out.toString());
+
+        if (!batch.isEmpty()) {
+            synchronized (lock) {
+                for (QueuedCmd cmd : batch) {
+                    deliveredIds.add(cmd.id());
+                }
+                if (deliveredIds.size() > 2048) {
+                    long cutoff = nextCmdId - 1024;
+                    deliveredIds.removeIf(id -> id < cutoff);
+                }
+                lock.notifyAll();
+            }
         }
     }
 
@@ -341,6 +429,8 @@ public final class MrtBridgeServer implements AutoCloseable {
         String body = new String(readAll(ex.getRequestBody(), 65536), StandardCharsets.UTF_8).trim();
         List<String> cmds = new ArrayList<>();
         String wantPrompt = null;
+        String wantPresetId = null;
+        boolean rejectIfLoading = false;
 
         switch (what) {
             case "status":
@@ -375,6 +465,7 @@ public final class MrtBridgeServer implements AutoCloseable {
                     fail(ex, 400, "invalid preset id");
                     return;
                 }
+                wantPresetId = id;
                 cmds.add("{\"type\":\"selectPreset\",\"id\":" + quote(id) + "}");
                 if (q.containsKey("roles") && !q.get("roles").isBlank()) {
                     String r = rolesCommand(q.get("roles"));
@@ -394,6 +485,7 @@ public final class MrtBridgeServer implements AutoCloseable {
                     fail(ex, 400, "model name required");
                     return;
                 }
+                rejectIfLoading = true;
                 cmds.add("{\"type\":\"selectModel\",\"name\":" + quote(name) + "}");
                 break;
             }
@@ -419,6 +511,7 @@ public final class MrtBridgeServer implements AutoCloseable {
             }
 
             case "knobs": {
+                EnumMap<MrtKnob, Double> ordered = new EnumMap<>(MrtKnob.class);
                 for (Map.Entry<String, String> entry : q.entrySet()) {
                     MrtKnob knob = MrtKnob.byParam(entry.getKey());
                     if (knob == null) {
@@ -430,6 +523,12 @@ public final class MrtBridgeServer implements AutoCloseable {
                         fail(ex, 400, knob.param() + " must be from " + knob.min() + " to " + knob.max());
                         return;
                     }
+                    ordered.put(knob, v);
+                }
+                // EnumMap iterates in MrtKnob declaration order (MIRROR_MODE before LIVE_INPUT_STYLE)
+                for (Map.Entry<MrtKnob, Double> entry : ordered.entrySet()) {
+                    MrtKnob knob = entry.getKey();
+                    double v = entry.getValue();
                     if (knob.messageType() != null) {
                         cmds.add("{\"type\":" + quote(knob.messageType()) + ",\"value\":" + v + "}");
                     } else {
@@ -451,14 +550,22 @@ public final class MrtBridgeServer implements AutoCloseable {
                 cmds.add("{\"type\":\"resetModel\"}");
                 break;
 
-            case "message":
-                if (body.startsWith("{") && body.endsWith("}") && body.contains("\"type\"")) {
-                    cmds.add(body);
-                } else {
-                    fail(ex, 400, "POST a JSON object with a \"type\"");
+            case "message": {
+                try {
+                    JsonNode node = MAPPER.readTree(body);
+                    if (node == null || !node.isObject()
+                            || !node.path("type").isTextual()
+                            || node.path("type").asText().isBlank()) {
+                        fail(ex, 400, "POST a JSON object with a non-empty string \"type\"");
+                        return;
+                    }
+                    cmds.add(MAPPER.writeValueAsString(node));
+                } catch (IOException e) {
+                    fail(ex, 400, "invalid JSON object: " + e.getMessage());
                     return;
                 }
                 break;
+            }
 
             default:
                 fail(ex, 404, "unknown endpoint: " + what);
@@ -467,6 +574,7 @@ public final class MrtBridgeServer implements AutoCloseable {
 
         boolean delivered = true;
         boolean applied = false;
+        boolean trackApplied = wantPrompt != null || wantPresetId != null;
         String snapState;
         String snapTelemetry;
         boolean isConn;
@@ -477,27 +585,56 @@ public final class MrtBridgeServer implements AutoCloseable {
                     fail(ex, 409, "Hello A2A is not connected. Start bridge first, then open Hello A2A.");
                     return;
                 }
-                queue.addAll(cmds);
-                long mySeq = (queuedSeq += cmds.size());
+                if (rejectIfLoading && isStateLoading(stateJson)) {
+                    fail(ex, 409, "Hello A2A is currently loading a model; wait until load completes.");
+                    return;
+                }
+                Set<Long> myIds = new HashSet<>();
+                for (String c : cmds) {
+                    long id = ++nextCmdId;
+                    queue.add(new QueuedCmd(id, c));
+                    myIds.add(id);
+                }
                 lock.notifyAll();
 
-                long deadline = System.currentTimeMillis() + 3000;
-                while (deliveredSeq < mySeq && System.currentTimeMillis() < deadline) {
-                    lock.wait(50);
-                }
-                delivered = deliveredSeq >= mySeq;
-
-                if (delivered && wantPrompt != null) {
-                    deadline = System.currentTimeMillis() + 2500;
-                    while (!(applied = wantPrompt.equals(extractStatePrompt(stateJson)))
-                            && System.currentTimeMillis() < deadline) {
-                        lock.wait(50);
+                long deadline = System.currentTimeMillis() + deliveryTimeoutMs;
+                while (!deliveredIds.containsAll(myIds) && System.currentTimeMillis() < deadline) {
+                    long left = deadline - System.currentTimeMillis();
+                    if (left <= 0) {
+                        break;
                     }
-                } else if (delivered) {
+                    lock.wait(Math.min(50L, left));
+                }
+                delivered = deliveredIds.containsAll(myIds);
+
+                if (!delivered) {
+                    // Remove undelivered commands so timed-out requests never fire late on reconnect
+                    queue.removeIf(item -> myIds.contains(item.id()));
+                } else if (wantPrompt != null) {
+                    long applyDeadline = System.currentTimeMillis() + applyWaitMs;
+                    while (!(applied = wantPrompt.equals(extractStateText(stateJson, "prompt")))
+                            && System.currentTimeMillis() < applyDeadline) {
+                        long left = applyDeadline - System.currentTimeMillis();
+                        if (left <= 0) {
+                            break;
+                        }
+                        lock.wait(Math.min(50L, left));
+                    }
+                } else if (wantPresetId != null) {
+                    long applyDeadline = System.currentTimeMillis() + applyWaitMs;
+                    while (!(applied = wantPresetId.equals(extractStateText(stateJson, "promptId")))
+                            && System.currentTimeMillis() < applyDeadline) {
+                        long left = applyDeadline - System.currentTimeMillis();
+                        if (left <= 0) {
+                            break;
+                        }
+                        lock.wait(Math.min(50L, left));
+                    }
+                } else {
                     long seen = stateSeq;
-                    deadline = System.currentTimeMillis() + 350;
-                    while (stateSeq == seen && System.currentTimeMillis() < deadline) {
-                        lock.wait(25);
+                    long waitEnd = System.currentTimeMillis() + 350L;
+                    while (stateSeq == seen && System.currentTimeMillis() < waitEnd) {
+                        lock.wait(25L);
                     }
                 }
             }
@@ -510,7 +647,7 @@ public final class MrtBridgeServer implements AutoCloseable {
         if (!cmds.isEmpty()) {
             out.append(",\"delivered\":").append(delivered);
         }
-        if (wantPrompt != null) {
+        if (trackApplied) {
             out.append(",\"applied\":").append(applied);
         }
         out.append(",\"connected\":").append(isConn)
@@ -522,6 +659,38 @@ public final class MrtBridgeServer implements AutoCloseable {
 
     private boolean connectedLocked() {
         return lastPollMs > 0 && (System.currentTimeMillis() - lastPollMs) < 30000;
+    }
+
+    private static boolean isJsonObject(String raw) {
+        if (raw == null || raw.isEmpty() || !raw.startsWith("{")) {
+            return false;
+        }
+        try {
+            JsonNode n = MAPPER.readTree(raw);
+            return n != null && n.isObject();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean isStateLoading(String json) {
+        try {
+            JsonNode n = MAPPER.readTree(json);
+            return n != null && n.path("loading").asBoolean(false);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static String extractStateText(String json, String field) {
+        try {
+            JsonNode n = MAPPER.readTree(json);
+            return n != null && n.has(field) && n.get(field).isTextual()
+                    ? n.get(field).asText()
+                    : "";
+        } catch (IOException e) {
+            return "";
+        }
     }
 
     private static double parseFinite(String raw) {
@@ -557,11 +726,6 @@ public final class MrtBridgeServer implements AutoCloseable {
             sb.append(quote(roles.get(i)));
         }
         return sb.append("]}").toString();
-    }
-
-    private static String extractStatePrompt(String json) {
-        Matcher m = Pattern.compile("\"prompt\":\"((?:[^\"\\\\]|\\\\.)*)\"").matcher(json);
-        return m.find() ? unquote(m.group(1)) : "";
     }
 
     // --------------------------------------------------------------- helpers
@@ -650,31 +814,6 @@ public final class MrtBridgeServer implements AutoCloseable {
         return sb.append('"').toString();
     }
 
-    private static String unquote(String s) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c != '\\' || i + 1 >= s.length()) {
-                sb.append(c);
-                continue;
-            }
-            char e = s.charAt(++i);
-            switch (e) {
-                case 'n' -> sb.append('\n');
-                case 't' -> sb.append('\t');
-                case 'r' -> sb.append('\r');
-                case 'u' -> {
-                    if (i + 4 < s.length()) {
-                        sb.append((char) Integer.parseInt(s.substring(i + 1, i + 5), 16));
-                        i += 4;
-                    }
-                }
-                default -> sb.append(e);
-            }
-        }
-        return sb.toString();
-    }
-
     static String knobIndexJson() {
         StringBuilder sb = new StringBuilder("{");
         boolean first = true;
@@ -695,9 +834,14 @@ public final class MrtBridgeServer implements AutoCloseable {
         return String.join("\n",
                 "(function () {",
                 "  'use strict';",
+                "  var sid = 's_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);",
+                "  var sidParam = '?sid=' + encodeURIComponent(sid);",
                 "  var realState = null, realEvent = null, last = {}, sent = '', stateTimer = null;",
-                "  var latestFrame = null, lastTelMs = 0;",
+                "  var latestFrame = null, lastTelMs = 0, pollStarted = false, needResendOnReconnect = true;",
                 "  var KNOBS = " + knobIndexJson() + ";",
+                "  function hasAuHost() {",
+                "    return !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.auHost);",
+                "  }",
                 "  function summary() {",
                 "    var p = last.currentPrompt || null, s = last.settings || {};",
                 "    return JSON.stringify({",
@@ -713,6 +857,8 @@ public final class MrtBridgeServer implements AutoCloseable {
                 "      promptPresets: last.promptPresets || [],",
                 "      mulanTokens: last.mulanTokens || [],",
                 "      encoderStatus: last.encoderStatus === undefined ? null : last.encoderStatus,",
+                "      silenceCountdown: typeof last.silenceCountdown === 'number' ? last.silenceCountdown : null,",
+                "      silenceCountdownStarted: !!last.silenceCountdownStarted,",
                 "      knobs: knobs(),",
                 "      error: last.error || ''",
                 "    });",
@@ -725,14 +871,16 @@ public final class MrtBridgeServer implements AutoCloseable {
                 "    }",
                 "    return out;",
                 "  }",
-                "  function reportState() {",
+                "  function reportState(force) {",
                 "    stateTimer = null;",
+                "    if (!hasAuHost()) return;",
                 "    var body = summary();",
-                "    if (body === sent) return;",
+                "    if (!force && body === sent) return;",
                 "    sent = body;",
-                "    fetch('/__bridge/state', {method: 'POST', body: body}).catch(function () { sent = ''; });",
+                "    fetch('/__bridge/state' + sidParam, {method: 'POST', body: body}).catch(function () { sent = ''; });",
                 "  }",
                 "  function reportTelemetry() {",
+                "    if (!hasAuHost()) return;",
                 "    var f = latestFrame;",
                 "    if (!f) return;",
                 "    var now = Date.now();",
@@ -747,7 +895,7 @@ public final class MrtBridgeServer implements AutoCloseable {
                 "      resyncEvents: f.resyncEvents || 0, staleSteps: f.staleSteps || 0,",
                 "      timestampMs: now",
                 "    });",
-                "    fetch('/__bridge/telemetry', {method: 'POST', body: payload}).catch(function () { });",
+                "    fetch('/__bridge/telemetry' + sidParam, {method: 'POST', body: payload}).catch(function () { });",
                 "  }",
                 "  function wrappedState(state) {",
                 "    try {",
@@ -762,7 +910,7 @@ public final class MrtBridgeServer implements AutoCloseable {
                 "          reportTelemetry();",
                 "        }",
                 "      }",
-                "      if (!stateTimer) stateTimer = setTimeout(reportState, 120);",
+                "      if (!stateTimer) stateTimer = setTimeout(function () { reportState(false); }, 120);",
                 "    } catch (e) { }",
                 "    if (realState) return realState.apply(window, arguments);",
                 "  }",
@@ -792,6 +940,10 @@ public final class MrtBridgeServer implements AutoCloseable {
                 "        configurable: true, enumerable: true, get: eventGetter, set: function (fn) { realEvent = fn; }",
                 "      });",
                 "    }",
+                "    if (!pollStarted && hasAuHost()) {",
+                "      pollStarted = true;",
+                "      poll();",
+                "    }",
                 "  }",
                 "  install();",
                 "  setInterval(install, 150);",
@@ -800,13 +952,24 @@ public final class MrtBridgeServer implements AutoCloseable {
                 "    if (h) h.postMessage(msg);",
                 "  }",
                 "  function poll() {",
-                "    fetch('/__bridge/next', {cache: 'no-store'})",
-                "      .then(function (r) { return r.json(); })",
+                "    if (!hasAuHost()) { pollStarted = false; return; }",
+                "    if (needResendOnReconnect) {",
+                "      needResendOnReconnect = false;",
+                "      reportState(true);",
+                "    }",
+                "    fetch('/__bridge/next' + sidParam, {cache: 'no-store'})",
+                "      .then(function (r) {",
+                "        if (r.headers.get('X-Bridge-Superseded') === '1') { return []; }",
+                "        return r.json();",
+                "      })",
                 "      .then(function (cmds) { cmds.forEach(post); poll(); })",
-                "      .catch(function () { setTimeout(poll, 1000); });",
+                "      .catch(function () {",
+                "        needResendOnReconnect = true;",
+                "        sent = '';",
+                "        setTimeout(poll, 1000);",
+                "      });",
                 "  }",
-                "  poll();",
-                "  setInterval(function () { sent = ''; reportState(); }, 10000);",
+                "  setInterval(function () { reportState(true); }, 10000);",
                 "})();",
                 "");
     }

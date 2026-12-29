@@ -202,20 +202,26 @@ def slerp_unit(e0: np.ndarray, e1: np.ndarray, alpha: float) -> np.ndarray:
     return l2_normalize(w0 * u0 + w1 * u1)
 
 
-def sample_piecewise_glide(
+def sample_piecewise_glide_with_indices(
     rung_embeddings: list[np.ndarray],
     encoder: StyleEncoder,
     *,
     num_steps: int,
     compare_k: int = 4,
-) -> list[list[int]]:
-    """Sample smooth SLERP stepping stones across a sequence of rung embeddings."""
+) -> tuple[list[list[int]], list[int]]:
+    """Sample smooth SLERP stepping stones and return `(stone_tokens, rung_stone_indices)`.
+
+    Each entry in `rung_stone_indices` gives the index into `stone_tokens` corresponding
+    to that rung's embedding position along the piecewise path so `GlideEngine.jumpToRung`
+    maps directly to the true stepping stone instead of guessing from energy.
+    """
     assert len(rung_embeddings) >= 2, "Need at least 2 rungs to build a glide ramp"
     assert num_steps >= 2, f"num_steps must be >= 2, got {num_steps}"
 
     probe_count = max(65, num_steps * 6)
     segments = len(rung_embeddings) - 1
     unique_steps: list[list[int]] = []
+    unique_pos: list[float] = []
     for i in range(probe_count):
         pos = (i / (probe_count - 1)) * segments
         seg_idx = min(int(pos), segments - 1)
@@ -224,22 +230,48 @@ def sample_piecewise_glide(
         toks = validate_tokens(encoder.tokenize(emb))
         if not unique_steps or unique_steps[-1][:compare_k] != toks[:compare_k]:
             unique_steps.append(toks)
+            unique_pos.append(pos)
 
     end_toks = validate_tokens(encoder.tokenize(rung_embeddings[-1]))
     if unique_steps[-1][:compare_k] != end_toks[:compare_k]:
         unique_steps.append(end_toks)
+        unique_pos.append(float(segments))
     else:
         unique_steps[-1] = end_toks
+        unique_pos[-1] = float(segments)
 
     if len(unique_steps) <= num_steps:
-        return unique_steps
+        selected_steps = unique_steps
+        selected_pos = unique_pos
+    else:
+        indices = np.round(np.linspace(0, len(unique_steps) - 1, num_steps)).astype(int)
+        dedup_idx: list[int] = []
+        for idx in indices.tolist():
+            if not dedup_idx or dedup_idx[-1] != idx:
+                dedup_idx.append(idx)
+        selected_steps = [unique_steps[i] for i in dedup_idx]
+        selected_pos = [unique_pos[i] for i in dedup_idx]
 
-    indices = np.round(np.linspace(0, len(unique_steps) - 1, num_steps)).astype(int)
-    dedup_idx: list[int] = []
-    for idx in indices.tolist():
-        if not dedup_idx or dedup_idx[-1] != idx:
-            dedup_idx.append(idx)
-    return [unique_steps[i] for i in dedup_idx]
+    rung_stone_indices: list[int] = []
+    for r_idx in range(len(rung_embeddings)):
+        target_pos = float(r_idx)
+        best_i = min(range(len(selected_pos)), key=lambda i: abs(selected_pos[i] - target_pos))
+        rung_stone_indices.append(int(best_i))
+    return selected_steps, rung_stone_indices
+
+
+def sample_piecewise_glide(
+    rung_embeddings: list[np.ndarray],
+    encoder: StyleEncoder,
+    *,
+    num_steps: int,
+    compare_k: int = 4,
+) -> list[list[int]]:
+    """Sample smooth SLERP stepping stones across a sequence of rung embeddings."""
+    stones, _ = sample_piecewise_glide_with_indices(
+        rung_embeddings, encoder, num_steps=num_steps, compare_k=compare_k
+    )
+    return stones
 
 
 def build_preset_payload(
@@ -406,9 +438,11 @@ def export_preset_packs(
             )
         )
         if requested_steps >= 2 and len(rung_embeddings) >= 2:
-            stone_tokens = sample_piecewise_glide(
+            stone_tokens, rung_stone_indices = sample_piecewise_glide_with_indices(
                 rung_embeddings, encoder, num_steps=requested_steps
             )
+            for r_out, s_idx in zip(ladder_rungs_out, rung_stone_indices, strict=True):
+                r_out["stepIndex"] = int(s_idx)
             for idx, toks in enumerate(stone_tokens):
                 stone_id = validate_preset_id(f"glide_{ladder_id}_s{idx:02d}")
                 payload = build_preset_payload(

@@ -1,12 +1,14 @@
 package com.mrt3.control.ui;
 
 import java.awt.BorderLayout;
-import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.GridLayout;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
@@ -28,11 +30,14 @@ import com.mrt3.control.model.MrtTelemetry;
 
 /**
  * Top transport, connection status, model selector (+ Blind A/B mode),
- * Live Defaults button, stereo I/O peak meters, and GPU frame-latency pill.
+ * Live Defaults button, stereo I/O peak meters, silence countdown, and
+ * {@code busyMs} / recent-resync GPU health pill.
  */
 final class TransportBar extends JPanel {
 
     private static final long serialVersionUID = 1L;
+    private static final long RESYNC_WINDOW_MS = 30_000L;
+    private static final long SWITCH_FALLBACK_TIMEOUT_MS = 12_000L;
 
     private final StatusLight light = new StatusLight();
     private final JLabel statusLabel = new JLabel("Waiting for bridge…");
@@ -55,28 +60,41 @@ final class TransportBar extends JPanel {
     private final Runnable onReset;
     private final Consumer<String> onSelectModel;
     private final Runnable onApplyLiveDefaults;
+    private final boolean compact;
 
     private boolean syncing;
+    private boolean lastConnected;
+    private boolean lastLoading;
     private List<String> knownModels = List.of();
     private String actualModel = "";
+    private boolean modelSwitchPending;
+    private boolean sawLoadingDuringSwitch;
+    private String pendingTargetModel = "";
+    private long modelSwitchStartMs;
+
     private boolean blindActive;
     private boolean blindRevealed;
     private String blindSlotA = "";
     private String blindSlotB = "";
     private final Random rng = new Random();
 
+    private final Deque<long[]> resyncHistory = new ArrayDeque<>();
+    private long lastResyncTotal = -1L;
+
     TransportBar(
             Runnable onPlay,
             Runnable onStop,
             Runnable onReset,
             Consumer<String> onSelectModel,
-            Runnable onApplyLiveDefaults) {
+            Runnable onApplyLiveDefaults,
+            boolean compact) {
         super(new BorderLayout(0, 6));
         this.onPlay = onPlay;
         this.onStop = onStop;
         this.onReset = onReset;
         this.onSelectModel = onSelectModel;
         this.onApplyLiveDefaults = onApplyLiveDefaults;
+        this.compact = compact;
 
         setBackground(ThemeSupport.BG_CARD);
         setBorder(ThemeSupport.cardBorder());
@@ -87,17 +105,23 @@ final class TransportBar extends JPanel {
         statusLabel.setForeground(ThemeSupport.TEXT_PRIMARY);
         statusLabel.setFont(statusLabel.getFont().deriveFont(Font.BOLD, 12f));
 
+        for (javax.swing.AbstractButton btn : List.of(
+                playBtn, stopBtn, resetBtn, blindToggle, blindABtn, blindBBtn, revealBtn, defaultsBtn)) {
+            btn.setFocusable(false);
+        }
+
         playBtn.addActionListener(e -> onPlay.run());
         stopBtn.addActionListener(e -> onStop.run());
         resetBtn.addActionListener(e -> onReset.run());
         resetBtn.setToolTipText("Reset MRT3 audio ring buffers & streaming history");
 
-        modelCombo.setPreferredSize(new Dimension(235, 28));
+        modelCombo.setFocusable(false);
+        modelCombo.setPreferredSize(new Dimension(compact ? 190 : 235, 28));
         modelCombo.addActionListener(e -> {
-            if (!syncing && !blindActive) {
+            if (!syncing && !blindActive && !modelSwitchPending && !lastLoading) {
                 String sel = (String) modelCombo.getSelectedItem();
                 if (sel != null && !sel.isBlank() && !sel.equals(actualModel)) {
-                    onSelectModel.accept(sel);
+                    beginModelSwitch(sel);
                 }
             }
         });
@@ -105,13 +129,13 @@ final class TransportBar extends JPanel {
         blindToggle.setToolTipText("Hide model names behind randomized Model A / Model B buttons for honest ear tests");
         blindToggle.addActionListener(e -> toggleBlindMode());
         blindABtn.addActionListener(e -> {
-            if (blindActive && !blindSlotA.isBlank()) {
-                onSelectModel.accept(blindSlotA);
+            if (blindActive && !blindSlotA.isBlank() && !modelSwitchPending && !lastLoading) {
+                beginModelSwitch(blindSlotA);
             }
         });
         blindBBtn.addActionListener(e -> {
-            if (blindActive && !blindSlotB.isBlank()) {
-                onSelectModel.accept(blindSlotB);
+            if (blindActive && !blindSlotB.isBlank() && !modelSwitchPending && !lastLoading) {
+                beginModelSwitch(blindSlotB);
             }
         });
         revealBtn.addActionListener(e -> toggleBlindReveal());
@@ -126,12 +150,12 @@ final class TransportBar extends JPanel {
         left.setOpaque(false);
         left.add(light);
         left.add(statusLabel);
-        left.add(Box.createHorizontalStrut(8));
+        left.add(Box.createHorizontalStrut(compact ? 4 : 8));
         left.add(playBtn);
         left.add(stopBtn);
         left.add(resetBtn);
 
-        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        JPanel right = new JPanel(new FlowLayout(compact ? FlowLayout.LEFT : FlowLayout.RIGHT, 6, 0));
         right.setOpaque(false);
         right.add(modelCombo);
         right.add(blindABtn);
@@ -140,10 +164,18 @@ final class TransportBar extends JPanel {
         right.add(blindToggle);
         right.add(defaultsBtn);
 
-        JPanel topRow = new JPanel(new BorderLayout(8, 0));
-        topRow.setOpaque(false);
-        topRow.add(left, BorderLayout.WEST);
-        topRow.add(right, BorderLayout.EAST);
+        JPanel headerPanel;
+        if (compact) {
+            headerPanel = new JPanel(new GridLayout(2, 1, 0, 4));
+            headerPanel.setOpaque(false);
+            headerPanel.add(left);
+            headerPanel.add(right);
+        } else {
+            headerPanel = new JPanel(new BorderLayout(8, 0));
+            headerPanel.setOpaque(false);
+            headerPanel.add(left, BorderLayout.WEST);
+            headerPanel.add(right, BorderLayout.EAST);
+        }
 
         healthLabel.setFont(healthLabel.getFont().deriveFont(Font.BOLD, 11.5f));
         healthLabel.setForeground(ThemeSupport.TEXT_MUTED);
@@ -154,8 +186,27 @@ final class TransportBar extends JPanel {
         bottomRow.add(meters, BorderLayout.CENTER);
         bottomRow.add(healthLabel, BorderLayout.EAST);
 
-        add(topRow, BorderLayout.NORTH);
+        add(headerPanel, BorderLayout.NORTH);
         add(bottomRow, BorderLayout.SOUTH);
+    }
+
+    private void beginModelSwitch(String targetModel) {
+        modelSwitchPending = true;
+        sawLoadingDuringSwitch = false;
+        pendingTargetModel = targetModel;
+        modelSwitchStartMs = System.currentTimeMillis();
+        refreshModelControls(lastConnected, lastLoading);
+        onSelectModel.accept(targetModel);
+    }
+
+    /** Called when an async model-select request returns from {@code MrtDriver}. */
+    void onModelSwitchReply(boolean ok) {
+        if (!ok) {
+            modelSwitchPending = false;
+            sawLoadingDuringSwitch = false;
+            pendingTargetModel = "";
+            refreshModelControls(lastConnected, lastLoading);
+        }
     }
 
     void update(MrtReply reply, String bridgeNote, String actionMessage) {
@@ -163,6 +214,31 @@ final class TransportBar extends JPanel {
         try {
             boolean connected = reply != null && reply.reachable() && reply.connected();
             MrtState state = connected ? reply.state() : null;
+            boolean loading = state != null && state.loading();
+            this.lastConnected = connected;
+            this.lastLoading = loading;
+
+            if (!connected) {
+                modelSwitchPending = false;
+                sawLoadingDuringSwitch = false;
+                pendingTargetModel = "";
+                resyncHistory.clear();
+                lastResyncTotal = -1L;
+            } else if (modelSwitchPending) {
+                if (loading) {
+                    sawLoadingDuringSwitch = true;
+                } else {
+                    boolean reachedTarget = !pendingTargetModel.isBlank()
+                            && state != null
+                            && pendingTargetModel.equals(state.model());
+                    boolean timedOut = (System.currentTimeMillis() - modelSwitchStartMs) > SWITCH_FALLBACK_TIMEOUT_MS;
+                    if (sawLoadingDuringSwitch || reachedTarget || timedOut) {
+                        modelSwitchPending = false;
+                        sawLoadingDuringSwitch = false;
+                        pendingTargetModel = "";
+                    }
+                }
+            }
 
             if (reply == null || !reply.reachable()) {
                 light.setState(StatusLight.State.DOWN);
@@ -172,9 +248,13 @@ final class TransportBar extends JPanel {
             } else if (!connected) {
                 light.setState(StatusLight.State.WAITING);
                 statusLabel.setText("Bridge ready — open Hello A2A");
-            } else if (state != null && state.loading()) {
+            } else if (loading || modelSwitchPending) {
                 light.setState(StatusLight.State.LOADING);
                 statusLabel.setText("Loading model…");
+            } else if (state != null && state.playing()
+                    && state.silenceCountdown() != null && state.silenceCountdown() > 0) {
+                light.setState(StatusLight.State.LOADING);
+                statusLabel.setText("Warming up (" + state.silenceCountdown() + "s)…");
             } else {
                 light.setState(StatusLight.State.READY);
                 String playWord = (state != null && state.playing()) ? "Playing" : "Connected";
@@ -184,10 +264,10 @@ final class TransportBar extends JPanel {
                 statusLabel.setText(playWord + note);
             }
 
-            playBtn.setEnabled(connected && (state == null || !state.loading()));
+            playBtn.setEnabled(connected && !loading && !modelSwitchPending);
             stopBtn.setEnabled(connected);
-            resetBtn.setEnabled(connected && (state == null || !state.loading()));
-            defaultsBtn.setEnabled(connected);
+            resetBtn.setEnabled(connected && !loading && !modelSwitchPending);
+            defaultsBtn.setEnabled(connected && !loading);
 
             if (state != null) {
                 actualModel = state.model();
@@ -210,10 +290,7 @@ final class TransportBar extends JPanel {
                 healthLabel.setForeground(ThemeSupport.TEXT_MUTED);
             }
 
-            boolean canBlind = connected && knownModels.size() >= 2;
-            blindToggle.setEnabled(canBlind || blindActive);
-            modelCombo.setEnabled(connected && !blindActive);
-            refreshBlindUi(connected);
+            refreshModelControls(connected, loading);
         } finally {
             syncing = false;
         }
@@ -221,17 +298,33 @@ final class TransportBar extends JPanel {
 
     private void updateTelemetry(MrtTelemetry tel, boolean playing) {
         meters.setTelemetry(tel);
-        if (tel == null || (!playing && tel.frameMs() <= 0.01)) {
-            healthLabel.setText("GPU: idle  •  0 resyncs");
+        if (tel == null || (!playing && tel.frameMs() <= 0.01 && tel.busyMs() <= 0.01)) {
+            healthLabel.setText("GPU: idle  •  0 recent resyncs");
             healthLabel.setForeground(ThemeSupport.TEXT_MUTED);
             return;
         }
-        String text = String.format(Locale.ROOT, "GPU: %.1f ms / 40 ms  •  %d resyncs",
-                tel.frameMs(), tel.resyncEvents());
+
+        long nowMs = tel.timestampMs() > 0 ? tel.timestampMs() : System.currentTimeMillis();
+        long totalResyncs = Math.max(0L, tel.resyncEvents());
+        if (lastResyncTotal >= 0 && totalResyncs < lastResyncTotal) {
+            resyncHistory.clear();
+        }
+        lastResyncTotal = totalResyncs;
+        resyncHistory.addLast(new long[] {nowMs, totalResyncs});
+        while (resyncHistory.size() > 1 && (nowMs - resyncHistory.peekFirst()[0]) > RESYNC_WINDOW_MS) {
+            resyncHistory.removeFirst();
+        }
+        long recentResyncs = resyncHistory.isEmpty()
+                ? 0L
+                : Math.max(0L, totalResyncs - resyncHistory.peekFirst()[1]);
+
+        double busy = tel.busyMs() > 0.01 ? tel.busyMs() : tel.frameMs();
+        String text = String.format(Locale.ROOT, "GPU: %.1f ms busy / 40 ms  •  %d resyncs (30s)",
+                busy, recentResyncs);
         healthLabel.setText(text);
-        if (tel.resyncEvents() > 0 || tel.frameMs() >= 38.0) {
+        if (recentResyncs > 0 || busy >= 36.0) {
             healthLabel.setForeground(ThemeSupport.STATUS_RED);
-        } else if (tel.frameMs() >= 32.0) {
+        } else if (busy >= 30.0) {
             healthLabel.setForeground(ThemeSupport.ACCENT_AMBER);
         } else {
             healthLabel.setForeground(ThemeSupport.STATUS_GREEN);
@@ -239,6 +332,10 @@ final class TransportBar extends JPanel {
     }
 
     void toggleBlindMode() {
+        if (modelSwitchPending || lastLoading) {
+            blindToggle.setSelected(blindActive);
+            return;
+        }
         if (!blindActive) {
             if (knownModels.size() < 2) {
                 blindToggle.setSelected(false);
@@ -251,13 +348,13 @@ final class TransportBar extends JPanel {
             blindActive = true;
             blindRevealed = false;
             blindToggle.setSelected(true);
-            onSelectModel.accept(blindSlotA);
+            beginModelSwitch(blindSlotA);
         } else {
             blindActive = false;
             blindRevealed = false;
             blindToggle.setSelected(false);
         }
-        refreshBlindUi(true);
+        refreshModelControls(lastConnected, lastLoading);
     }
 
     void toggleBlindReveal() {
@@ -265,10 +362,15 @@ final class TransportBar extends JPanel {
             return;
         }
         blindRevealed = !blindRevealed;
-        refreshBlindUi(true);
+        refreshModelControls(lastConnected, lastLoading);
     }
 
-    private void refreshBlindUi(boolean connected) {
+    private void refreshModelControls(boolean connected, boolean loading) {
+        boolean locked = !connected || loading || modelSwitchPending;
+        boolean canBlind = !locked && knownModels.size() >= 2;
+        blindToggle.setEnabled(canBlind || (blindActive && !locked));
+        modelCombo.setEnabled(!locked && !blindActive);
+
         modelCombo.setVisible(!blindActive);
         blindABtn.setVisible(blindActive);
         blindBBtn.setVisible(blindActive);
@@ -276,8 +378,8 @@ final class TransportBar extends JPanel {
         if (!blindActive) {
             return;
         }
-        blindABtn.setEnabled(connected);
-        blindBBtn.setEnabled(connected);
+        blindABtn.setEnabled(!locked);
+        blindBBtn.setEnabled(!locked);
         revealBtn.setEnabled(true);
         boolean aActive = actualModel.equals(blindSlotA);
         boolean bActive = actualModel.equals(blindSlotB);
@@ -327,10 +429,13 @@ final class TransportBar extends JPanel {
     JButton playButton() { return playBtn; }
     JButton stopButton() { return stopBtn; }
     JButton liveDefaultsButton() { return defaultsBtn; }
+    JComboBox<String> modelCombo() { return modelCombo; }
     JToggleButton blindToggleButton() { return blindToggle; }
     JButton blindAButton() { return blindABtn; }
     JButton blindBButton() { return blindBBtn; }
     JButton revealButton() { return revealBtn; }
+    JLabel statusLabel() { return statusLabel; }
+    JLabel healthLabel() { return healthLabel; }
     boolean isBlindActive() { return blindActive; }
     boolean isBlindRevealed() { return blindRevealed; }
     StatusLight statusLight() { return light; }

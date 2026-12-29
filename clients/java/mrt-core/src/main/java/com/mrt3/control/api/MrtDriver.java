@@ -12,6 +12,9 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import com.mrt3.control.model.MrtReply;
 
 /**
@@ -20,10 +23,13 @@ import com.mrt3.control.model.MrtReply;
  * <p>All HTTP requests serialize cleanly on one daemon thread and deliver
  * replies via an injected {@code deliver} executor (e.g.
  * {@code SwingUtilities::invokeLater} in {@code mrt-ui}, or
- * {@code Runnable::run} in headless apps and tests). This keeps
- * {@code mrt-core} 100% free of UI toolkit dependencies.
+ * {@code Runnable::run} in headless apps and tests). Listener exceptions are
+ * isolated so {@code onDone} callbacks (such as {@link LatestOnly} releases)
+ * always execute.
  */
 public final class MrtDriver implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(MrtDriver.class);
 
     private final MrtApi api;
     private final Consumer<Runnable> deliver;
@@ -104,10 +110,18 @@ public final class MrtDriver implements AutoCloseable {
         MrtReply delivered = reply;
         deliver.accept(() -> {
             for (Consumer<MrtReply> listener : listeners) {
-                listener.accept(delivered);
+                try {
+                    listener.accept(delivered);
+                } catch (RuntimeException e) {
+                    LOG.warn("MrtDriver state listener threw exception", e);
+                }
             }
             if (onDone != null) {
-                onDone.accept(delivered);
+                try {
+                    onDone.accept(delivered);
+                } catch (RuntimeException e) {
+                    LOG.warn("MrtDriver onDone callback threw exception", e);
+                }
             }
         });
     }

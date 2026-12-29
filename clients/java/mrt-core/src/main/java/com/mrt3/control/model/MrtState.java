@@ -8,7 +8,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Full immutable snapshot of Hello A2A's state reported through `MrtBridgeServer`.
+ * Full immutable snapshot of Hello A2A's state reported through {@code MrtBridgeServer}.
  */
 public record MrtState(
         boolean playing,
@@ -24,7 +24,28 @@ public record MrtState(
         List<Integer> mulanTokens,
         Map<MrtKnob, Double> knobs,
         MrtTelemetry telemetry,
-        String error) {
+        String error,
+        Integer silenceCountdown,
+        boolean silenceCountdownStarted) {
+
+    public MrtState(
+            boolean playing,
+            boolean loading,
+            boolean mirrorGuided,
+            String prompt,
+            String promptKind,
+            String promptId,
+            Set<MrtRole> roles,
+            String model,
+            List<String> localModels,
+            List<MrtPresetGroup> presetGroups,
+            List<Integer> mulanTokens,
+            Map<MrtKnob, Double> knobs,
+            MrtTelemetry telemetry,
+            String error) {
+        this(playing, loading, mirrorGuided, prompt, promptKind, promptId, roles, model,
+                localModels, presetGroups, mulanTokens, knobs, telemetry, error, null, false);
+    }
 
     public MrtState {
         prompt = prompt == null ? "" : prompt;

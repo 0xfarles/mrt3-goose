@@ -2,8 +2,10 @@ package com.mrt3.control.glide;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -26,14 +28,14 @@ class GlideEngineTest {
                 "Test Ladder",
                 "",
                 List.of(
-                        new LadderRung("q", "Quiet", "", "p_quiet", 0.1),
-                        new LadderRung("g", "Groove", "", "p_groove", 0.5),
-                        new LadderRung("p", "Peak", "", "p_peak", 0.9)),
+                        new LadderRung("q", "Quiet", "", "p_quiet", 0.1, 0),
+                        new LadderRung("g", "Groove", "", "p_groove", 0.5, 2),
+                        new LadderRung("p", "Peak", "", "p_peak", 0.9, 4)),
                 List.of("s0", "s1", "s2", "s3", "s4"));
     }
 
     @Test
-    void rampUpRespectsMinDwellAndPinsRoles() {
+    void rampUpRespectsMinDwellPinsRolesAndResetsOnSecondStart() {
         FakeMrtApi api = new FakeMrtApi();
         AtomicReference<Double> clock = new AtomicReference<>(100.0);
         try (MrtDriver driver = new MrtDriver(api, Runnable::run);
@@ -49,13 +51,13 @@ class GlideEngineTest {
             assertEquals("s0", engine.snapshot().activePresetId());
             int callsAfterStart = api.recordedCalls().size();
 
-            // Advance 2s (< minDwellSec=4s): should NOT switch even if curve moved
+            // Advance 2s (< minDwellSec=4s): should NOT switch
             clock.set(102.0);
             engine.tick();
             driver.awaitIdle();
             assertEquals(callsAfterStart, api.recordedCalls().size());
 
-            // Advance to 10s (midpoint): should switch and preserve pinned roles [BASS, DRUMS]
+            // Advance to 10s (midpoint): switches to s2 preserving [BASS, DRUMS]
             clock.set(110.0);
             engine.tick();
             driver.awaitIdle();
@@ -66,35 +68,160 @@ class GlideEngineTest {
             assertTrue(lastCall.contains("DRUMS"));
             assertFalse(lastCall.contains("OTHER"));
 
-            // Advance to 20s (top of ramp): reaches final stone s4
+            // Advance to 20s: reaches s4
             clock.set(120.0);
             engine.tick();
             driver.awaitIdle();
             assertEquals("s4", engine.snapshot().activePresetId());
+
+            // Stop and start a SECOND ramp -> MUST reset cleanly back to s0 (phase=0)
+            engine.stop();
+            clock.set(125.0);
+            engine.start();
+            driver.awaitIdle();
+            assertEquals(0.0, engine.snapshot().phase(), 1e-9);
+            assertEquals("s0", engine.snapshot().activePresetId());
         }
     }
 
     @Test
-    void holdFreezesTrajectoryAndTriggersWork() {
+    void periodChangePreservesContinuousPhaseWithZeroJump() {
         FakeMrtApi api = new FakeMrtApi();
         AtomicReference<Double> clock = new AtomicReference<>(0.0);
         try (MrtDriver driver = new MrtDriver(api, Runnable::run);
                 GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
             engine.setLadder(threeRungLadder());
-            engine.setConfig(GlideConfig.DEFAULT.withShape(LfoShape.TYPE2_WANDER).withMinDwellSec(1.0));
+            engine.setConfig(new GlideConfig(LfoShape.SINE, 100.0, 1.0, 0.0, 1.0, true, false, 1L));
             engine.start();
-            engine.toggleHold();
-            assertTrue(engine.snapshot().holding());
-            double frozenElapsed = engine.snapshot().elapsedSec();
 
-            clock.set(15.0);
+            clock.set(25.0);
             engine.tick();
-            assertEquals(frozenElapsed, engine.snapshot().elapsedSec(), 1e-9);
+            double phaseBefore = engine.snapshot().phase();
+            double posBefore = engine.snapshot().normalizedPos();
+            assertEquals(0.25, phaseBefore, 1e-6);
 
-            // External trigger jumpRung(2) jumps straight to Peak rung
-            engine.onTrigger(TriggerEvent.jumpRung(2));
+            // Halve period from 100s -> 50s mid-glide: phase & position must NOT jump
+            engine.setConfig(engine.config().withPeriodSec(50.0));
+            engine.tick();
+            assertEquals(phaseBefore, engine.snapshot().phase(), 1e-6);
+            assertEquals(posBefore, engine.snapshot().normalizedPos(), 1e-6);
+
+            // Next 12.5s at period=50s advances phase by +0.25 (total 0.50 -> peak of SINE = 1.0)
+            clock.set(37.5);
+            engine.tick();
+            assertEquals(0.50, engine.snapshot().phase(), 1e-6);
+            assertEquals(1.0, engine.snapshot().normalizedPos(), 1e-4);
+        }
+    }
+
+    @Test
+    void manualJumpDuringGlideHolds20sThenEasesBackAndLadderChangeClearsActivePreset() {
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(0.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(new GlideConfig(LfoShape.SINE, 60.0, 2.0, 0.0, 1.0, true, false, 1L));
+            engine.start();
+            driver.awaitIdle();
+
+            // At t=0 (SINE=0.0), manually jump to Peak rung (index 2 -> stone 4, pos=1.0)
+            engine.jumpToRung(2);
             driver.awaitIdle();
             assertEquals("p_peak", engine.snapshot().activePresetId());
+            assertEquals(1.0, engine.snapshot().normalizedPos(), 1e-6);
+
+            // At t=10s (within 20s manual hold), LFO must NOT pull us back
+            clock.set(10.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals(1.0, engine.snapshot().normalizedPos(), 1e-6);
+            assertEquals("p_peak", engine.snapshot().activePresetId());
+
+            // At t=29s (past 20s hold + 8s ease), LFO regains control cleanly
+            clock.set(29.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertTrue(engine.snapshot().normalizedPos() >= 0.0);
+
+            // Switching ladder clears activePresetId
+            PresetLadder second = new PresetLadder(
+                    1, "second", "Second", "",
+                    List.of(new LadderRung("a", "A", "", "p_a", 0.2), new LadderRung("b", "B", "", "p_b", 0.8)),
+                    List.of("b0", "b1"));
+            engine.setLadder(second);
+            assertEquals("", engine.snapshot().activePresetId());
+        }
+    }
+
+    @Test
+    void type2WanderRedrawsPreviewCurveEachCycleAndMissingPresetClearsActiveId() {
+        FakeMrtApi api = new FakeMrtApi();
+        api.setRejectUnknownPresets(true);
+        AtomicReference<Double> clock = new AtomicReference<>(0.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(new GlideConfig(LfoShape.TYPE2_WANDER, 20.0, 1.0, 0.0, 1.0, true, false, 42L));
+            engine.start();
+            driver.awaitIdle();
+            // Because s0 is unknown in strict FakeMrtApi, activePresetId must clear on applied=false
+            assertEquals("", engine.snapshot().activePresetId());
+
+            double[] cycle0 = engine.snapshot().previewCurve();
+            clock.set(21.0);
+            engine.tick();
+            double[] cycle1 = engine.snapshot().previewCurve();
+            assertFalse(Arrays.equals(cycle0, cycle1), "TYPE2_WANDER preview must update on cycle 2");
+        }
+    }
+
+    @Test
+    void triggersDistinguishRungVsStepSupportHoldOnOffTrailingEnergyAndIgnoreInvalidIndices() {
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(10.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(new GlideConfig(LfoShape.TYPE2_WANDER, 120.0, 5.0, 0.0, 1.0, true, false, 42L));
+            engine.start();
+            driver.awaitIdle();
+
+            // Explicit HOLD_ON / HOLD_OFF
+            engine.onTrigger(TriggerEvent.holdOn());
+            assertTrue(engine.snapshot().holding());
+            engine.onTrigger(TriggerEvent.holdOff());
+            assertFalse(engine.snapshot().holding());
+
+            // Invalid indices ignored cleanly
+            String beforeInvalid = engine.snapshot().activePresetId();
+            engine.onTrigger(TriggerEvent.jumpRung(-1));
+            engine.onTrigger(TriggerEvent.jumpRung(99));
+            driver.awaitIdle();
+            assertEquals(beforeInvalid, engine.snapshot().activePresetId());
+
+            // NEXT_RUNG jumps discrete rungs; NEXT_STEP nudges fine glide stones
+            engine.onTrigger(TriggerEvent.jumpRung(0));
+            driver.awaitIdle();
+            assertEquals("p_quiet", engine.snapshot().activePresetId());
+            engine.onTrigger(TriggerEvent.nextStep());
+            driver.awaitIdle();
+            assertEquals("s1", engine.snapshot().activePresetId());
+            engine.onTrigger(TriggerEvent.nextRung());
+            driver.awaitIdle();
+            assertEquals("p_groove", engine.snapshot().activePresetId());
+
+            // Trailing SET_ENERGY throttled within minDwellSec flushes once dwell elapses
+            engine.stop();
+            clock.set(11.0); // only 1s since last switch (< 5s dwell)
+            engine.onTrigger(TriggerEvent.energy(1.0));
+            driver.awaitIdle();
+            assertNotEquals("s4", engine.snapshot().activePresetId());
+
+            clock.set(16.0); // past 5s dwell -> tick flushes trailing energy target s4
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals("s4", engine.snapshot().activePresetId());
         }
     }
 

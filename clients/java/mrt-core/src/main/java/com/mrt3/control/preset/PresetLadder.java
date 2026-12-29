@@ -34,22 +34,52 @@ public record PresetLadder(
         return rungs.stream().map(LadderRung::presetId).toList();
     }
 
-    /** Finds the nearest rung label for a normalized energy position in {@code [0, 1]}. */
-    public String nearestRungLabel(double normalizedPos) {
+    /**
+     * Maps a discrete rung index to its corresponding index inside
+     * {@link #effectiveSteps(boolean)}. Uses each rung's manifest-recorded
+     * {@link LadderRung#stepIndex()} when valid, falling back to rung-order
+     * spacing for legacy manifests.
+     */
+    public int stepIndexForRung(int rungIndex, boolean useGlideStones) {
+        List<String> steps = effectiveSteps(useGlideStones);
+        if (steps.isEmpty() || rungs.isEmpty()) {
+            return 0;
+        }
+        int clampedRung = Math.max(0, Math.min(rungs.size() - 1, rungIndex));
+        if (!useGlideStones || glideSteps.size() < 2) {
+            return Math.min(clampedRung, steps.size() - 1);
+        }
+        int recorded = rungs.get(clampedRung).stepIndex();
+        if (recorded >= 0 && recorded < steps.size()) {
+            return recorded;
+        }
+        if (rungs.size() == 1) {
+            return 0;
+        }
+        return (int) Math.round(clampedRung * (double) (steps.size() - 1) / (rungs.size() - 1));
+    }
+
+    /** Finds the nearest rung index for a normalized energy position in {@code [0, 1]}. */
+    public int nearestRungIndex(double normalizedPos) {
         if (rungs.isEmpty()) {
-            return "";
+            return -1;
         }
         double clamped = Math.max(0.0, Math.min(1.0, normalizedPos));
-        LadderRung best = rungs.get(0);
-        double bestDist = Math.abs(best.energy() - clamped);
+        int bestIdx = 0;
+        double bestDist = Math.abs(rungs.get(0).energy() - clamped);
         for (int i = 1; i < rungs.size(); i++) {
-            LadderRung r = rungs.get(i);
-            double d = Math.abs(r.energy() - clamped);
+            double d = Math.abs(rungs.get(i).energy() - clamped);
             if (d < bestDist) {
                 bestDist = d;
-                best = r;
+                bestIdx = i;
             }
         }
-        return best.label();
+        return bestIdx;
+    }
+
+    /** Finds the nearest rung label for a normalized energy position in {@code [0, 1]}. */
+    public String nearestRungLabel(double normalizedPos) {
+        int idx = nearestRungIndex(normalizedPos);
+        return idx < 0 ? "" : rungs.get(idx).label();
     }
 }

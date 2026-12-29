@@ -91,6 +91,13 @@ final class LadderPanel extends JPanel {
         title.setFont(ThemeSupport.sectionTitleFont(this));
         title.setForeground(ThemeSupport.TEXT_MUTED);
 
+        ladderCombo.setFocusable(false);
+        reloadBtn.setFocusable(false);
+        pinRolesCheck.setFocusable(false);
+        presetCombo.setFocusable(false);
+        sendPromptBtn.setFocusable(false);
+        clearPromptBtn.setFocusable(false);
+
         ladderCombo.addActionListener(e -> {
             if (!syncing) {
                 LadderItem item = (LadderItem) ladderCombo.getSelectedItem();
@@ -327,6 +334,7 @@ final class LadderPanel extends JPanel {
         RungPad(int hotkey, LadderRung rung, Runnable onClick) {
             this.hotkey = hotkey;
             this.rung = rung;
+            setFocusable(false);
             setFocusPainted(false);
             setBorderPainted(false);
             setContentAreaFilled(false);

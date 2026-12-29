@@ -58,7 +58,8 @@ final class RoleAndKnobDeck extends JPanel {
     private final LatestOnly<Set<MrtRole>> roleSends;
 
     private final EnumMap<MrtKnob, Double> shownKnobs = new EnumMap<>(MrtKnob.class);
-    private Set<MrtRole> shownRoles = EnumSet.allOf(MrtRole.class);
+    private Set<MrtRole> shownRoles = Set.of();
+    private boolean rolesReported;
     private MrtState lastState;
     private boolean syncing;
 
@@ -85,6 +86,7 @@ final class RoleAndKnobDeck extends JPanel {
 
         for (MrtRole role : MrtRole.values()) {
             JToggleButton btn = new JToggleButton(role.label());
+            btn.setFocusable(false);
             btn.addActionListener(e -> {
                 if (!syncing) {
                     onRoleButtonsChanged(false);
@@ -93,6 +95,7 @@ final class RoleAndKnobDeck extends JPanel {
             roleButtons.put(role, btn);
             rolesBar.add(btn);
         }
+        autoRoleBtn.setFocusable(false);
         autoRoleBtn.setToolTipText("Let the model choose roles automatically");
         autoRoleBtn.addActionListener(e -> {
             if (!syncing) {
@@ -106,6 +109,7 @@ final class RoleAndKnobDeck extends JPanel {
         JPanel primaryGrid = buildKnobGrid(primary, compact ? 1 : 2);
 
         // ---- Collapsible Advanced & Calibration drawer ----
+        advancedToggle.setFocusable(false);
         advancedToggle.setHorizontalAlignment(SwingConstants.LEFT);
         advancedToggle.setBorderPainted(false);
         advancedToggle.setContentAreaFilled(false);
@@ -164,6 +168,7 @@ final class RoleAndKnobDeck extends JPanel {
 
             if (knob.isToggle()) {
                 JCheckBox box = new JCheckBox();
+                box.setFocusable(false);
                 box.setOpaque(false);
                 box.addActionListener(e -> {
                     if (!syncing) {
@@ -238,6 +243,7 @@ final class RoleAndKnobDeck extends JPanel {
             }
         }
         shownRoles = Collections.unmodifiableSet(chosen);
+        rolesReported = true;
         syncRoleUi();
         roleSends.offer(shownRoles);
     }
@@ -299,11 +305,13 @@ final class RoleAndKnobDeck extends JPanel {
         }
 
         if (!connected || state == null) {
+            rolesReported = false;
             tokensLabel.setText("MusicCoCa tokens: --");
             return;
         }
         if (!roleSends.busy()) {
             shownRoles = state.roles();
+            rolesReported = true;
             syncRoleUi();
         }
         if (!knobSends.busy()) {
@@ -325,8 +333,12 @@ final class RoleAndKnobDeck extends JPanel {
         }
     }
 
+    /**
+     * Returns the reported/selected role set, or {@code null} before Hello A2A
+     * has reported its initial roles (so preset switches do not pin stale defaults).
+     */
     Set<MrtRole> activeRoles() {
-        return shownRoles;
+        return rolesReported ? shownRoles : null;
     }
 
     private void adoptReportedKnobs() {
@@ -335,6 +347,10 @@ final class RoleAndKnobDeck extends JPanel {
         }
         for (MrtKnob knob : MrtKnob.values()) {
             if (!knob.reported()) {
+                continue;
+            }
+            JSlider slider = sliders.get(knob);
+            if (slider != null && slider.getValueIsAdjusting()) {
                 continue;
             }
             Double reported = lastState.knobs().get(knob);
@@ -370,13 +386,17 @@ final class RoleAndKnobDeck extends JPanel {
                     if (box != null && val != null) {
                         box.setSelected(val >= 0.5);
                     }
+                    updateSingleKnobReadout(knob, val);
                 } else {
                     JSlider slider = sliders.get(knob);
+                    if (slider != null && slider.getValueIsAdjusting()) {
+                        continue;
+                    }
                     if (slider != null && val != null) {
                         slider.setValue(knob.toStep(val));
                     }
+                    updateSingleKnobReadout(knob, val);
                 }
-                updateSingleKnobReadout(knob, val);
             }
         } finally {
             syncing = false;

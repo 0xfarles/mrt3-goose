@@ -280,6 +280,10 @@ public final class HttpMrtApi implements MrtApi {
                 }
             }
         }
+        Integer silenceCountdown = (node.has("silenceCountdown") && node.get("silenceCountdown").isNumber())
+                ? node.get("silenceCountdown").asInt()
+                : null;
+        boolean silenceCountdownStarted = node.path("silenceCountdownStarted").asBoolean(false);
         return new MrtState(
                 node.path("playing").asBoolean(false),
                 node.path("loading").asBoolean(false),
@@ -294,7 +298,9 @@ public final class HttpMrtApi implements MrtApi {
                 mulanTokens,
                 knobs,
                 telemetry,
-                node.path("error").asText(""));
+                node.path("error").asText(""),
+                silenceCountdown,
+                silenceCountdownStarted);
     }
 
     private static List<MrtPresetGroup> parsePresetGroups(JsonNode groupsNode) {

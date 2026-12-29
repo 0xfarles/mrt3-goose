@@ -7,6 +7,7 @@ import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import javax.swing.AbstractAction;
 import javax.swing.ActionMap;
@@ -16,6 +17,7 @@ import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.KeyStroke;
+import javax.swing.SwingUtilities;
 import javax.swing.text.JTextComponent;
 
 import com.mrt3.control.api.MrtApi;
@@ -35,6 +37,9 @@ import com.mrt3.control.preset.PresetStore;
  * <p>Drop directly into any Java host window ({@code javabot}, JamHunter
  * Portal) or run inside {@link MrtStandaloneApp}. Supports both {@link LayoutMode#FULL}
  * (wide studio console) and {@link LayoutMode#COMPACT} (vertical dock).
+ *
+ * <p><b>Lifecycle:</b> {@link #close()} unregisters this panel's listeners from
+ * {@code driver} and {@code glideEngine} without closing host-owned objects.
  */
 public final class MrtConsolePanel extends JPanel implements AutoCloseable {
 
@@ -56,9 +61,13 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     private final GlideControlPanel glidePanel;
     private final RoleAndKnobDeck knobDeck;
 
+    private final Consumer<MrtReply> driverListener = this::onDriverReply;
+    private final Consumer<GlideSnapshot> glideListener = this::onGlideSnapshot;
+
     private MrtReply lastReply = MrtReply.unreachable("starting");
     private GlideSnapshot lastGlide;
     private String actionMessage = "";
+    private boolean closed;
 
     public MrtConsolePanel(
             MrtDriver driver,
@@ -73,17 +82,19 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         this.glideEngine = glideEngine;
         this.bridgeNote = bridgeNote == null ? "" : bridgeNote;
         this.fallbackToDemoLadders = fallbackToDemoLadders;
+        boolean compact = mode == LayoutMode.COMPACT;
 
         setBackground(ThemeSupport.BG_APP);
         setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
-        this.knobDeck = new RoleAndKnobDeck(driver, this::setActionMessage, mode == LayoutMode.COMPACT);
+        this.knobDeck = new RoleAndKnobDeck(driver, this::setActionMessage, compact);
         this.transportBar = new TransportBar(
                 () -> runSimple("play", MrtApi::play),
                 () -> runSimple("stop", MrtApi::stop),
                 () -> runSimple("reset", MrtApi::resetModel),
-                name -> runSimple("select model", api -> api.selectModel(name)),
-                this::applyLiveDefaults);
+                this::onSelectModel,
+                this::applyLiveDefaults,
+                compact);
         this.ladderPanel = new LadderPanel(
                 this::onLadderSelected,
                 this::onRungClicked,
@@ -93,7 +104,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 this::reloadLadders);
         this.glidePanel = new GlideControlPanel(glideEngine);
 
-        JPanel heroDeck = new JPanel(mode == LayoutMode.COMPACT
+        JPanel heroDeck = new JPanel(compact
                 ? new GridLayout(2, 1, 0, 10)
                 : new GridLayout(1, 2, 10, 0));
         heroDeck.setOpaque(false);
@@ -120,19 +131,31 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         add(transportBar, BorderLayout.NORTH);
         add(scroll, BorderLayout.CENTER);
 
-        reloadLadders();
+        reloadLaddersOnEdt();
         installKeyboardShortcuts();
 
-        driver.addStateListener(this::onDriverReply);
-        glideEngine.addListener(this::onGlideSnapshot);
+        driver.addStateListener(driverListener);
+        glideEngine.addListener(glideListener);
         refreshAll();
     }
 
+    /**
+     * Returns the reported active role set, or {@code null} before Hello A2A
+     * has reported initial roles (safe to call from any thread).
+     */
     public Set<MrtRole> activeRoles() {
         return knobDeck.activeRoles();
     }
 
+    /** Reloads ladder manifests from disk (safe to invoke from any thread). */
     public void reloadLadders() {
+        runOnEdt(this::reloadLaddersOnEdt);
+    }
+
+    private void reloadLaddersOnEdt() {
+        if (closed) {
+            return;
+        }
         presetStore.reload();
         List<PresetLadder> ladders = presetStore.ladders();
         if (ladders.isEmpty() && fallbackToDemoLadders) {
@@ -150,6 +173,16 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         }
     }
 
+    private void onSelectModel(String name) {
+        driver.submit(api -> api.selectModel(name), reply -> runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            transportBar.onModelSwitchReply(reply.ok());
+            setActionMessage(reply.ok() ? "" : "Failed to select model: " + reply.describe());
+        }));
+    }
+
     private void onLadderSelected(PresetLadder ladder) {
         glideEngine.setLadder(ladder);
     }
@@ -160,7 +193,18 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
 
     private void onPresetSelected(String presetId) {
         Set<MrtRole> pinned = ladderPanel.isPinRolesSelected() ? knobDeck.activeRoles() : null;
-        runSimple("select preset", api -> api.selectPreset(presetId, pinned));
+        driver.submit(api -> api.selectPreset(presetId, pinned), reply -> runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            if (!reply.ok()) {
+                setActionMessage("Failed to select preset: " + reply.describe());
+            } else if (Boolean.FALSE.equals(reply.applied())) {
+                setActionMessage("Preset '" + presetId + "' was not applied by Hello A2A");
+            } else {
+                setActionMessage("");
+            }
+        }));
     }
 
     private void onSendTextPrompt(String text) {
@@ -172,24 +216,42 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     }
 
     private void runSimple(String label, java.util.function.Function<MrtApi, MrtReply> fn) {
-        driver.submit(fn, reply -> {
+        driver.submit(fn, reply -> runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
             setActionMessage(reply.ok() ? "" : "Failed to " + label + ": " + reply.describe());
-        });
+        }));
     }
 
     private void setActionMessage(String msg) {
-        this.actionMessage = msg == null ? "" : msg;
-        refreshAll();
+        runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            this.actionMessage = msg == null ? "" : msg;
+            refreshAll();
+        });
     }
 
     private void onDriverReply(MrtReply reply) {
-        this.lastReply = reply;
-        refreshAll();
+        runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            this.lastReply = reply;
+            refreshAll();
+        });
     }
 
     private void onGlideSnapshot(GlideSnapshot snap) {
-        this.lastGlide = snap;
-        refreshAll();
+        runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            this.lastGlide = snap;
+            refreshAll();
+        });
     }
 
     private void refreshAll() {
@@ -255,10 +317,23 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         });
     }
 
+    private static void runOnEdt(Runnable task) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
+    }
+
+    /**
+     * Detaches this panel from {@code driver} and {@code glideEngine} without
+     * closing host-owned instances.
+     */
     @Override
     public void close() {
-        glideEngine.close();
-        driver.close();
+        driver.removeStateListener(driverListener);
+        glideEngine.removeListener(glideListener);
+        runOnEdt(() -> closed = true);
     }
 
     // ---- Package-private accessors for tests ----

@@ -33,8 +33,8 @@ final class GlideControlPanel extends JPanel {
     private final GlideArcCanvas canvas = new GlideArcCanvas();
     private final JCheckBox useStonesCheck = new JCheckBox("Smooth stones", true);
     private final JComboBox<LfoShape> shapeCombo = new JComboBox<>(LfoShape.values());
-    private final JSpinner periodSpinner = new JSpinner(new SpinnerNumberModel(60, 10, 240, 5));
-    private final JSpinner dwellSpinner = new JSpinner(new SpinnerNumberModel(3.0, 1.0, 15.0, 0.5));
+    private final JSpinner periodSpinner = new JSpinner(new SpinnerNumberModel(120, 5, 600, 5));
+    private final JSpinner dwellSpinner = new JSpinner(new SpinnerNumberModel(5.0, 0.5, 60.0, 0.5));
     private final JSpinner minPctSpinner = new JSpinner(new SpinnerNumberModel(0, 0, 90, 10));
     private final JSpinner maxPctSpinner = new JSpinner(new SpinnerNumberModel(100, 10, 100, 10));
 
@@ -62,10 +62,12 @@ final class GlideControlPanel extends JPanel {
         title.setFont(ThemeSupport.sectionTitleFont(this));
         title.setForeground(ThemeSupport.TEXT_MUTED);
 
+        useStonesCheck.setFocusable(false);
         useStonesCheck.setOpaque(false);
         useStonesCheck.setForeground(ThemeSupport.TEXT_MUTED);
         useStonesCheck.setToolTipText("Traverse 12–15 interpolated MusicCoCa stepping stones when available instead of discrete rungs");
         useStonesCheck.addActionListener(e -> pushConfig());
+        shapeCombo.setFocusable(false);
 
         JPanel header = new JPanel(new BorderLayout());
         header.setOpaque(false);
@@ -106,6 +108,9 @@ final class GlideControlPanel extends JPanel {
         c.gridwidth = 3;
         params.add(dwellBounds, c);
 
+        for (JButton b : java.util.List.of(startStopBtn, holdBtn, prevBtn, nextBtn, homeBtn)) {
+            b.setFocusable(false);
+        }
         startStopBtn.addActionListener(e -> {
             if (engine.snapshot().running()) {
                 engine.stop();
