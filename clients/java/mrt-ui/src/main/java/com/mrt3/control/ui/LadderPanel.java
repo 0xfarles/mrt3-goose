@@ -436,6 +436,14 @@ final class LadderPanel extends JPanel {
         return activePromptLabel.getText();
     }
 
+    JTextField textPromptField() {
+        return textPromptField;
+    }
+
+    JButton sendPromptButton() {
+        return sendPromptBtn;
+    }
+
     private static String trim(String s, int max) {
         return s.length() <= max ? s : s.substring(0, max - 1) + "…";
     }

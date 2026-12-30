@@ -51,6 +51,7 @@ final class RoleAndKnobDeck extends JPanel {
     private final Consumer<MrtProfile> onProfileSelected;
     private final Consumer<Boolean> onGrooveLockToggled;
     private final BiConsumer<MrtKnob, Double> onManualKnobEdit;
+    private final Consumer<Set<MrtRole>> onManualRoleEdit;
 
     private final Map<MrtProfile, JButton> profileButtons = new LinkedHashMap<>();
     private final JToggleButton grooveLockBtn = new JToggleButton("Groove Lock");
@@ -81,6 +82,7 @@ final class RoleAndKnobDeck extends JPanel {
             Consumer<MrtProfile> onProfileSelected,
             Consumer<Boolean> onGrooveLockToggled,
             BiConsumer<MrtKnob, Double> onManualKnobEdit,
+            Consumer<Set<MrtRole>> onManualRoleEdit,
             boolean compact) {
         super(new BorderLayout(0, 8));
         this.driver = driver;
@@ -88,6 +90,7 @@ final class RoleAndKnobDeck extends JPanel {
         this.onProfileSelected = onProfileSelected;
         this.onGrooveLockToggled = onGrooveLockToggled;
         this.onManualKnobEdit = onManualKnobEdit;
+        this.onManualRoleEdit = onManualRoleEdit;
         this.knobSends = new LatestOnly<>(this::sendKnobs, RoleAndKnobDeck::mergeKnobMaps);
         this.roleSends = new LatestOnly<>(this::sendRoles);
 
@@ -310,6 +313,9 @@ final class RoleAndKnobDeck extends JPanel {
         shownRoles = Collections.unmodifiableSet(chosen);
         rolesReported = true;
         syncRoleUi();
+        if (onManualRoleEdit != null) {
+            onManualRoleEdit.accept(shownRoles);
+        }
         roleSends.offer(shownRoles);
     }
 

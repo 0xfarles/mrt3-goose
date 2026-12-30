@@ -726,4 +726,275 @@ class MrtConsolePanelTest {
             }
         }
     }
+
+    @Test
+    void captureSnapshotDuringPendingRestoreReturnsPendingRemoteState(@TempDir Path emptyPresets)
+            throws Exception {
+        // WP5.1 / Review 3 R3
+        FakeMrtApi api = new FakeMrtApi();
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, () -> 0.0, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, () -> 0.0, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                // Connect initially so lastConnectedState holds old values (model 0, groove preset, Temp 1.0, B+D+K)
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                // Go offline (simulating Hello A2A closed or mid-model-switch)
+                api.setConnected(false);
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                MrtConsoleSnapshot target = new MrtConsoleSnapshot(
+                        MrtConsoleSnapshot.CURRENT_SCHEMA_VERSION,
+                        "mrt3_base_a2a_b8",
+                        "pocket_gain",
+                        "pocket_gain_peak",
+                        "",
+                        true,
+                        GlideConfig.DEFAULT,
+                        MrtProfiles.TIGHT_POCKET.id(),
+                        MrtProfiles.TYPE2_SPACE.id(),
+                        KnobGlideConfig.DEFAULT,
+                        java.util.Map.of("temperature", 1.14, "top_k", 55.0),
+                        java.util.List.of(), // Auto roles
+                        true,
+                        false);
+
+                panel.restoreSnapshot(target, true);
+                flushEdt();
+
+                // Capture while restore is still pending -> MUST return pending target, NOT old lastConnectedState
+                MrtConsoleSnapshot captured = panel.captureSnapshot();
+                assertEquals("mrt3_base_a2a_b8", captured.modelName());
+                assertEquals("pocket_gain_peak", captured.presetId());
+                assertEquals(1.14, captured.knobs().get("temperature"), 1e-4);
+                assertEquals(55.0, captured.knobs().get("top_k"), 1e-4);
+                assertEquals(java.util.List.of(), captured.roles());
+            } finally {
+                panel.close();
+                flushEdt();
+            }
+        }
+    }
+
+    @Test
+    void restoreBatchReportsMissingPresetAndUsesRestoreOwner(@TempDir Path emptyPresets) throws Exception {
+        // WP5.3 & WP5.6
+        FakeMrtApi api = new FakeMrtApi();
+        api.setRejectUnknownPresets(true);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, () -> 0.0, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, () -> 0.0, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                MrtConsoleSnapshot snap = new MrtConsoleSnapshot(
+                        MrtConsoleSnapshot.CURRENT_SCHEMA_VERSION,
+                        api.status().state().model(),
+                        "pocket_gain",
+                        "deleted_missing_preset",
+                        "",
+                        true,
+                        GlideConfig.DEFAULT,
+                        MrtProfiles.TIGHT_POCKET.id(),
+                        MrtProfiles.TYPE2_SPACE.id(),
+                        KnobGlideConfig.DEFAULT,
+                        java.util.Map.of("temperature", 1.12),
+                        java.util.List.of("bass", "drums"),
+                        true,
+                        false);
+
+                panel.restoreSnapshot(snap, false);
+                flushEdt();
+                driver.awaitIdle();
+                flushEdt();
+
+                assertEquals("restore", api.status().promptOwner(),
+                        "Restore batch must take ownership with owner='restore' (WP5.6)");
+                String statusText = panel.transportBar().statusLabel().getText();
+                assertTrue(statusText.contains("deleted_missing_preset")
+                                || statusText.toLowerCase().contains("not applied")
+                                || statusText.toLowerCase().contains("failed"),
+                        "Missing preset during restore must be reported visibly, got: " + statusText);
+            } finally {
+                panel.close();
+                flushEdt();
+            }
+        }
+    }
+
+    @Test
+    void captureSnapshotWhileGrooveLockEngagedStoresPreLockValues(@TempDir Path emptyPresets)
+            throws Exception {
+        // WP5.4 / Review 2 silent failure 4
+        FakeMrtApi api = new FakeMrtApi();
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, () -> 0.0, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, () -> 0.0, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                knobGlide.setConfig(knobGlide.config().withSmoothTransitions(false));
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                // Apply Type-II Space (Temp 1.18, Top-K 70, Coh 0.92, k=2, Role 1.2, Auto roles)
+                SwingUtilities.invokeAndWait(() -> panel.knobDeck().profileButton(MrtProfiles.TYPE2_SPACE).doClick());
+                driver.awaitIdle();
+                flushEdt();
+
+                // Engage Groove Lock (live state becomes Temp 0.68, Top-K 10, Coh 1.0, k=6, Role 3.6, B+D+K)
+                SwingUtilities.invokeAndWait(() -> panel.knobDeck().grooveLockButton().doClick());
+                driver.awaitIdle();
+                flushEdt();
+                assertTrue(panel.isGrooveLockActive());
+                assertEquals(0.68, api.status().state().knobs().get(MrtKnob.TEMPERATURE), 1e-4);
+
+                // Snapshot captured during Groove Lock MUST store the pre-lock Type-II Space values!
+                MrtConsoleSnapshot snap = panel.captureSnapshot();
+                assertEquals(1.18, snap.knobs().get("temperature"), 1e-4);
+                assertEquals(70.0, snap.knobs().get("top_k"), 1e-4);
+                assertEquals(0.92, snap.knobs().get("coherence"), 1e-4);
+                assertEquals(2.0, snap.knobs().get("style_resolution"), 1e-4);
+                assertEquals(1.20, snap.knobs().get("role_strength"), 1e-4);
+                assertEquals(java.util.List.of(), snap.roles(),
+                        "Snapshot during Groove Lock must preserve pre-lock Auto roles");
+            } finally {
+                panel.close();
+                flushEdt();
+            }
+        }
+    }
+
+    @Test
+    void pendingRestoreExpiresAfter60sOfflineWithVisibleMessageAndClearsOnUserAndLadderActions(
+            @TempDir Path emptyPresets) throws Exception {
+        // WP5.2 / Review 3 R4
+        FakeMrtApi api = new FakeMrtApi();
+        var clockNanos = new java.util.concurrent.atomic.AtomicLong(1_000_000_000L);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, () -> 0.0, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, () -> 0.0, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true, clockNanos::get)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                // Seed initial connected state
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+                String originalPreset = api.status().state().promptId();
+
+                MrtConsoleSnapshot target = new MrtConsoleSnapshot(
+                        MrtConsoleSnapshot.CURRENT_SCHEMA_VERSION,
+                        api.status().state().model(),
+                        "pocket_gain",
+                        "pocket_gain_peak",
+                        "",
+                        true,
+                        GlideConfig.DEFAULT,
+                        MrtProfiles.TIGHT_POCKET.id(),
+                        MrtProfiles.TYPE2_SPACE.id(),
+                        KnobGlideConfig.DEFAULT,
+                        java.util.Map.of("temperature", 1.16),
+                        java.util.List.of(),
+                        true,
+                        false);
+
+                // 1. Go offline, queue restore, advance clock 60s -> expires with visible status message
+                api.setConnected(false);
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                panel.restoreSnapshot(target, false);
+                flushEdt();
+
+                clockNanos.addAndGet(60_000_000_000L);
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+                assertTrue(panel.transportBar().statusLabel().getText().toLowerCase().contains("expired"),
+                        "Expected visible 60s offline expiry message, got: "
+                                + panel.transportBar().statusLabel().getText());
+
+                // Reconnect after expiry -> stale restore MUST NOT apply!
+                api.setConnected(true);
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+                assertEquals(originalPreset, api.status().state().promptId());
+
+                // 2. Verify every user action & ladder rung push clears a pending restore
+                java.util.List<Runnable> clearActions = java.util.List.of(
+                        // User preset action
+                        () -> panel.ladderPanel().randomPresetButton().doClick(),
+                        // User text prompt action
+                        () -> {
+                            panel.ladderPanel().textPromptField().setText("funky clav");
+                            panel.ladderPanel().sendPromptButton().doClick();
+                        },
+                        // User knob action
+                        () -> {
+                            var s = panel.knobDeck().sliderFor(MrtKnob.TEMPERATURE);
+                            s.setValue(MrtKnob.TEMPERATURE.toStep(1.02));
+                        },
+                        // User role action
+                        () -> panel.knobDeck().roleButton(MrtRole.BASS).doClick(),
+                        // Ladder rung push (even directly on GlideEngine!)
+                        () -> glide.jumpToRung(0));
+
+                for (int i = 0; i < clearActions.size(); i++) {
+                    // Start connected so controls are enabled, simulate loading=true so restore stays pending
+                    api.setLoading(true);
+                    driver.submit(MrtApi::status);
+                    driver.awaitIdle();
+                    flushEdt();
+
+                    panel.restoreSnapshot(target, false);
+                    flushEdt();
+                    assertEquals("pocket_gain_peak", panel.captureSnapshot().presetId(),
+                            "Restore should be pending before clear action #" + i);
+
+                    Runnable act = clearActions.get(i);
+                    SwingUtilities.invokeAndWait(act);
+                    driver.awaitIdle();
+                    flushEdt();
+
+                    // Finish loading -> cleared restore must NOT overwrite current state with Temp 1.16!
+                    api.setLoading(false);
+                    driver.submit(MrtApi::status);
+                    driver.awaitIdle();
+                    flushEdt();
+                    assertFalse(
+                            Math.abs(api.status().state().knobs().get(MrtKnob.TEMPERATURE) - 1.16) < 1e-4,
+                            "Pending restore must be cleared by action #" + i);
+                }
+            } finally {
+                panel.close();
+                flushEdt();
+            }
+        }
+    }
 }

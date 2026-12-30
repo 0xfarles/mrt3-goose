@@ -40,6 +40,7 @@ import com.mrt3.control.model.MrtProfiles;
 import com.mrt3.control.model.MrtReply;
 import com.mrt3.control.model.MrtRole;
 import com.mrt3.control.model.MrtState;
+import com.mrt3.control.model.PendingRemoteRestore;
 import com.mrt3.control.preset.PresetLadder;
 import com.mrt3.control.preset.PresetStore;
 
@@ -87,28 +88,17 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             boolean heldKnobGlide) {
     }
 
-    private static final class PendingBridgeRestore {
-        final MrtConsoleSnapshot snapshot;
-        final boolean switchModel;
-        boolean modelSwitchDispatched;
-        long modelSwitchStartedNanos;
-
-        PendingBridgeRestore(MrtConsoleSnapshot snapshot, boolean switchModel) {
-            this.snapshot = snapshot;
-            this.switchModel = switchModel;
-        }
-    }
-
     private final List<Runnable> settingsChangeListeners = new CopyOnWriteArrayList<>();
+    private final PendingRemoteRestore pendingRestore;
 
     private volatile MrtReply lastReply = MrtReply.unreachable("starting");
     private volatile MrtState lastConnectedState;
     private volatile String pendingLadderId = "";
+    private volatile long restoreGlideDispatchSeq;
     private String lastPersistentStateKey = "";
     private GlideSnapshot lastGlide;
     private KnobGlideSnapshot lastKnobGlide;
-    private GrooveLockRestore grooveLockRestore;
-    private PendingBridgeRestore pendingRestore;
+    private volatile GrooveLockRestore grooveLockRestore;
     private int presetTransitionGen;
     private Double presetDipRestoreStyle;
     private volatile boolean presetStyleDipEnabled;
@@ -122,7 +112,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             LayoutMode mode,
             String bridgeNote,
             boolean fallbackToDemoLadders) {
-        this(driver, presetStore, glideEngine, null, mode, bridgeNote, fallbackToDemoLadders);
+        this(driver, presetStore, glideEngine, null, mode, bridgeNote, fallbackToDemoLadders, System::nanoTime);
     }
 
     /**
@@ -138,10 +128,26 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             LayoutMode mode,
             String bridgeNote,
             boolean fallbackToDemoLadders) {
+        this(driver, presetStore, glideEngine, knobGlideEngine, mode, bridgeNote,
+                fallbackToDemoLadders, System::nanoTime);
+    }
+
+    /** Package-private constructor accepting a deterministic nanosecond clock for unit tests. */
+    MrtConsolePanel(
+            MrtDriver driver,
+            PresetStore presetStore,
+            GlideEngine glideEngine,
+            KnobGlideEngine knobGlideEngine,
+            LayoutMode mode,
+            String bridgeNote,
+            boolean fallbackToDemoLadders,
+            java.util.function.LongSupplier restoreClockNanos) {
         super(new BorderLayout(0, 10));
         this.driver = driver;
         this.presetStore = presetStore;
         this.glideEngine = glideEngine;
+        this.pendingRestore = new PendingRemoteRestore(
+                restoreClockNanos == null ? System::nanoTime : restoreClockNanos);
         this.ownsKnobGlideEngine = (knobGlideEngine == null);
         this.knobGlideEngine = knobGlideEngine != null
                 ? knobGlideEngine
@@ -158,7 +164,8 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 this::setActionMessage,
                 this::applyProfile,
                 this::setGrooveLock,
-                this.knobGlideEngine::notifyManualKnobEdit,
+                this::onManualKnobEdit,
+                this::onManualRoleEdit,
                 compact);
         this.transportBar = new TransportBar(
                 () -> runSimple("play", MrtApi::play),
@@ -273,28 +280,60 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
      * disconnected.
      */
     public MrtConsoleSnapshot captureSnapshot() {
+        cancelPendingRestoreIfLadderDispatched();
+        MrtConsoleSnapshot pendingSnap = pendingRestore.pendingSnapshot();
         MrtState st = lastConnectedState;
-        String modelName = st == null ? "" : st.model();
+        GrooveLockRestore gl = this.grooveLockRestore;
+
+        String modelName;
         String presetId = "";
         String textPrompt = "";
-        if (st != null) {
-            if ("text".equalsIgnoreCase(st.promptKind())) {
-                textPrompt = st.prompt();
-            } else if (!st.promptId().isBlank() && !PresetStore.isGlideStone(st.promptId())) {
-                presetId = st.promptId();
+        Map<String, Double> savedKnobs;
+        List<String> savedRoles;
+
+        if (pendingSnap != null) {
+            modelName = !pendingSnap.modelName().isBlank()
+                    ? pendingSnap.modelName()
+                    : (st == null ? "" : st.model());
+            presetId = pendingSnap.presetId();
+            textPrompt = pendingSnap.textPrompt();
+            savedKnobs = !pendingSnap.knobs().isEmpty()
+                    ? pendingSnap.knobs()
+                    : (st == null ? Map.of() : MrtConsoleSnapshot.extractPersistableKnobs(st.knobs()));
+            savedRoles = pendingSnap.roles() != null
+                    ? pendingSnap.roles()
+                    : MrtConsoleSnapshot.encodeRoles(st != null ? st.roles() : knobDeck.activeRoles());
+        } else {
+            modelName = st == null ? "" : st.model();
+            if (st != null) {
+                if ("text".equalsIgnoreCase(st.promptKind())) {
+                    textPrompt = st.prompt();
+                } else if (!st.promptId().isBlank() && !PresetStore.isGlideStone(st.promptId())) {
+                    presetId = st.promptId();
+                }
             }
+            if (st == null) {
+                savedKnobs = Map.of();
+            } else if (gl != null && gl.knobs() != null && !gl.knobs().isEmpty()) {
+                EnumMap<MrtKnob, Double> preLock = new EnumMap<>(MrtKnob.class);
+                preLock.putAll(st.knobs());
+                preLock.putAll(gl.knobs());
+                savedKnobs = MrtConsoleSnapshot.extractPersistableKnobs(preLock);
+            } else {
+                savedKnobs = MrtConsoleSnapshot.extractPersistableKnobs(st.knobs());
+            }
+            Set<MrtRole> liveRoles = (gl != null && gl.roles() != null)
+                    ? gl.roles()
+                    : (st != null ? st.roles() : knobDeck.activeRoles());
+            savedRoles = MrtConsoleSnapshot.encodeRoles(liveRoles);
         }
+
         PresetLadder curLadder = glideEngine.ladder();
         String ladderId = curLadder != null ? curLadder.id() : pendingLadderId;
         var promptCfg = glideEngine.config();
         var knobCfg = knobGlideEngine.config();
         var fromProf = knobGlideEngine.fromProfile();
         var toProf = knobGlideEngine.toProfile();
-        Map<String, Double> savedKnobs = st == null
-                ? Map.of()
-                : MrtConsoleSnapshot.extractPersistableKnobs(st.knobs());
-        Set<MrtRole> liveRoles = st != null ? st.roles() : knobDeck.activeRoles();
-        List<String> savedRoles = MrtConsoleSnapshot.encodeRoles(liveRoles);
 
         return new MrtConsoleSnapshot(
                 MrtConsoleSnapshot.CURRENT_SCHEMA_VERSION,
@@ -359,62 +398,59 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             knobGlidePanel.setExpanded(snapshot.knobGlideExpanded());
             knobDeck.setAdvancedExpanded(snapshot.advancedKnobsExpanded());
 
-            // 4. Queue ordered Hello A2A state restore (runs now if connected, else on connect)
-            this.pendingRestore = new PendingBridgeRestore(snapshot, switchModel);
+            // 4. Queue ordered Hello A2A state restore (runs now if connected, else on connect up to 60s)
+            this.restoreGlideDispatchSeq = glideEngine.dispatchSeq();
+            this.pendingRestore.begin(snapshot, switchModel);
             advancePendingRestoreOnEdt(lastReply);
         });
     }
 
-    private void advancePendingRestoreOnEdt(MrtReply reply) {
-        PendingBridgeRestore pending = this.pendingRestore;
-        if (pending == null || closed || reply == null || !reply.reachable() || !reply.connected()) {
-            return;
+    private void cancelPendingRestoreIfLadderDispatched() {
+        if (pendingRestore.isPending() && glideEngine.dispatchSeq() != restoreGlideDispatchSeq) {
+            pendingRestore.cancel();
         }
-        MrtState st = reply.state();
-        if (st == null || st.loading()) {
-            return;
-        }
-
-        MrtConsoleSnapshot snap = pending.snapshot;
-        boolean needModelSwitch = pending.switchModel
-                && !snap.modelName().isBlank()
-                && !snap.modelName().equals(st.model())
-                && (st.localModels().isEmpty() || st.localModels().contains(snap.modelName()));
-
-        if (needModelSwitch && !pending.modelSwitchDispatched) {
-            pending.modelSwitchDispatched = true;
-            pending.modelSwitchStartedNanos = System.nanoTime();
-            driver.submit(api -> api.selectModel(snap.modelName()), modelReply -> runOnEdt(() -> {
-                if (closed || this.pendingRestore != pending) {
-                    return;
-                }
-                transportBar.onModelSwitchReply(modelReply.ok());
-                if (!modelReply.ok()) {
-                    setActionMessage("Restore model switch failed: " + modelReply.describe());
-                    applyRestoredRemoteStateOnEdt(pending);
-                } else {
-                    advancePendingRestoreOnEdt(modelReply);
-                }
-            }));
-            return;
-        }
-
-        if (pending.modelSwitchDispatched && needModelSwitch) {
-            // Wait up to 15s for Hello A2A to report the requested model active
-            if ((System.nanoTime() - pending.modelSwitchStartedNanos) < 15_000_000_000L) {
-                return;
-            }
-        }
-
-        applyRestoredRemoteStateOnEdt(pending);
     }
 
-    private void applyRestoredRemoteStateOnEdt(PendingBridgeRestore pending) {
-        if (this.pendingRestore != pending) {
+    private void advancePendingRestoreOnEdt(MrtReply reply) {
+        if (closed) {
             return;
         }
-        this.pendingRestore = null;
-        MrtConsoleSnapshot snap = pending.snapshot;
+        cancelPendingRestoreIfLadderDispatched();
+        PendingRemoteRestore.Action action = pendingRestore.advance(reply);
+        switch (action.kind()) {
+            case NONE -> { }
+            case EXPIRED -> setActionMessage(action.message());
+            case DISPATCH_MODEL_SWITCH -> {
+                long token = action.token();
+                String targetModel = action.snapshot().modelName();
+                driver.submit(api -> api.selectModel(targetModel), modelReply -> runOnEdt(() -> {
+                    if (closed || !pendingRestore.isCurrent(token)) {
+                        return;
+                    }
+                    transportBar.onModelSwitchReply(modelReply.ok());
+                    if (!modelReply.ok()) {
+                        setActionMessage("Restore model switch failed: " + modelReply.describe());
+                        PendingRemoteRestore.Action fallback = pendingRestore.onModelSwitchFailed(token);
+                        if (fallback.kind() == PendingRemoteRestore.ActionKind.APPLY_REMOTE_STATE) {
+                            applyRestoredRemoteStateOnEdt(fallback.snapshot());
+                        }
+                    } else {
+                        advancePendingRestoreOnEdt(modelReply);
+                    }
+                }));
+            }
+            case APPLY_REMOTE_STATE -> applyRestoredRemoteStateOnEdt(action.snapshot());
+        }
+    }
+
+    private static boolean isRestoreFailure(MrtReply r) {
+        return r != null && (!r.ok() || Boolean.FALSE.equals(r.applied()));
+    }
+
+    private void applyRestoredRemoteStateOnEdt(MrtConsoleSnapshot snap) {
+        if (snap == null) {
+            return;
+        }
         Map<MrtKnob, Double> targetKnobs = snap.resolveKnobs();
         Set<MrtRole> targetRoles = snap.resolveRoles();
         String targetPreset = snap.presetId();
@@ -425,28 +461,72 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         }
 
         driver.submit(api -> {
+            MrtReply firstFailure = null;
             MrtReply last = null;
             if (!targetPreset.isBlank() && !PresetStore.isGlideStone(targetPreset)) {
-                last = api.selectPreset(targetPreset, targetRoles);
+                MrtReply pr = api.selectPreset(targetPreset, targetRoles, false, "restore", null);
+                last = pr;
+                if (isRestoreFailure(pr)) {
+                    firstFailure = pr;
+                }
             } else if (!targetText.isBlank()) {
-                last = api.prompt(targetText);
+                MrtReply pr = api.prompt(targetText, "restore");
+                last = pr;
+                if (isRestoreFailure(pr)) {
+                    firstFailure = pr;
+                }
+            } else {
+                MrtReply cr = api.claim("restore");
+                last = cr;
+                if (isRestoreFailure(cr)) {
+                    firstFailure = cr;
+                }
             }
             if (!targetKnobs.isEmpty()) {
                 MrtReply kr = api.knobs(targetKnobs);
                 if (kr != null) {
                     last = kr;
+                    if (firstFailure == null && isRestoreFailure(kr)) {
+                        firstFailure = kr;
+                    }
                 }
             }
             if (targetRoles != null) {
                 MrtReply rr = api.roles(targetRoles);
                 if (rr != null) {
                     last = rr;
+                    if (firstFailure == null && isRestoreFailure(rr)) {
+                        firstFailure = rr;
+                    }
                 }
+            }
+            if (firstFailure != null) {
+                MrtState latestState = (last != null && last.state() != null)
+                        ? last.state()
+                        : firstFailure.state();
+                return new MrtReply(
+                        firstFailure.reachable(),
+                        firstFailure.httpStatus(),
+                        firstFailure.ok(),
+                        firstFailure.error(),
+                        last != null ? last.connected() : firstFailure.connected(),
+                        firstFailure.applied(),
+                        latestState,
+                        firstFailure.rawBody(),
+                        firstFailure.superseded(),
+                        last != null && last.promptEpoch() > 0 ? last.promptEpoch() : firstFailure.promptEpoch(),
+                        last != null && !last.promptOwner().isBlank() ? last.promptOwner() : firstFailure.promptOwner());
             }
             return last != null ? last : api.status();
         }, reply -> runOnEdt(() -> {
-            if (!closed && reply != null && !reply.ok()) {
+            if (closed || reply == null) {
+                return;
+            }
+            if (!reply.ok()) {
                 setActionMessage("Failed to restore saved A2A state: " + reply.describe());
+            } else if (Boolean.FALSE.equals(reply.applied())) {
+                String label = !targetPreset.isBlank() ? ("preset '" + targetPreset + "'") : "text prompt";
+                setActionMessage("Saved " + label + " was not applied by Hello A2A");
             }
         }));
     }
@@ -466,6 +546,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
      */
     public void applyProfile(MrtProfile profile) {
         if (profile != null) {
+            pendingRestore.cancel();
             cancelPresetDipState();
             clearGrooveLockState();
             knobGlideEngine.applyProfile(profile);
@@ -498,6 +579,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 return;
             }
             if (lock) {
+                pendingRestore.cancel();
                 cancelPresetDipState();
                 MrtState st = (lastReply != null && lastReply.reachable() && lastReply.connected())
                         ? lastReply.state()
@@ -612,7 +694,17 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         }
     }
 
+    private void onManualKnobEdit(MrtKnob knob, double value) {
+        pendingRestore.cancel();
+        knobGlideEngine.notifyManualKnobEdit(knob, value);
+    }
+
+    private void onManualRoleEdit(Set<MrtRole> roles) {
+        pendingRestore.cancel();
+    }
+
     private void onSelectModel(String name) {
+        pendingRestore.cancel();
         driver.submit(api -> api.selectModel(name), reply -> runOnEdt(() -> {
             if (closed) {
                 return;
@@ -637,6 +729,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     }
 
     private void onRungClicked(int rungIndex) {
+        pendingRestore.cancel();
         cancelPresetDipState();
         glideEngine.jumpToRung(rungIndex);
     }
@@ -666,15 +759,17 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
 
     /**
      * Prepares the console for an external prompt takeover (e.g. Practice Studio's
-     * Prompt Roulette Random action): stops {@link GlideEngine} and cancels any
-     * active preset Style Strength dip.
+     * Prompt Roulette Random action): stops {@link GlideEngine}, cancels any pending
+     * restore, and cancels any active preset Style Strength dip.
      */
     public void beginExternalPromptTakeover() {
+        pendingRestore.cancel();
         cancelPresetDipState();
         glideEngine.stop();
     }
 
     private void onPresetSelected(String presetId) {
+        pendingRestore.cancel();
         glideEngine.stop();
         boolean pinRoles = ladderPanel.isPinRolesSelected();
         boolean smooth = glideEngine.config().smoothTransitions();
@@ -758,10 +853,12 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     }
 
     private void onSendTextPrompt(String text) {
+        pendingRestore.cancel();
         runSimple("set prompt", api -> api.prompt(text, "text"));
     }
 
     private void applyLiveDefaults() {
+        pendingRestore.cancel();
         cancelPresetDipState();
         clearGrooveLockState();
         knobGlideEngine.transitionTo(MrtProfiles.LIVE_CALIBRATED, null, true, null);
@@ -800,6 +897,8 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                     fireSettingsChanged();
                 }
                 lastPersistentStateKey = nextKey;
+            } else {
+                advancePendingRestoreOnEdt(reply);
             }
             refreshAll();
         });
@@ -828,6 +927,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             if (closed) {
                 return;
             }
+            cancelPendingRestoreIfLadderDispatched();
             boolean cfgChanged = this.lastGlide != null && snap != null
                     && !this.lastGlide.config().equals(snap.config());
             this.lastGlide = snap;

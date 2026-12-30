@@ -240,17 +240,21 @@ final class TransportBar extends JPanel {
                 }
             }
 
+            String actionSuffix = (actionMessage != null && !actionMessage.isBlank())
+                    ? " • " + actionMessage
+                    : "";
             if (reply == null || !reply.reachable()) {
                 light.setState(StatusLight.State.DOWN);
-                statusLabel.setText(bridgeNote != null && !bridgeNote.isBlank()
+                String base = bridgeNote != null && !bridgeNote.isBlank()
                         ? bridgeNote
-                        : "Bridge offline (127.0.0.1:62422)");
+                        : "Bridge offline (127.0.0.1:62422)";
+                statusLabel.setText(base + actionSuffix);
             } else if (!connected) {
                 light.setState(StatusLight.State.WAITING);
-                statusLabel.setText("Bridge ready — open Hello A2A");
+                statusLabel.setText("Bridge ready — open Hello A2A" + actionSuffix);
             } else if (loading || modelSwitchPending) {
                 light.setState(StatusLight.State.LOADING);
-                statusLabel.setText("Loading model…");
+                statusLabel.setText("Loading model…" + actionSuffix);
             } else if (state != null && state.playing()
                     && state.silenceCountdown() != null && state.silenceCountdown() > 0) {
                 light.setState(StatusLight.State.LOADING);
@@ -258,8 +262,8 @@ final class TransportBar extends JPanel {
             } else {
                 light.setState(StatusLight.State.READY);
                 String playWord = (state != null && state.playing()) ? "Playing" : "Connected";
-                String note = (actionMessage != null && !actionMessage.isBlank())
-                        ? " • " + actionMessage
+                String note = !actionSuffix.isEmpty()
+                        ? actionSuffix
                         : (state != null && !state.error().isBlank() ? " • " + state.error() : "");
                 statusLabel.setText(playWord + note);
             }

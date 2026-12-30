@@ -520,4 +520,45 @@ class GlideEngineTest {
             assertEquals(callsAfterStart + 1, strictApi.recordedCalls().size());
         }
     }
+
+    @Test
+    void markActivePresetUpdatesStateWithoutDispatching() {
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(10.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(GlideConfig.DEFAULT.withPinRoles(false).withTransitionSec(6.0));
+
+            long seqBefore = engine.dispatchSeq();
+            // 1. Mark rung preset ("p_peak" -> rung 2 -> stepIndex 4, pos 1.0) without dispatching
+            engine.markActivePreset("p_peak");
+            driver.awaitIdle();
+            assertEquals("p_peak", engine.snapshot().activePresetId());
+            assertEquals(4, engine.snapshot().activeStepIndex());
+            assertEquals(1.0, engine.snapshot().normalizedPos(), 1e-6);
+            assertEquals(0, api.recordedCalls().size(), "markActivePreset must not dispatch to bridge");
+            assertEquals(seqBefore, engine.dispatchSeq(), "markActivePreset must not increment dispatchSeq");
+
+            // 2. Mark intermediate stone ("s2" -> stepIndex 2, pos 0.5) without dispatching
+            engine.markActivePreset("s2");
+            assertEquals("s2", engine.snapshot().activePresetId());
+            assertEquals(2, engine.snapshot().activeStepIndex());
+            assertEquals(0.5, engine.snapshot().normalizedPos(), 1e-6);
+            assertEquals(0, api.recordedCalls().size());
+
+            // 3. Mark non-ladder preset ("roulette_live") without dispatching
+            engine.markActivePreset("roulette_live");
+            assertEquals("roulette_live", engine.snapshot().activePresetId());
+            assertEquals(0, api.recordedCalls().size());
+
+            // 4. Re-mark "p_peak" (step 4), then jumpToRung(0) walks smoothly downward from step 4 -> s3!
+            engine.markActivePreset("p_peak");
+            engine.jumpToRung(0);
+            driver.awaitIdle();
+            assertTrue(engine.snapshot().transitioning());
+            assertEquals("s3", engine.snapshot().activePresetId());
+            assertEquals(seqBefore + 1, engine.dispatchSeq());
+        }
+    }
 }

@@ -84,6 +84,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     private String supersededByOwner = "";
     private String failedPresetId = "";
     private double lastFailedAtSec = Double.NEGATIVE_INFINITY;
+    private long dispatchSeq;
 
     private boolean manualOverrideActive;
     private double manualOverridePos;
@@ -631,6 +632,65 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         return snapshotLocked();
     }
 
+    /**
+     * Monotonic counter incremented on every actual bridge preset dispatch
+     * (never by {@link #markActivePreset(String)} or configuration changes).
+     */
+    public synchronized long dispatchSeq() {
+        return dispatchSeq;
+    }
+
+    /**
+     * Marks {@code presetId} as the engine's active preset (and aligns
+     * {@code activeStepIndex} / {@code normalizedPos} when it appears in the
+     * current ladder) WITHOUT dispatching anything to Hello A2A (Review 3,
+     * Q2.2 invariant 2).
+     */
+    public void markActivePreset(String presetId) {
+        GlideSnapshot snap;
+        synchronized (this) {
+            String cleanId = presetId == null ? "" : presetId.trim();
+            this.activePresetId = cleanId;
+            this.rungWalkActive = false;
+            this.transitionActive = false;
+            this.pendingEnergyTarget = Double.NaN;
+            this.failedPresetId = "";
+            if (!running) {
+                cancelTickLocked();
+            }
+            if (!cleanId.isBlank() && ladder != null) {
+                List<String> steps = stepsLocked();
+                int stepIdx = steps.indexOf(cleanId);
+                if (stepIdx >= 0) {
+                    this.activeStepIndex = stepIdx;
+                    this.normalizedPos = steps.size() <= 1
+                            ? 0.0
+                            : (double) stepIdx / (steps.size() - 1);
+                    this.walkPos = this.normalizedPos;
+                } else {
+                    var rungs = ladder.rungs();
+                    for (int r = 0; r < rungs.size(); r++) {
+                        if (cleanId.equals(rungs.get(r).presetId())) {
+                            int mapped = ladder.stepIndexForRung(r, config.useGlideStones());
+                            if (!steps.isEmpty()) {
+                                this.activeStepIndex = Math.max(0, Math.min(steps.size() - 1, mapped));
+                                this.normalizedPos = steps.size() == 1
+                                        ? rungs.get(r).energy()
+                                        : (double) this.activeStepIndex / (steps.size() - 1);
+                            } else {
+                                this.normalizedPos = rungs.get(r).energy();
+                            }
+                            this.walkPos = this.normalizedPos;
+                            break;
+                        }
+                    }
+                }
+            }
+            snap = snapshotLocked();
+        }
+        deliverSnapshot(snap);
+    }
+
     @Override
     public void close() {
         stop();
@@ -830,6 +890,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         if (driver == null || presetId == null || presetId.isBlank()) {
             return null;
         }
+        this.dispatchSeq++;
         return new PresetDispatch(presetId, config.pinRoles(), takeover, owner);
     }
 
