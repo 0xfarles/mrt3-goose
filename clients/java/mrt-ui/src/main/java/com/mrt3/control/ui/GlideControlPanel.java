@@ -37,6 +37,8 @@ final class GlideControlPanel extends JPanel {
     private final JSpinner dwellSpinner = new JSpinner(new SpinnerNumberModel(5.0, 0.5, 60.0, 0.5));
     private final JSpinner minPctSpinner = new JSpinner(new SpinnerNumberModel(0, 0, 90, 10));
     private final JSpinner maxPctSpinner = new JSpinner(new SpinnerNumberModel(100, 10, 100, 10));
+    private final JCheckBox smoothSwitchCheck = new JCheckBox("Smooth switch", true);
+    private final JSpinner transitionSecSpinner = new JSpinner(new SpinnerNumberModel(6.0, 1.0, 30.0, 1.0));
 
     private final JButton startStopBtn = new JButton("▶ Start Glide");
     private final JButton holdBtn = new JButton("⏸ Hold");
@@ -79,6 +81,17 @@ final class GlideControlPanel extends JPanel {
         dwellSpinner.addChangeListener(e -> pushConfig());
         minPctSpinner.addChangeListener(e -> pushConfig());
         maxPctSpinner.addChangeListener(e -> pushConfig());
+        smoothSwitchCheck.setFocusable(false);
+        smoothSwitchCheck.setOpaque(false);
+        smoothSwitchCheck.setForeground(ThemeSupport.TEXT_MUTED);
+        smoothSwitchCheck.setToolTipText(
+                "Glide smoothly across intermediate stepping stones on a timer when switching LFO shapes or bounds instead of jumping");
+        smoothSwitchCheck.addActionListener(e -> {
+            transitionSecSpinner.setEnabled(smoothSwitchCheck.isSelected());
+            pushConfig();
+        });
+        transitionSecSpinner.setToolTipText("Seconds to glide smoothly to the new LFO target");
+        transitionSecSpinner.addChangeListener(e -> pushConfig());
 
         JPanel params = new JPanel(new GridBagLayout());
         params.setOpaque(false);
@@ -108,8 +121,17 @@ final class GlideControlPanel extends JPanel {
         c.gridwidth = 3;
         params.add(dwellBounds, c);
 
+        c.gridx = 0; c.gridy = 2; c.gridwidth = 4; c.fill = GridBagConstraints.HORIZONTAL;
+        JPanel transitionRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        transitionRow.setOpaque(false);
+        transitionRow.add(smoothSwitchCheck);
+        transitionRow.add(mutedLabel("Glide (s)"));
+        transitionRow.add(transitionSecSpinner);
+        params.add(transitionRow, c);
+
         for (JButton b : java.util.List.of(startStopBtn, holdBtn, prevBtn, nextBtn, homeBtn)) {
             b.setFocusable(false);
+            b.setMargin(new Insets(3, 7, 3, 7));
         }
         startStopBtn.addActionListener(e -> {
             if (engine.snapshot().running()) {
@@ -126,7 +148,7 @@ final class GlideControlPanel extends JPanel {
         homeBtn.setToolTipText("Reset glide arc back to t = 0");
         homeBtn.addActionListener(e -> engine.resetHome());
 
-        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 3, 0));
         actions.setOpaque(false);
         actions.add(startStopBtn);
         actions.add(holdBtn);
@@ -167,8 +189,14 @@ final class GlideControlPanel extends JPanel {
                 .withPeriodSec(period)
                 .withMinDwellSec(dwell)
                 .withBounds(minP, maxP)
-                .withUseGlideStones(useStonesCheck.isSelected());
+                .withUseGlideStones(useStonesCheck.isSelected())
+                .withSmoothTransitions(smoothSwitchCheck.isSelected())
+                .withTransitionSec(((Number) transitionSecSpinner.getValue()).doubleValue());
         engine.setConfig(next);
+    }
+
+    void syncFromEngine() {
+        syncControlsFromConfig(engine.config());
     }
 
     private void syncControlsFromConfig(GlideConfig cfg) {
@@ -180,6 +208,9 @@ final class GlideControlPanel extends JPanel {
             minPctSpinner.setValue((int) Math.round(cfg.minPos() * 100.0));
             maxPctSpinner.setValue((int) Math.round(cfg.maxPos() * 100.0));
             useStonesCheck.setSelected(cfg.useGlideStones());
+            smoothSwitchCheck.setSelected(cfg.smoothTransitions());
+            transitionSecSpinner.setValue(cfg.transitionSec());
+            transitionSecSpinner.setEnabled(cfg.smoothTransitions());
         } finally {
             syncing = false;
         }
@@ -203,6 +234,8 @@ final class GlideControlPanel extends JPanel {
 
         if (snap == null || !hasSteps) {
             detailLabel.setText("No steps");
+        } else if (running && snap.transitioning()) {
+            detailLabel.setText(String.format(Locale.ROOT, "t=%.0fs • morphing", snap.elapsedSec()));
         } else if (running) {
             detailLabel.setText(String.format(Locale.ROOT, "t=%.0fs • dwell %.1fs",
                     snap.elapsedSec(), snap.secondsSinceLastSwitch()));
@@ -221,4 +254,6 @@ final class GlideControlPanel extends JPanel {
     JButton startStopButton() { return startStopBtn; }
     JButton holdButton() { return holdBtn; }
     JComboBox<LfoShape> shapeCombo() { return shapeCombo; }
+    JCheckBox smoothSwitchCheck() { return smoothSwitchCheck; }
+    JSpinner transitionSecSpinner() { return transitionSecSpinner; }
 }

@@ -5,6 +5,7 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -18,6 +19,7 @@ import com.mrt3.control.api.MrtApi;
 import com.mrt3.control.api.MrtDriver;
 import com.mrt3.control.bridge.MrtBridgeServer;
 import com.mrt3.control.glide.GlideEngine;
+import com.mrt3.control.model.MrtConsoleSnapshot;
 import com.mrt3.control.preset.PresetStore;
 
 /**
@@ -100,6 +102,12 @@ public final class MrtStandaloneApp {
                     driver, store, glide, mode, finalBridgeNote, fake);
             panelRef.set(console);
 
+            Path sessionFile = Paths.get(System.getProperty("user.home"), ".mrt3-console", "last_session.json");
+            if (!fake) {
+                MrtConsoleSnapshot.loadFromFile(sessionFile)
+                        .ifPresent(snap -> console.restoreSnapshot(snap, true));
+            }
+
             JFrame frame = new JFrame(fake
                     ? "MRT3 Live Console [SIMULATOR]"
                     : "MRT3 Live Console");
@@ -111,6 +119,13 @@ public final class MrtStandaloneApp {
             frame.addWindowListener(new WindowAdapter() {
                 @Override
                 public void windowClosed(WindowEvent e) {
+                    if (!fake) {
+                        try {
+                            console.captureSnapshot().saveToFile(sessionFile);
+                        } catch (IOException ex) {
+                            System.err.println("Failed to save MRT3 console session: " + ex.getMessage());
+                        }
+                    }
                     console.close();
                     glide.close();
                     driver.close();

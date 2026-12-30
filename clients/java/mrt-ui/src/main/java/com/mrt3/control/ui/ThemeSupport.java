@@ -28,6 +28,7 @@ public final class ThemeSupport {
 
     public static final Color ACCENT_BLUE = new Color(0x4E, 0xA1, 0xF3);
     public static final Color ACCENT_TEAL = new Color(0x2D, 0xD4, 0xBF);
+    public static final Color ACCENT_VIOLET = new Color(0xA7, 0x8B, 0xFA);
     public static final Color ACCENT_AMBER = new Color(0xF5, 0x9E, 0x0B);
     public static final Color ACCENT_CORAL = new Color(0xF4, 0x3F, 0x5E);
     public static final Color STATUS_GREEN = new Color(0x22, 0xC5, 0x5E);
@@ -58,6 +59,18 @@ public final class ThemeSupport {
             return lerp(ACCENT_TEAL, ACCENT_AMBER, (e - 0.35) / 0.37);
         }
         return lerp(ACCENT_AMBER, ACCENT_CORAL, (e - 0.72) / 0.28);
+    }
+
+    /** Maps normalized creativity-morph position {@code [0, 1]} to a cool-to-cosmic palette. */
+    public static Color creativityColor(double pos) {
+        double p = Math.max(0.0, Math.min(1.0, pos));
+        if (p < 0.45) {
+            return lerp(ACCENT_BLUE, ACCENT_VIOLET, p / 0.45);
+        }
+        if (p < 0.80) {
+            return lerp(ACCENT_VIOLET, ACCENT_AMBER, (p - 0.45) / 0.35);
+        }
+        return lerp(ACCENT_AMBER, ACCENT_CORAL, (p - 0.80) / 0.20);
     }
 
     public static Color lerp(Color a, Color b, double t) {

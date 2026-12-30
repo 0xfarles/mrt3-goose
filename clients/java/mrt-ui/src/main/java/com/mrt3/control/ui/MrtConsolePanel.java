@@ -1,12 +1,18 @@
 package com.mrt3.control.ui;
 
 import java.awt.BorderLayout;
+import java.awt.Dimension;
 import java.awt.GridLayout;
 import java.awt.KeyboardFocusManager;
+import java.awt.Rectangle;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 import javax.swing.AbstractAction;
@@ -17,6 +23,7 @@ import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.KeyStroke;
+import javax.swing.Scrollable;
 import javax.swing.SwingUtilities;
 import javax.swing.text.JTextComponent;
 
@@ -24,6 +31,11 @@ import com.mrt3.control.api.MrtApi;
 import com.mrt3.control.api.MrtDriver;
 import com.mrt3.control.glide.GlideEngine;
 import com.mrt3.control.glide.GlideSnapshot;
+import com.mrt3.control.glide.KnobGlideEngine;
+import com.mrt3.control.glide.KnobGlideSnapshot;
+import com.mrt3.control.model.MrtConsoleSnapshot;
+import com.mrt3.control.model.MrtKnob;
+import com.mrt3.control.model.MrtProfile;
 import com.mrt3.control.model.MrtProfiles;
 import com.mrt3.control.model.MrtReply;
 import com.mrt3.control.model.MrtRole;
@@ -53,19 +65,52 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     private final MrtDriver driver;
     private final PresetStore presetStore;
     private final GlideEngine glideEngine;
+    private final KnobGlideEngine knobGlideEngine;
+    private final boolean ownsKnobGlideEngine;
     private final boolean fallbackToDemoLadders;
     private final String bridgeNote;
 
     private final TransportBar transportBar;
     private final LadderPanel ladderPanel;
     private final GlideControlPanel glidePanel;
+    private final KnobGlidePanel knobGlidePanel;
     private final RoleAndKnobDeck knobDeck;
 
     private final Consumer<MrtReply> driverListener = this::onDriverReply;
     private final Consumer<GlideSnapshot> glideListener = this::onGlideSnapshot;
+    private final Consumer<KnobGlideSnapshot> knobGlideListener = this::onKnobGlideSnapshot;
 
-    private MrtReply lastReply = MrtReply.unreachable("starting");
+    private record GrooveLockRestore(
+            Map<MrtKnob, Double> knobs,
+            Set<MrtRole> roles,
+            boolean heldPromptGlide,
+            boolean heldKnobGlide) {
+    }
+
+    private static final class PendingBridgeRestore {
+        final MrtConsoleSnapshot snapshot;
+        final boolean switchModel;
+        boolean modelSwitchDispatched;
+        long modelSwitchStartedNanos;
+
+        PendingBridgeRestore(MrtConsoleSnapshot snapshot, boolean switchModel) {
+            this.snapshot = snapshot;
+            this.switchModel = switchModel;
+        }
+    }
+
+    private final List<Runnable> settingsChangeListeners = new CopyOnWriteArrayList<>();
+
+    private volatile MrtReply lastReply = MrtReply.unreachable("starting");
+    private volatile MrtState lastConnectedState;
+    private volatile String pendingLadderId = "";
+    private String lastPersistentStateKey = "";
     private GlideSnapshot lastGlide;
+    private KnobGlideSnapshot lastKnobGlide;
+    private GrooveLockRestore grooveLockRestore;
+    private PendingBridgeRestore pendingRestore;
+    private int presetTransitionGen;
+    private Double presetDipRestoreStyle;
     private String actionMessage = "";
     private boolean closed;
 
@@ -76,10 +121,30 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             LayoutMode mode,
             String bridgeNote,
             boolean fallbackToDemoLadders) {
+        this(driver, presetStore, glideEngine, null, mode, bridgeNote, fallbackToDemoLadders);
+    }
+
+    /**
+     * Full constructor accepting an optional host-owned {@link KnobGlideEngine}.
+     * When {@code knobGlideEngine} is {@code null}, this panel creates and owns
+     * an internal instance that is closed automatically in {@link #close()}.
+     */
+    public MrtConsolePanel(
+            MrtDriver driver,
+            PresetStore presetStore,
+            GlideEngine glideEngine,
+            KnobGlideEngine knobGlideEngine,
+            LayoutMode mode,
+            String bridgeNote,
+            boolean fallbackToDemoLadders) {
         super(new BorderLayout(0, 10));
         this.driver = driver;
         this.presetStore = presetStore;
         this.glideEngine = glideEngine;
+        this.ownsKnobGlideEngine = (knobGlideEngine == null);
+        this.knobGlideEngine = knobGlideEngine != null
+                ? knobGlideEngine
+                : new KnobGlideEngine(driver, SwingUtilities::invokeLater);
         this.bridgeNote = bridgeNote == null ? "" : bridgeNote;
         this.fallbackToDemoLadders = fallbackToDemoLadders;
         boolean compact = mode == LayoutMode.COMPACT;
@@ -87,7 +152,13 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         setBackground(ThemeSupport.BG_APP);
         setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
-        this.knobDeck = new RoleAndKnobDeck(driver, this::setActionMessage, compact);
+        this.knobDeck = new RoleAndKnobDeck(
+                driver,
+                this::setActionMessage,
+                this::applyProfile,
+                this::setGrooveLock,
+                this.knobGlideEngine::notifyManualKnobEdit,
+                compact);
         this.transportBar = new TransportBar(
                 () -> runSimple("play", MrtApi::play),
                 () -> runSimple("stop", MrtApi::stop),
@@ -103,21 +174,42 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 this::onSendTextPrompt,
                 this::reloadLadders);
         this.glidePanel = new GlideControlPanel(glideEngine);
-
-        JPanel heroDeck = new JPanel(compact
-                ? new GridLayout(2, 1, 0, 10)
-                : new GridLayout(1, 2, 10, 0));
-        heroDeck.setOpaque(false);
-        heroDeck.add(ladderPanel);
-        heroDeck.add(glidePanel);
+        this.knobGlidePanel = new KnobGlidePanel(this.knobGlideEngine, this::fireSettingsChanged);
 
         JPanel body = new JPanel(new BorderLayout(0, 10));
         body.setOpaque(false);
-        body.add(heroDeck, BorderLayout.NORTH);
-        body.add(knobDeck, BorderLayout.CENTER);
 
-        JPanel scrollContent = new JPanel(new BorderLayout());
+        if (compact) {
+            JPanel upper = new JPanel(new BorderLayout(0, 10));
+            upper.setOpaque(false);
+            upper.add(ladderPanel, BorderLayout.NORTH);
+            upper.add(glidePanel, BorderLayout.CENTER);
+
+            JPanel lower = new JPanel(new BorderLayout(0, 10));
+            lower.setOpaque(false);
+            lower.add(knobGlidePanel, BorderLayout.NORTH);
+            lower.add(knobDeck, BorderLayout.CENTER);
+
+            body.add(upper, BorderLayout.NORTH);
+            body.add(lower, BorderLayout.CENTER);
+        } else {
+            JPanel heroDeck = new JPanel(new GridLayout(1, 2, 10, 0));
+            heroDeck.setOpaque(false);
+            heroDeck.add(ladderPanel);
+            heroDeck.add(glidePanel);
+
+            JPanel lower = new JPanel(new BorderLayout(0, 10));
+            lower.setOpaque(false);
+            lower.add(knobGlidePanel, BorderLayout.NORTH);
+            lower.add(knobDeck, BorderLayout.CENTER);
+
+            body.add(heroDeck, BorderLayout.NORTH);
+            body.add(lower, BorderLayout.CENTER);
+        }
+
+        JPanel scrollContent = new ViewportWidthPanel();
         scrollContent.setOpaque(false);
+        scrollContent.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 4));
         scrollContent.add(body, BorderLayout.NORTH);
 
         JScrollPane scroll = new JScrollPane(scrollContent,
@@ -136,7 +228,349 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
 
         driver.addStateListener(driverListener);
         glideEngine.addListener(glideListener);
+        this.knobGlideEngine.addListener(knobGlideListener);
         refreshAll();
+    }
+
+    /**
+     * Registers a listener notified on the EDT when console configuration or
+     * live settings change (useful for host auto-save debouncing).
+     */
+    public void addSettingsChangeListener(Runnable listener) {
+        if (listener != null) {
+            settingsChangeListeners.add(listener);
+        }
+    }
+
+    public void removeSettingsChangeListener(Runnable listener) {
+        settingsChangeListeners.remove(listener);
+    }
+
+    private void fireSettingsChanged() {
+        if (closed || settingsChangeListeners.isEmpty()) {
+            return;
+        }
+        runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            for (Runnable r : settingsChangeListeners) {
+                try {
+                    r.run();
+                } catch (RuntimeException ignored) {
+                    // isolate host listener failures
+                }
+            }
+        });
+    }
+
+    /**
+     * Captures an immutable, JSON-serializable snapshot of the complete console
+     * configuration and last known live Hello A2A state (strictly excluding
+     * hardware {@link MrtKnob#IO_OFFSET_FRAMES}). Safe to call from any thread,
+     * including shutdown hooks or background timers, even after Hello A2A has
+     * disconnected.
+     */
+    public MrtConsoleSnapshot captureSnapshot() {
+        MrtState st = lastConnectedState;
+        String modelName = st == null ? "" : st.model();
+        String presetId = "";
+        String textPrompt = "";
+        if (st != null) {
+            if ("text".equalsIgnoreCase(st.promptKind())) {
+                textPrompt = st.prompt();
+            } else if (!st.promptId().isBlank() && !PresetStore.isGlideStone(st.promptId())) {
+                presetId = st.promptId();
+            }
+        }
+        PresetLadder curLadder = glideEngine.ladder();
+        String ladderId = curLadder != null ? curLadder.id() : pendingLadderId;
+        var promptCfg = glideEngine.config();
+        var knobCfg = knobGlideEngine.config();
+        var fromProf = knobGlideEngine.fromProfile();
+        var toProf = knobGlideEngine.toProfile();
+        Map<String, Double> savedKnobs = st == null
+                ? Map.of()
+                : MrtConsoleSnapshot.extractPersistableKnobs(st.knobs());
+        Set<MrtRole> liveRoles = st != null ? st.roles() : knobDeck.activeRoles();
+        List<String> savedRoles = MrtConsoleSnapshot.encodeRoles(liveRoles);
+
+        return new MrtConsoleSnapshot(
+                MrtConsoleSnapshot.CURRENT_SCHEMA_VERSION,
+                modelName,
+                ladderId,
+                presetId,
+                textPrompt,
+                promptCfg.pinRoles(),
+                promptCfg,
+                fromProf == null ? MrtProfiles.TIGHT_POCKET.id() : fromProf.id(),
+                toProf == null ? MrtProfiles.TYPE2_SPACE.id() : toProf.id(),
+                knobCfg,
+                savedKnobs,
+                savedRoles,
+                knobGlidePanel.isExpanded(),
+                knobDeck.isAdvancedExpanded());
+    }
+
+    /**
+     * Restores a previously captured {@link MrtConsoleSnapshot}. Local UI &amp;
+     * LFO configurations restore immediately; remote Hello A2A state (optional
+     * model switch, preset/prompt, knobs excluding {@code I/O Offset}, and
+     * roles) applies in deterministic order as soon as Hello A2A reports
+     * {@code connected && !loading}. Never auto-starts transport or LFOs.
+     */
+    public void restoreSnapshot(MrtConsoleSnapshot snapshot, boolean switchModel) {
+        if (snapshot == null) {
+            return;
+        }
+        runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            cancelPresetDipState();
+            clearGrooveLockState();
+            glideEngine.stop();
+            knobGlideEngine.stop();
+
+            // 1. Restore Prompt Glide config & Pin Roles
+            var promptCfg = snapshot.promptGlide().withPinRoles(snapshot.pinRoles());
+            glideEngine.setConfig(promptCfg);
+            ladderPanel.setPinRolesSelected(snapshot.pinRoles());
+            glidePanel.syncFromEngine();
+
+            // 2. Restore Creativity / Knob Glide endpoints & config
+            MrtProfile fromProf = MrtProfiles.byId(snapshot.knobGlideFromId());
+            MrtProfile toProf = MrtProfiles.byId(snapshot.knobGlideToId());
+            if (fromProf != null && toProf != null) {
+                knobGlideEngine.setEndpoints(fromProf, toProf);
+            }
+            knobGlideEngine.setConfig(snapshot.knobGlide());
+            knobGlidePanel.syncFromEngine();
+
+            // 3. Restore selected ladder & drawer expansion states
+            this.pendingLadderId = snapshot.ladderId();
+            if (!snapshot.ladderId().isBlank()) {
+                PresetLadder matched = ladderPanel.selectLadderById(snapshot.ladderId());
+                if (matched != null) {
+                    glideEngine.setLadder(matched);
+                }
+            }
+            knobGlidePanel.setExpanded(snapshot.knobGlideExpanded());
+            knobDeck.setAdvancedExpanded(snapshot.advancedKnobsExpanded());
+
+            // 4. Queue ordered Hello A2A state restore (runs now if connected, else on connect)
+            this.pendingRestore = new PendingBridgeRestore(snapshot, switchModel);
+            advancePendingRestoreOnEdt(lastReply);
+        });
+    }
+
+    private void advancePendingRestoreOnEdt(MrtReply reply) {
+        PendingBridgeRestore pending = this.pendingRestore;
+        if (pending == null || closed || reply == null || !reply.reachable() || !reply.connected()) {
+            return;
+        }
+        MrtState st = reply.state();
+        if (st == null || st.loading()) {
+            return;
+        }
+
+        MrtConsoleSnapshot snap = pending.snapshot;
+        boolean needModelSwitch = pending.switchModel
+                && !snap.modelName().isBlank()
+                && !snap.modelName().equals(st.model())
+                && (st.localModels().isEmpty() || st.localModels().contains(snap.modelName()));
+
+        if (needModelSwitch && !pending.modelSwitchDispatched) {
+            pending.modelSwitchDispatched = true;
+            pending.modelSwitchStartedNanos = System.nanoTime();
+            driver.submit(api -> api.selectModel(snap.modelName()), modelReply -> runOnEdt(() -> {
+                if (closed || this.pendingRestore != pending) {
+                    return;
+                }
+                transportBar.onModelSwitchReply(modelReply.ok());
+                if (!modelReply.ok()) {
+                    setActionMessage("Restore model switch failed: " + modelReply.describe());
+                    applyRestoredRemoteStateOnEdt(pending);
+                } else {
+                    advancePendingRestoreOnEdt(modelReply);
+                }
+            }));
+            return;
+        }
+
+        if (pending.modelSwitchDispatched && needModelSwitch) {
+            // Wait up to 15s for Hello A2A to report the requested model active
+            if ((System.nanoTime() - pending.modelSwitchStartedNanos) < 15_000_000_000L) {
+                return;
+            }
+        }
+
+        applyRestoredRemoteStateOnEdt(pending);
+    }
+
+    private void applyRestoredRemoteStateOnEdt(PendingBridgeRestore pending) {
+        if (this.pendingRestore != pending) {
+            return;
+        }
+        this.pendingRestore = null;
+        MrtConsoleSnapshot snap = pending.snapshot;
+        Map<MrtKnob, Double> targetKnobs = snap.resolveKnobs();
+        Set<MrtRole> targetRoles = snap.resolveRoles();
+        String targetPreset = snap.presetId();
+        String targetText = snap.textPrompt();
+
+        if (targetKnobs.isEmpty() && targetRoles == null && targetPreset.isBlank() && targetText.isBlank()) {
+            return;
+        }
+
+        driver.submit(api -> {
+            MrtReply last = null;
+            if (!targetPreset.isBlank() && !PresetStore.isGlideStone(targetPreset)) {
+                last = api.selectPreset(targetPreset, targetRoles);
+            } else if (!targetText.isBlank()) {
+                last = api.prompt(targetText);
+            }
+            if (!targetKnobs.isEmpty()) {
+                MrtReply kr = api.knobs(targetKnobs);
+                if (kr != null) {
+                    last = kr;
+                }
+            }
+            if (targetRoles != null) {
+                MrtReply rr = api.roles(targetRoles);
+                if (rr != null) {
+                    last = rr;
+                }
+            }
+            return last != null ? last : api.status();
+        }, reply -> runOnEdt(() -> {
+            if (!closed && reply != null && !reply.ok()) {
+                setActionMessage("Failed to restore saved A2A state: " + reply.describe());
+            }
+        }));
+    }
+
+    /**
+     * Returns the Creativity / Knob Glide engine so host apps (e.g.
+     * {@code practice-studio}) can bind Beat-1 sections, MIDI triggers, or
+     * expression pedals ({@code TriggerEvent.energy(0..1)}) directly.
+     */
+    public KnobGlideEngine knobGlideEngine() {
+        return knobGlideEngine;
+    }
+
+    /**
+     * Stops any active Knob Glide and applies a named realtime {@link MrtProfile}
+     * (knobs + optional roles) cleanly. Safe to call from any thread.
+     */
+    public void applyProfile(MrtProfile profile) {
+        if (profile != null) {
+            cancelPresetDipState();
+            clearGrooveLockState();
+            knobGlideEngine.applyProfile(profile);
+        }
+    }
+
+    /** Returns {@code true} while Groove Lock is engaged. */
+    public boolean isGrooveLockActive() {
+        return grooveLockRestore != null;
+    }
+
+    /** Toggles Groove Lock on or off (safe from any thread). */
+    public void toggleGrooveLock() {
+        runOnEdt(() -> setGrooveLock(!isGrooveLockActive()));
+    }
+
+    /**
+     * Engages or releases sticky Groove Lock: holds active LFOs and applies
+     * {@link MrtProfiles#GROOVE_LOCK_KNOBS} (pinning {@code B+D+K} if currently
+     * in {@code Auto}), restoring the exact prior knobs, roles, and LFO hold
+     * states when toggled back off.
+     */
+    public void setGrooveLock(boolean lock) {
+        runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            if (lock == (grooveLockRestore != null)) {
+                knobDeck.setGrooveLockSelected(lock);
+                return;
+            }
+            if (lock) {
+                cancelPresetDipState();
+                MrtState st = (lastReply != null && lastReply.reachable() && lastReply.connected())
+                        ? lastReply.state()
+                        : null;
+                EnumMap<MrtKnob, Double> savedKnobs = new EnumMap<>(MrtKnob.class);
+                for (MrtKnob k : MrtProfiles.GROOVE_LOCK_KNOBS.keySet()) {
+                    Double cur = st != null ? st.knobs().get(k) : null;
+                    if (cur != null && Double.isFinite(cur)) {
+                        savedKnobs.put(k, cur);
+                    } else {
+                        Double def = MrtProfiles.LIVE_CALIBRATED.get(k);
+                        if (def != null) {
+                            savedKnobs.put(k, def);
+                        }
+                    }
+                }
+                Set<MrtRole> currentRoles = st != null ? st.roles() : knobDeck.activeRoles();
+                Set<MrtRole> savedRoles = currentRoles == null ? null : Set.copyOf(currentRoles);
+                Set<MrtRole> lockedRoles = (currentRoles == null || currentRoles.isEmpty())
+                        ? EnumSet.allOf(MrtRole.class)
+                        : null;
+
+                boolean heldPrompt = glideEngine.snapshot().running() && !glideEngine.snapshot().holding();
+                boolean heldKnob = knobGlideEngine.snapshot().running() && !knobGlideEngine.snapshot().holding();
+                if (heldPrompt) {
+                    glideEngine.setHolding(true);
+                }
+                if (heldKnob) {
+                    knobGlideEngine.setHolding(true);
+                }
+                grooveLockRestore = new GrooveLockRestore(savedKnobs, savedRoles, heldPrompt, heldKnob);
+                knobDeck.setGrooveLockSelected(true);
+                knobGlideEngine.transitionTo(MrtProfiles.GROOVE_LOCK_KNOBS, lockedRoles, false, null);
+            } else {
+                GrooveLockRestore restore = grooveLockRestore;
+                grooveLockRestore = null;
+                knobDeck.setGrooveLockSelected(false);
+                if (restore != null) {
+                    Runnable resumeLfas = () -> runOnEdt(() -> {
+                        if (!closed && grooveLockRestore == null) {
+                            if (restore.heldPromptGlide()) {
+                                glideEngine.setHolding(false);
+                            }
+                            if (restore.heldKnobGlide()) {
+                                knobGlideEngine.setHolding(false);
+                            }
+                        }
+                    });
+                    knobGlideEngine.transitionTo(restore.knobs(), restore.roles(), false, resumeLfas);
+                }
+            }
+        });
+    }
+
+    private void clearGrooveLockState() {
+        runOnEdt(() -> {
+            if (grooveLockRestore != null) {
+                grooveLockRestore = null;
+                knobDeck.setGrooveLockSelected(false);
+            }
+        });
+    }
+
+    /**
+     * Overrides the {@code ✦ Random} button and {@code R} hotkey with a host
+     * action (e.g. {@code practice-studio}'s Prompt Roulette filtered-table
+     * randomizer). Pass {@code null} to restore built-in saved-preset randomizing.
+     */
+    public void setRandomPromptAction(Runnable action, String tooltip) {
+        runOnEdt(() -> {
+            if (!closed) {
+                ladderPanel.setCustomRandomAction(action, tooltip);
+            }
+        });
     }
 
     /**
@@ -164,9 +598,13 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         ladderPanel.setLadders(ladders);
         if (!ladders.isEmpty()) {
             PresetLadder current = glideEngine.ladder();
-            PresetLadder chosen = current != null
-                    ? ladders.stream().filter(l -> l.id().equals(current.id())).findFirst().orElse(ladders.get(0))
+            String desiredId = (pendingLadderId != null && !pendingLadderId.isBlank())
+                    ? pendingLadderId
+                    : (current != null ? current.id() : "");
+            PresetLadder chosen = !desiredId.isBlank()
+                    ? ladders.stream().filter(l -> l.id().equals(desiredId)).findFirst().orElse(ladders.get(0))
                     : ladders.get(0);
+            ladderPanel.selectLadderById(chosen.id());
             glideEngine.setLadder(chosen);
         } else {
             glideEngine.setLadder(null);
@@ -183,16 +621,91 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         }));
     }
 
+    private void cancelPresetDipState() {
+        runOnEdt(() -> {
+            presetTransitionGen++;
+            presetDipRestoreStyle = null;
+        });
+    }
+
     private void onLadderSelected(PresetLadder ladder) {
+        cancelPresetDipState();
+        this.pendingLadderId = ladder == null ? "" : ladder.id();
         glideEngine.setLadder(ladder);
+        fireSettingsChanged();
     }
 
     private void onRungClicked(int rungIndex) {
+        cancelPresetDipState();
         glideEngine.jumpToRung(rungIndex);
     }
 
+    /**
+     * Triggers the {@code ✦ Random} action (host override if installed, else
+     * picks a random non-glide saved preset and dispatches it live to Hello A2A).
+     */
+    public String selectRandomPreset() {
+        return ladderPanel.triggerRandomPrompt();
+    }
+
+    private static final double PRESET_DIP_STYLE_FLOOR = 0.35;
+
     private void onPresetSelected(String presetId) {
+        glideEngine.stop();
         Set<MrtRole> pinned = ladderPanel.isPinRolesSelected() ? knobDeck.activeRoles() : null;
+        boolean smooth = glideEngine.config().smoothTransitions();
+        MrtState st = (lastReply != null && lastReply.reachable() && lastReply.connected())
+                ? lastReply.state()
+                : null;
+        double liveStyle = presetDipRestoreStyle != null
+                ? presetDipRestoreStyle
+                : (st != null && st.knobs().containsKey(MrtKnob.STYLE_STRENGTH)
+                        ? st.knobs().get(MrtKnob.STYLE_STRENGTH)
+                        : MrtProfiles.LIVE_CALIBRATED.get(MrtKnob.STYLE_STRENGTH));
+
+        if (!smooth || st == null || liveStyle <= PRESET_DIP_STYLE_FLOOR + 0.10) {
+            presetTransitionGen++;
+            presetDipRestoreStyle = null;
+            dispatchPresetNow(presetId, pinned, null);
+            return;
+        }
+
+        int myGen = ++presetTransitionGen;
+        presetDipRestoreStyle = liveStyle;
+        double totalSec = glideEngine.config().transitionSec();
+        double dipSec = Math.max(0.5, totalSec * 0.35);
+        double bloomSec = Math.max(0.5, totalSec * 0.65);
+
+        knobGlideEngine.transitionTo(
+                Map.of(MrtKnob.STYLE_STRENGTH, PRESET_DIP_STYLE_FLOOR),
+                null,
+                false,
+                true,
+                dipSec,
+                () -> runOnEdt(() -> {
+                    if (closed || presetTransitionGen != myGen) {
+                        return;
+                    }
+                    dispatchPresetNow(presetId, pinned, () -> runOnEdt(() -> {
+                        if (closed || presetTransitionGen != myGen) {
+                            return;
+                        }
+                        Double restore = presetDipRestoreStyle;
+                        presetDipRestoreStyle = null;
+                        if (restore != null) {
+                            knobGlideEngine.transitionTo(
+                                    Map.of(MrtKnob.STYLE_STRENGTH, restore),
+                                    null,
+                                    false,
+                                    true,
+                                    bloomSec,
+                                    null);
+                        }
+                    }));
+                }));
+    }
+
+    private void dispatchPresetNow(String presetId, Set<MrtRole> pinned, Runnable afterApplied) {
         driver.submit(api -> api.selectPreset(presetId, pinned), reply -> runOnEdt(() -> {
             if (closed) {
                 return;
@@ -204,6 +717,9 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             } else {
                 setActionMessage("");
             }
+            if (afterApplied != null) {
+                afterApplied.run();
+            }
         }));
     }
 
@@ -212,7 +728,9 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     }
 
     private void applyLiveDefaults() {
-        runSimple("apply live defaults", api -> api.knobs(MrtProfiles.LIVE_CALIBRATED));
+        cancelPresetDipState();
+        clearGrooveLockState();
+        knobGlideEngine.transitionTo(MrtProfiles.LIVE_CALIBRATED, null, true, null);
     }
 
     private void runSimple(String label, java.util.function.Function<MrtApi, MrtReply> fn) {
@@ -240,8 +758,35 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 return;
             }
             this.lastReply = reply;
+            if (reply != null && reply.reachable() && reply.connected() && reply.state() != null) {
+                this.lastConnectedState = reply.state();
+                advancePendingRestoreOnEdt(reply);
+                String nextKey = persistentStateKey(reply.state());
+                if (!lastPersistentStateKey.isEmpty() && !lastPersistentStateKey.equals(nextKey)) {
+                    fireSettingsChanged();
+                }
+                lastPersistentStateKey = nextKey;
+            }
             refreshAll();
         });
+    }
+
+    private static String persistentStateKey(MrtState st) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(st.model()).append('|')
+                .append(st.promptKind()).append('|')
+                .append(st.promptId()).append('|')
+                .append(st.prompt()).append('|')
+                .append(st.roles()).append('|');
+        for (MrtKnob k : MrtKnob.values()) {
+            if (MrtConsoleSnapshot.isPersistableKnob(k)) {
+                Double v = st.knobs().get(k);
+                if (v != null && Double.isFinite(v)) {
+                    sb.append(k.param()).append('=').append(k.toStep(v)).append(';');
+                }
+            }
+        }
+        return sb.toString();
     }
 
     private void onGlideSnapshot(GlideSnapshot snap) {
@@ -249,8 +794,30 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
             if (closed) {
                 return;
             }
+            boolean cfgChanged = this.lastGlide != null && snap != null
+                    && !this.lastGlide.config().equals(snap.config());
             this.lastGlide = snap;
             refreshAll();
+            if (cfgChanged) {
+                fireSettingsChanged();
+            }
+        });
+    }
+
+    private void onKnobGlideSnapshot(KnobGlideSnapshot snap) {
+        runOnEdt(() -> {
+            if (closed) {
+                return;
+            }
+            boolean cfgChanged = this.lastKnobGlide != null && snap != null
+                    && (!this.lastKnobGlide.config().equals(snap.config())
+                            || !java.util.Objects.equals(this.lastKnobGlide.fromProfile(), snap.fromProfile())
+                            || !java.util.Objects.equals(this.lastKnobGlide.toProfile(), snap.toProfile()));
+            this.lastKnobGlide = snap;
+            refreshAll();
+            if (cfgChanged) {
+                fireSettingsChanged();
+            }
         });
     }
 
@@ -267,6 +834,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 lastGlide == null ? 0 : lastGlide.activeStepIndex(),
                 lastGlide == null ? 0 : lastGlide.totalSteps());
         glidePanel.update(lastGlide, glideEngine.ladder(), connected);
+        knobGlidePanel.update(lastKnobGlide, connected);
     }
 
     private void installKeyboardShortcuts() {
@@ -299,6 +867,10 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         });
         bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_B, 0), "mrt.blindReveal",
                 transportBar::toggleBlindReveal);
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_R, 0), "mrt.randomPreset",
+                this::selectRandomPreset);
+        bindKey(im, am, KeyStroke.getKeyStroke(KeyEvent.VK_L, 0), "mrt.grooveLock",
+                this::toggleGrooveLock);
     }
 
     private static void bindKey(InputMap im, ActionMap am, KeyStroke ks, String name, Runnable action) {
@@ -333,12 +905,51 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     public void close() {
         driver.removeStateListener(driverListener);
         glideEngine.removeListener(glideListener);
+        knobGlideEngine.removeListener(knobGlideListener);
+        if (ownsKnobGlideEngine) {
+            knobGlideEngine.close();
+        }
         runOnEdt(() -> closed = true);
+    }
+
+    /** Tracks JScrollPane viewport width cleanly so compact cards never clip under the vertical scrollbar. */
+    private static final class ViewportWidthPanel extends JPanel implements Scrollable {
+        private static final long serialVersionUID = 1L;
+
+        ViewportWidthPanel() {
+            super(new BorderLayout());
+        }
+
+        @Override
+        public Dimension getPreferredScrollableViewportSize() {
+            return getPreferredSize();
+        }
+
+        @Override
+        public int getScrollableUnitIncrement(Rectangle visibleRect, int orientation, int direction) {
+            return 16;
+        }
+
+        @Override
+        public int getScrollableBlockIncrement(Rectangle visibleRect, int orientation, int direction) {
+            return Math.max(48, visibleRect.height - 32);
+        }
+
+        @Override
+        public boolean getScrollableTracksViewportWidth() {
+            return true;
+        }
+
+        @Override
+        public boolean getScrollableTracksViewportHeight() {
+            return false;
+        }
     }
 
     // ---- Package-private accessors for tests ----
     TransportBar transportBar() { return transportBar; }
     LadderPanel ladderPanel() { return ladderPanel; }
     GlideControlPanel glideControlPanel() { return glidePanel; }
+    KnobGlidePanel knobGlidePanel() { return knobGlidePanel; }
     RoleAndKnobDeck knobDeck() { return knobDeck; }
 }

@@ -45,7 +45,8 @@ class GlideEngineTest {
                         clock::get,
                         Runnable::run)) {
             engine.setLadder(threeRungLadder());
-            engine.setConfig(new GlideConfig(LfoShape.RAMP_UP, 20.0, 4.0, 0.0, 1.0, true, true, 1L));
+            engine.setConfig(new GlideConfig(LfoShape.RAMP_UP, 20.0, 4.0, 0.0, 1.0, true, true, 1L)
+                    .withSmoothTransitions(false));
             engine.start();
             driver.awaitIdle();
             assertEquals("s0", engine.snapshot().activePresetId());
@@ -121,7 +122,8 @@ class GlideEngineTest {
         try (MrtDriver driver = new MrtDriver(api, Runnable::run);
                 GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
             engine.setLadder(threeRungLadder());
-            engine.setConfig(new GlideConfig(LfoShape.SINE, 60.0, 2.0, 0.0, 1.0, true, false, 1L));
+            engine.setConfig(new GlideConfig(LfoShape.SINE, 60.0, 2.0, 0.0, 1.0, true, false, 1L)
+                    .withSmoothTransitions(false));
             engine.start();
             driver.awaitIdle();
 
@@ -183,7 +185,8 @@ class GlideEngineTest {
         try (MrtDriver driver = new MrtDriver(api, Runnable::run);
                 GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
             engine.setLadder(threeRungLadder());
-            engine.setConfig(new GlideConfig(LfoShape.TYPE2_WANDER, 120.0, 5.0, 0.0, 1.0, true, false, 42L));
+            engine.setConfig(new GlideConfig(LfoShape.TYPE2_WANDER, 120.0, 5.0, 0.0, 1.0, true, false, 42L)
+                    .withSmoothTransitions(false));
             engine.start();
             driver.awaitIdle();
 
@@ -232,6 +235,101 @@ class GlideEngineTest {
                 double v = shape.evaluate(t, 45.0);
                 assertTrue(v >= 0.0 && v <= 1.0, shape + " out of [0,1]: " + v);
             }
+        }
+    }
+
+    @Test
+    void smoothTransitionsDefaultOnAndGlideAcrossIntermediateStonesOnShapeChange() {
+        assertTrue(GlideConfig.DEFAULT.smoothTransitions());
+        assertEquals(6.0, GlideConfig.DEFAULT.transitionSec(), 1e-9);
+
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(0.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(GlideConfig.DEFAULT
+                    .withShape(LfoShape.RAMP_UP)
+                    .withPeriodSec(20.0)
+                    .withMinDwellSec(0.5)
+                    .withPinRoles(false)
+                    .withTransitionSec(8.0));
+            engine.start();
+            driver.awaitIdle();
+
+            // Climb to peak s4 (pos=1.0, phase=1.0)
+            clock.set(20.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals("s4", engine.snapshot().activePresetId());
+            assertEquals(1.0, engine.snapshot().normalizedPos(), 1e-6);
+
+            // Switch to SINE (at phase=1.0 SINE is 0.0 -> s0): smooth transition walks through middle instead of jumping!
+            engine.setConfig(engine.config().withShape(LfoShape.SINE));
+            assertTrue(engine.snapshot().transitioning());
+
+            clock.set(22.0); // 25% of 8s glide
+            engine.tick();
+            driver.awaitIdle();
+            assertTrue(engine.snapshot().normalizedPos() > 0.65,
+                    "Expected smooth gentle start, got pos=" + engine.snapshot().normalizedPos());
+
+            clock.set(24.0); // 50% of 8s glide -> passes through midpoint (~0.5, s2)
+            engine.tick();
+            driver.awaitIdle();
+            assertTrue(engine.snapshot().normalizedPos() > 0.30 && engine.snapshot().normalizedPos() < 0.75,
+                    "Expected midpoint stone during transition, got pos=" + engine.snapshot().normalizedPos());
+            assertNotEquals("s0", engine.snapshot().activePresetId());
+
+            clock.set(28.5); // past 8s -> lands on curve cleanly
+            engine.tick();
+            driver.awaitIdle();
+            assertFalse(engine.snapshot().transitioning());
+
+            // Disabling smoothTransitions turns off transitioning immediately on shape changes
+            engine.setConfig(engine.config().withSmoothTransitions(false).withShape(LfoShape.RAMP_UP));
+            assertFalse(engine.snapshot().transitioning());
+        }
+    }
+
+    @Test
+    void jumpToRungWalksSlerpSteppingStonesSmoothlyWhenEnabled() {
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(50.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(GlideConfig.DEFAULT.withPinRoles(false).withTransitionSec(6.0));
+
+            // First jump (from blank activePresetId) lands on Quiet immediately
+            engine.jumpToRung(0);
+            driver.awaitIdle();
+            assertEquals("p_quiet", engine.snapshot().activePresetId());
+            assertFalse(engine.snapshot().transitioning());
+
+            // Clicking Peak (index 2 -> step 4) from Quiet (step 0) walks intermediate SLERP stones s1 -> s2 -> s3 -> p_peak
+            engine.jumpToRung(2);
+            driver.awaitIdle();
+            assertTrue(engine.snapshot().transitioning());
+            assertEquals("s1", engine.snapshot().activePresetId());
+
+            clock.set(53.0); // midpoint -> s2
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals("s2", engine.snapshot().activePresetId());
+            assertTrue(engine.snapshot().transitioning());
+
+            clock.set(54.5); // 75% -> s3
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals("s3", engine.snapshot().activePresetId());
+
+            clock.set(56.0); // complete -> lands cleanly on p_peak
+            engine.tick();
+            driver.awaitIdle();
+            assertFalse(engine.snapshot().transitioning());
+            assertEquals("p_peak", engine.snapshot().activePresetId());
+            assertEquals(4, engine.snapshot().activeStepIndex());
         }
     }
 }

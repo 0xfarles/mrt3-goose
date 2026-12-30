@@ -146,12 +146,16 @@ public final class GlideArcCanvas extends JComponent {
             }
 
             // Top status badge
-            String modeBadge = snapshot == null || !snapshot.running()
-                    ? "IDLE"
-                    : (snapshot.holding() ? "HOLDING" : "GLIDING");
-            Color badgeColor = snapshot == null || !snapshot.running()
-                    ? ThemeSupport.TEXT_MUTED
-                    : (snapshot.holding() ? ThemeSupport.ACCENT_AMBER : ThemeSupport.STATUS_GREEN);
+            String modeBadge = snapshot != null && snapshot.transitioning()
+                    ? "MORPHING"
+                    : (snapshot == null || !snapshot.running()
+                            ? "IDLE"
+                            : (snapshot.holding() ? "HOLDING" : "GLIDING"));
+            Color badgeColor = snapshot != null && snapshot.transitioning()
+                    ? ThemeSupport.ACCENT_TEAL
+                    : (snapshot == null || !snapshot.running()
+                            ? ThemeSupport.TEXT_MUTED
+                            : (snapshot.holding() ? ThemeSupport.ACCENT_AMBER : ThemeSupport.STATUS_GREEN));
             String stepInfo = snapshot == null || snapshot.totalSteps() == 0
                     ? "No steps loaded"
                     : String.format("Step %d/%d • %s",

@@ -82,6 +82,19 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     private double manualHoldUntilSec;
     private double manualEaseEndSec;
 
+    private boolean transitionActive;
+    private double transitionStartPos;
+    private double transitionStartSec;
+    private double transitionEndSec;
+
+    private boolean rungWalkActive;
+    private int rungWalkStartStep;
+    private int rungWalkTargetStep;
+    private String rungWalkTargetPresetId = "";
+    private double rungWalkStartSec;
+    private double rungWalkEndSec;
+    private boolean rungWalkEngageManualOnFinish;
+
     private double pendingEnergyTarget = Double.NaN;
     private ScheduledFuture<?> energyFlushTask;
 
@@ -147,6 +160,11 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 this.activeStepIndex = 0;
                 this.activePresetId = "";
                 this.manualOverrideActive = false;
+                this.transitionActive = false;
+                this.rungWalkActive = false;
+                if (!running) {
+                    cancelTickLocked();
+                }
                 this.pendingEnergyTarget = Double.NaN;
             } else {
                 this.activeStepIndex = Math.min(this.activeStepIndex, steps.size() - 1);
@@ -169,6 +187,9 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         synchronized (this) {
             boolean shapeChanged = nextConfig.shape() != this.config.shape()
                     || nextConfig.randomSeed() != this.config.randomSeed();
+            boolean boundsChanged = Math.abs(nextConfig.minPos() - this.config.minPos()) > 1e-6
+                    || Math.abs(nextConfig.maxPos() - this.config.maxPos()) > 1e-6;
+            double prevPos = this.normalizedPos;
             this.config = nextConfig;
             if (shapeChanged) {
                 this.walkRng = new Random(nextConfig.randomSeed());
@@ -176,6 +197,17 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 if (nextConfig.shape().isOneShotRamp()) {
                     this.previewCycle = 0;
                 }
+            }
+            if (!nextConfig.smoothTransitions()) {
+                this.transitionActive = false;
+                if (this.rungWalkActive) {
+                    this.rungWalkActive = false;
+                    if (!running) {
+                        cancelTickLocked();
+                    }
+                }
+            } else if (running && (shapeChanged || boundsChanged) && !manualOverrideActive) {
+                engageTransitionLocked(clockSeconds.getAsDouble(), prevPos, nextConfig.transitionSec());
             }
             recomputePreviewLocked();
             snap = snapshotLocked();
@@ -195,6 +227,8 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 return;
             }
             double now = clockSeconds.getAsDouble();
+            double prevPos = this.normalizedPos;
+            boolean hadActivePreset = !this.activePresetId.isBlank();
             if (config.shape().isOneShotRamp()) {
                 // Always restart Build/Release one-shot ramps cleanly from t = 0
                 this.elapsedSec = 0.0;
@@ -204,12 +238,20 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 recomputePreviewLocked();
             }
             this.manualOverrideActive = false;
+            this.rungWalkActive = false;
             this.pendingEnergyTarget = Double.NaN;
             this.running = true;
             this.holding = false;
             this.lastTickSec = now;
             ensureTickScheduledLocked();
-            dispatch = evaluateAndDispatchLocked(now, true);
+            double targetPos0 = evaluateRawLfoPosLocked();
+            if (config.smoothTransitions() && hadActivePreset && Math.abs(targetPos0 - prevPos) > 0.05) {
+                engageTransitionLocked(now, prevPos, config.transitionSec());
+                dispatch = evaluateAndDispatchLocked(now, false);
+            } else {
+                this.transitionActive = false;
+                dispatch = evaluateAndDispatchLocked(now, true);
+            }
             snap = snapshotLocked();
         }
         dispatchOutsideLock(dispatch);
@@ -222,6 +264,8 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             this.running = false;
             this.holding = false;
             this.manualOverrideActive = false;
+            this.transitionActive = false;
+            this.rungWalkActive = false;
             this.lastTickSec = Double.NaN;
             cancelTickLocked();
             snap = snapshotLocked();
@@ -259,18 +303,27 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         PresetDispatch dispatch;
         GlideSnapshot snap;
         synchronized (this) {
+            double prevPos = this.normalizedPos;
             this.elapsedSec = 0.0;
             this.phase = 0.0;
             this.previewCycle = 0;
             this.walkRng = new Random(config.randomSeed());
             this.walkPos = 0.5;
             this.manualOverrideActive = false;
+            this.rungWalkActive = false;
             this.pendingEnergyTarget = Double.NaN;
-            this.lastSwitchSec = Double.NEGATIVE_INFINITY;
             double now = clockSeconds.getAsDouble();
             this.lastTickSec = now;
             recomputePreviewLocked();
-            dispatch = evaluateAndDispatchLocked(now, running);
+            double homePos = evaluateRawLfoPosLocked();
+            if (running && config.smoothTransitions() && Math.abs(homePos - prevPos) > 0.05) {
+                engageTransitionLocked(now, prevPos, config.transitionSec());
+                dispatch = evaluateAndDispatchLocked(now, false);
+            } else {
+                this.transitionActive = false;
+                this.lastSwitchSec = Double.NEGATIVE_INFINITY;
+                dispatch = evaluateAndDispatchLocked(now, running);
+            }
             snap = snapshotLocked();
         }
         dispatchOutsideLock(dispatch);
@@ -293,6 +346,11 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             double now = clockSeconds.getAsDouble();
             this.lastSwitchSec = now;
             this.pendingEnergyTarget = Double.NaN;
+            this.transitionActive = false;
+            this.rungWalkActive = false;
+            if (!running) {
+                cancelTickLocked();
+            }
             if (running) {
                 engageManualOverrideLocked(now, this.normalizedPos);
             }
@@ -304,8 +362,11 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     }
 
     /**
-     * Jumps directly to a discrete rung index (0-based) on the current ladder.
-     * Invalid out-of-range indices are ignored.
+     * Moves to a discrete rung index (0-based) on the current ladder. When
+     * {@link GlideConfig#smoothTransitions()} and {@link GlideConfig#useGlideStones()}
+     * are enabled and the ladder has intermediate SLERP stepping stones between the
+     * current position and the target rung, walks smoothly across those stepping
+     * stones over {@link GlideConfig#transitionSec()}; otherwise jumps immediately.
      */
     public void jumpToRung(int rungIndex) {
         PresetDispatch dispatch;
@@ -317,22 +378,56 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             var rung = ladder.rungs().get(rungIndex);
             List<String> steps = stepsLocked();
             int mappedStep = ladder.stepIndexForRung(rungIndex, config.useGlideStones());
-            if (!steps.isEmpty()) {
-                this.activeStepIndex = Math.max(0, Math.min(steps.size() - 1, mappedStep));
-                this.normalizedPos = steps.size() == 1
-                        ? rung.energy()
-                        : (double) this.activeStepIndex / (steps.size() - 1);
-            } else {
-                this.normalizedPos = rung.energy();
-            }
-            this.walkPos = this.normalizedPos;
+            int targetStep = steps.isEmpty() ? 0 : Math.max(0, Math.min(steps.size() - 1, mappedStep));
             double now = clockSeconds.getAsDouble();
-            this.lastSwitchSec = now;
             this.pendingEnergyTarget = Double.NaN;
-            if (running) {
-                engageManualOverrideLocked(now, this.normalizedPos);
+            this.transitionActive = false;
+
+            boolean canWalkStones = config.smoothTransitions()
+                    && config.useGlideStones()
+                    && steps.size() >= 3
+                    && !activePresetId.isBlank()
+                    && Math.abs(targetStep - activeStepIndex) >= 2;
+
+            if (canWalkStones) {
+                int firstDir = Integer.compare(targetStep, activeStepIndex);
+                int firstStep = activeStepIndex + firstDir;
+                this.rungWalkActive = true;
+                this.rungWalkStartStep = activeStepIndex;
+                this.rungWalkTargetStep = targetStep;
+                this.rungWalkTargetPresetId = rung.presetId();
+                this.rungWalkStartSec = now;
+                this.rungWalkEndSec = now + config.transitionSec();
+                this.rungWalkEngageManualOnFinish = running;
+                this.activeStepIndex = firstStep;
+                this.normalizedPos = (double) firstStep / (steps.size() - 1);
+                this.walkPos = this.normalizedPos;
+                this.lastSwitchSec = now;
+                if (running) {
+                    engageManualOverrideLocked(now, this.normalizedPos);
+                }
+                ensureTickScheduledLocked();
+                dispatch = markDispatchLocked(steps.get(firstStep));
+            } else {
+                this.rungWalkActive = false;
+                if (!running) {
+                    cancelTickLocked();
+                }
+                if (!steps.isEmpty()) {
+                    this.activeStepIndex = targetStep;
+                    this.normalizedPos = steps.size() == 1
+                            ? rung.energy()
+                            : (double) this.activeStepIndex / (steps.size() - 1);
+                } else {
+                    this.normalizedPos = rung.energy();
+                }
+                this.walkPos = this.normalizedPos;
+                this.lastSwitchSec = now;
+                if (running) {
+                    engageManualOverrideLocked(now, this.normalizedPos);
+                }
+                dispatch = markDispatchLocked(rung.presetId());
             }
-            dispatch = markDispatchLocked(rung.presetId());
             snap = snapshotLocked();
         }
         dispatchOutsideLock(dispatch);
@@ -372,13 +467,23 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 dispatch = applyEnergyLocked(target, now);
                 snap = snapshotLocked();
             }
+            if (rungWalkActive) {
+                PresetDispatch walkDispatch = tickRungWalkLocked(now);
+                if (walkDispatch != null) {
+                    dispatch = walkDispatch;
+                }
+                if (!rungWalkActive && !running) {
+                    cancelTickLocked();
+                }
+                snap = snapshotLocked();
+            }
             if (running) {
                 if (Double.isNaN(lastTickSec)) {
                     lastTickSec = now;
                 }
                 double dt = Math.max(0.0, now - lastTickSec);
                 lastTickSec = now;
-                if (!holding) {
+                if (!holding && !rungWalkActive) {
                     elapsedSec += dt;
                     double p = Math.max(1.0, config.periodSec());
                     phase += dt / p;
@@ -456,6 +561,8 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             double clamped = Math.max(0.0, Math.min(1.0, energy));
             double now = clockSeconds.getAsDouble();
             this.normalizedPos = clamped;
+            this.transitionActive = false;
+            this.rungWalkActive = false;
             if (running) {
                 engageManualOverrideLocked(now, clamped);
             }
@@ -509,9 +616,84 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
 
     private void engageManualOverrideLocked(double nowSec, double targetPos) {
         this.manualOverrideActive = true;
+        this.transitionActive = false;
         this.manualOverridePos = Math.max(0.0, Math.min(1.0, targetPos));
         this.manualHoldUntilSec = nowSec + MANUAL_HOLD_SEC;
         this.manualEaseEndSec = this.manualHoldUntilSec + MANUAL_EASE_SEC;
+    }
+
+    private void engageTransitionLocked(double nowSec, double fromPos, double durationSec) {
+        this.transitionActive = true;
+        this.transitionStartPos = Math.max(0.0, Math.min(1.0, fromPos));
+        this.transitionStartSec = nowSec;
+        this.transitionEndSec = nowSec + Math.max(0.5, durationSec);
+    }
+
+    private double evaluateRawLfoPosLocked() {
+        double raw = config.shape() == LfoShape.RANDOM_WALK
+                ? walkPos
+                : config.shape().evaluatePhase(phase);
+        return Math.max(0.0, Math.min(1.0, config.minPos() + raw * (config.maxPos() - config.minPos())));
+    }
+
+    private PresetDispatch tickRungWalkLocked(double nowSec) {
+        List<String> steps = stepsLocked();
+        if (!rungWalkActive || steps.isEmpty()) {
+            this.rungWalkActive = false;
+            return null;
+        }
+        int lastIdx = steps.size() - 1;
+        int clampedTarget = Math.max(0, Math.min(lastIdx, rungWalkTargetStep));
+        boolean finished = nowSec >= rungWalkEndSec;
+        double u = finished
+                ? 1.0
+                : Math.max(0.0, Math.min(1.0,
+                        (nowSec - rungWalkStartSec) / Math.max(0.1, rungWalkEndSec - rungWalkStartSec)));
+        double blend = finished ? 1.0 : (0.5 - 0.5 * Math.cos(Math.PI * u));
+        double exactStep = rungWalkStartStep + (clampedTarget - rungWalkStartStep) * blend;
+        int nextStep = finished ? clampedTarget : Math.max(0, Math.min(lastIdx, (int) Math.round(exactStep)));
+
+        // Never move backward relative to walk direction
+        int dir = Integer.compare(clampedTarget, rungWalkStartStep);
+        if (dir > 0) {
+            nextStep = Math.max(activeStepIndex, nextStep);
+        } else if (dir < 0) {
+            nextStep = Math.min(activeStepIndex, nextStep);
+        }
+
+        this.normalizedPos = lastIdx == 0 ? 0.0 : (double) nextStep / lastIdx;
+        this.walkPos = this.normalizedPos;
+
+        if (finished) {
+            this.rungWalkActive = false;
+            this.activeStepIndex = clampedTarget;
+            this.normalizedPos = lastIdx == 0 ? 0.0 : (double) clampedTarget / lastIdx;
+            this.walkPos = this.normalizedPos;
+            this.lastSwitchSec = nowSec;
+            if (rungWalkEngageManualOnFinish && running) {
+                engageManualOverrideLocked(nowSec, this.normalizedPos);
+            }
+            String finalId = (rungWalkTargetPresetId != null && !rungWalkTargetPresetId.isBlank())
+                    ? rungWalkTargetPresetId
+                    : steps.get(clampedTarget);
+            if (!finalId.equals(activePresetId)) {
+                return markDispatchLocked(finalId);
+            }
+            return null;
+        }
+
+        if (nextStep != activeStepIndex) {
+            this.activeStepIndex = nextStep;
+            this.lastSwitchSec = nowSec;
+            if (running) {
+                this.manualOverridePos = this.normalizedPos;
+            }
+            String stoneId = steps.get(nextStep);
+            if (!stoneId.equals(activePresetId)) {
+                return markDispatchLocked(stoneId);
+            }
+        }
+        return null;
     }
 
     private PresetDispatch applyEnergyLocked(double clampedEnergy, double nowSec) {
@@ -534,10 +716,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         if (steps.isEmpty()) {
             return null;
         }
-        double raw = config.shape() == LfoShape.RANDOM_WALK
-                ? walkPos
-                : config.shape().evaluatePhase(phase);
-        double lfoPos = Math.max(0.0, Math.min(1.0, config.minPos() + raw * (config.maxPos() - config.minPos())));
+        double lfoPos = evaluateRawLfoPosLocked();
 
         if (manualOverrideActive && !forceDispatch) {
             if (nowSec < manualHoldUntilSec) {
@@ -549,6 +728,15 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 this.normalizedPos = manualOverridePos + (lfoPos - manualOverridePos) * blend;
             } else {
                 manualOverrideActive = false;
+                this.normalizedPos = lfoPos;
+            }
+        } else if (transitionActive && !forceDispatch) {
+            if (nowSec < transitionEndSec) {
+                double u = (nowSec - transitionStartSec) / Math.max(0.1, transitionEndSec - transitionStartSec);
+                double blend = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0.0, Math.min(1.0, u)));
+                this.normalizedPos = transitionStartPos + (lfoPos - transitionStartPos) * blend;
+            } else {
+                transitionActive = false;
                 this.normalizedPos = lfoPos;
             }
         } else {
@@ -655,7 +843,8 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 elapsedSec,
                 sinceSwitch,
                 previewCurve,
-                phase);
+                phase,
+                transitionActive || rungWalkActive);
     }
 
     private void recomputePreviewLocked() {

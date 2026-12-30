@@ -6,16 +6,20 @@ import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
+import java.awt.GridLayout;
 import java.awt.Insets;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import javax.swing.BorderFactory;
+import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -26,6 +30,8 @@ import javax.swing.SwingConstants;
 import com.mrt3.control.api.LatestOnly;
 import com.mrt3.control.api.MrtDriver;
 import com.mrt3.control.model.MrtKnob;
+import com.mrt3.control.model.MrtProfile;
+import com.mrt3.control.model.MrtProfiles;
 import com.mrt3.control.model.MrtRole;
 import com.mrt3.control.model.MrtState;
 
@@ -42,7 +48,12 @@ final class RoleAndKnobDeck extends JPanel {
 
     private final MrtDriver driver;
     private final Consumer<String> onActionMessage;
+    private final Consumer<MrtProfile> onProfileSelected;
+    private final Consumer<Boolean> onGrooveLockToggled;
+    private final BiConsumer<MrtKnob, Double> onManualKnobEdit;
 
+    private final Map<MrtProfile, JButton> profileButtons = new LinkedHashMap<>();
+    private final JToggleButton grooveLockBtn = new JToggleButton("Groove Lock");
     private final EnumMap<MrtRole, JToggleButton> roleButtons = new EnumMap<>(MrtRole.class);
     private final JToggleButton autoRoleBtn = new JToggleButton("Auto");
 
@@ -61,12 +72,22 @@ final class RoleAndKnobDeck extends JPanel {
     private Set<MrtRole> shownRoles = Set.of();
     private boolean rolesReported;
     private MrtState lastState;
+    private volatile boolean advancedExpanded;
     private boolean syncing;
 
-    RoleAndKnobDeck(MrtDriver driver, Consumer<String> onActionMessage, boolean compact) {
+    RoleAndKnobDeck(
+            MrtDriver driver,
+            Consumer<String> onActionMessage,
+            Consumer<MrtProfile> onProfileSelected,
+            Consumer<Boolean> onGrooveLockToggled,
+            BiConsumer<MrtKnob, Double> onManualKnobEdit,
+            boolean compact) {
         super(new BorderLayout(0, 8));
         this.driver = driver;
         this.onActionMessage = onActionMessage;
+        this.onProfileSelected = onProfileSelected;
+        this.onGrooveLockToggled = onGrooveLockToggled;
+        this.onManualKnobEdit = onManualKnobEdit;
         this.knobSends = new LatestOnly<>(this::sendKnobs, RoleAndKnobDeck::mergeKnobMaps);
         this.roleSends = new LatestOnly<>(this::sendRoles);
 
@@ -76,6 +97,50 @@ final class RoleAndKnobDeck extends JPanel {
     }
 
     private void build(boolean compact) {
+        // ---- Realtime Creativity Profiles row ----
+        JPanel profilesSection = new JPanel(new BorderLayout(0, 5));
+        profilesSection.setOpaque(false);
+        JLabel profLbl = new JLabel("REALTIME KNOB PROFILES");
+        profLbl.setFont(ThemeSupport.sectionTitleFont(this));
+        profLbl.setForeground(ThemeSupport.TEXT_MUTED);
+
+        grooveLockBtn.setFocusable(false);
+        grooveLockBtn.setMargin(new Insets(2, 8, 2, 8));
+        grooveLockBtn.setToolTipText(
+                "Stick tightly to the current groove (Temp 0.68, Top-K 10, Coh 1.0, k=6, Role 3.6 + Hold LFOs) "
+                        + "— press L; toggle off to restore");
+        grooveLockBtn.addActionListener(e -> {
+            if (!syncing && onGrooveLockToggled != null) {
+                onGrooveLockToggled.accept(grooveLockBtn.isSelected());
+            }
+        });
+        styleGrooveLock(false);
+
+        JPanel profHeader = new JPanel(new BorderLayout(6, 0));
+        profHeader.setOpaque(false);
+        profHeader.add(profLbl, BorderLayout.WEST);
+        profHeader.add(grooveLockBtn, BorderLayout.EAST);
+        profilesSection.add(profHeader, BorderLayout.NORTH);
+
+        JPanel profileGrid = new JPanel(compact
+                ? new GridLayout(2, 3, 5, 5)
+                : new GridLayout(1, MrtProfiles.LIVE_PROFILES.size(), 6, 0));
+        profileGrid.setOpaque(false);
+        for (MrtProfile profile : MrtProfiles.LIVE_PROFILES) {
+            JButton btn = new JButton(profile.label());
+            btn.setFocusable(false);
+            btn.setMargin(new Insets(4, 6, 4, 6));
+            btn.setToolTipText(profile.summary());
+            btn.addActionListener(e -> {
+                if (onProfileSelected != null) {
+                    onProfileSelected.accept(profile);
+                }
+            });
+            profileButtons.put(profile, btn);
+            profileGrid.add(btn);
+        }
+        profilesSection.add(profileGrid, BorderLayout.CENTER);
+
         // ---- Roles row ----
         JPanel rolesBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         rolesBar.setOpaque(false);
@@ -104,6 +169,11 @@ final class RoleAndKnobDeck extends JPanel {
         });
         rolesBar.add(autoRoleBtn);
 
+        JPanel topSection = new JPanel(new BorderLayout(0, 8));
+        topSection.setOpaque(false);
+        topSection.add(profilesSection, BorderLayout.NORTH);
+        topSection.add(rolesBar, BorderLayout.SOUTH);
+
         // ---- Primary live knobs ----
         List<MrtKnob> primary = knobsInGroup(MrtKnob.Group.PRIMARY);
         JPanel primaryGrid = buildKnobGrid(primary, compact ? 1 : 2);
@@ -115,12 +185,7 @@ final class RoleAndKnobDeck extends JPanel {
         advancedToggle.setContentAreaFilled(false);
         advancedToggle.setForeground(ThemeSupport.TEXT_MUTED);
         advancedToggle.setFont(ThemeSupport.sectionTitleFont(this));
-        advancedToggle.addActionListener(e -> {
-            boolean open = advancedToggle.isSelected();
-            advancedToggle.setText(open ? "▾ Advanced & Calibration" : "▸ Advanced & Calibration");
-            advancedPanel.setVisible(open);
-            revalidate();
-        });
+        advancedToggle.addActionListener(e -> setAdvancedExpanded(advancedToggle.isSelected()));
 
         List<MrtKnob> advanced = knobsInGroup(MrtKnob.Group.ADVANCED);
         JPanel advGrid = buildKnobGrid(advanced, compact ? 1 : 2);
@@ -139,7 +204,7 @@ final class RoleAndKnobDeck extends JPanel {
         advContainer.add(advancedToggle, BorderLayout.NORTH);
         advContainer.add(advancedPanel, BorderLayout.CENTER);
 
-        add(rolesBar, BorderLayout.NORTH);
+        add(topSection, BorderLayout.NORTH);
         add(primaryGrid, BorderLayout.CENTER);
         add(advContainer, BorderLayout.SOUTH);
     }
@@ -264,6 +329,9 @@ final class RoleAndKnobDeck extends JPanel {
     private void onKnobChanged(MrtKnob knob, double value) {
         shownKnobs.put(knob, value);
         updateSingleKnobReadout(knob, value);
+        if (onManualKnobEdit != null) {
+            onManualKnobEdit.accept(knob, value);
+        }
         knobSends.offer(Map.of(knob, value));
     }
 
@@ -293,6 +361,10 @@ final class RoleAndKnobDeck extends JPanel {
 
     void updateState(boolean connected, MrtState state) {
         this.lastState = state;
+        grooveLockBtn.setEnabled(connected);
+        for (JButton btn : profileButtons.values()) {
+            btn.setEnabled(connected);
+        }
         for (JToggleButton btn : roleButtons.values()) {
             btn.setEnabled(connected);
         }
@@ -307,7 +379,14 @@ final class RoleAndKnobDeck extends JPanel {
         if (!connected || state == null) {
             rolesReported = false;
             tokensLabel.setText("MusicCoCa tokens: --");
+            for (JButton btn : profileButtons.values()) {
+                btn.setForeground(ThemeSupport.TEXT_MUTED);
+            }
             return;
+        }
+        for (Map.Entry<MrtProfile, JButton> e : profileButtons.entrySet()) {
+            boolean matched = MrtProfiles.matches(state, e.getKey());
+            e.getValue().setForeground(matched ? ThemeSupport.ACCENT_TEAL : ThemeSupport.TEXT_PRIMARY);
         }
         if (!roleSends.busy()) {
             shownRoles = state.roles();
@@ -417,8 +496,42 @@ final class RoleAndKnobDeck extends JPanel {
         }
     }
 
+    boolean isAdvancedExpanded() {
+        return advancedExpanded;
+    }
+
+    void setAdvancedExpanded(boolean open) {
+        this.advancedExpanded = open;
+        syncing = true;
+        try {
+            advancedToggle.setSelected(open);
+            advancedToggle.setText(open ? "▾ Advanced & Calibration" : "▸ Advanced & Calibration");
+            advancedPanel.setVisible(open);
+            revalidate();
+        } finally {
+            syncing = false;
+        }
+    }
+
+    void setGrooveLockSelected(boolean locked) {
+        syncing = true;
+        try {
+            grooveLockBtn.setSelected(locked);
+            styleGrooveLock(locked);
+        } finally {
+            syncing = false;
+        }
+    }
+
+    private void styleGrooveLock(boolean locked) {
+        grooveLockBtn.setText(locked ? "● Groove Lock: ON" : "Groove Lock");
+        grooveLockBtn.setForeground(locked ? ThemeSupport.ACCENT_AMBER : ThemeSupport.TEXT_PRIMARY);
+    }
+
     // ---- Test accessors ----
     JSlider sliderFor(MrtKnob knob) { return sliders.get(knob); }
     JToggleButton roleButton(MrtRole role) { return roleButtons.get(role); }
+    JButton profileButton(MrtProfile profile) { return profileButtons.get(profile); }
+    JToggleButton grooveLockButton() { return grooveLockBtn; }
     JToggleButton advancedToggleButton() { return advancedToggle; }
 }

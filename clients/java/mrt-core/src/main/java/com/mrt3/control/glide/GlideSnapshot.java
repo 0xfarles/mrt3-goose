@@ -15,7 +15,8 @@ public record GlideSnapshot(
         double elapsedSec,
         double secondsSinceLastSwitch,
         double[] previewCurve,
-        double phase) {
+        double phase,
+        boolean transitioning) {
 
     public GlideSnapshot(
             boolean running,
@@ -32,7 +33,26 @@ public record GlideSnapshot(
         this(running, holding, config, normalizedPos, activeStepIndex, totalSteps,
                 activePresetId, activeRungLabel, elapsedSec, secondsSinceLastSwitch,
                 previewCurve,
-                config == null ? 0.0 : elapsedSec / Math.max(1.0, config.periodSec()));
+                config == null ? 0.0 : elapsedSec / Math.max(1.0, config.periodSec()),
+                false);
+    }
+
+    public GlideSnapshot(
+            boolean running,
+            boolean holding,
+            GlideConfig config,
+            double normalizedPos,
+            int activeStepIndex,
+            int totalSteps,
+            String activePresetId,
+            String activeRungLabel,
+            double elapsedSec,
+            double secondsSinceLastSwitch,
+            double[] previewCurve,
+            double phase) {
+        this(running, holding, config, normalizedPos, activeStepIndex, totalSteps,
+                activePresetId, activeRungLabel, elapsedSec, secondsSinceLastSwitch,
+                previewCurve, phase, false);
     }
 
     public GlideSnapshot {

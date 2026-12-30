@@ -9,9 +9,11 @@ import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridLayout;
+import java.awt.Insets;
 import java.awt.RenderingHints;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -47,11 +49,16 @@ final class LadderPanel extends JPanel {
     private final JCheckBox pinRolesCheck = new JCheckBox("Pin active roles on switch", true);
     private final JLabel activePromptLabel = new JLabel("Active: --");
     private final JComboBox<PresetItem> presetCombo = new JComboBox<>();
+    private final JButton randomPresetBtn = new JButton("✦ Random");
     private final JTextField textPromptField = new JTextField();
     private final JButton sendPromptBtn = new JButton("Set");
     private final JButton clearPromptBtn = new JButton("Clear");
 
     private final List<RungPad> rungPads = new ArrayList<>();
+    private final List<MrtPreset> randomPool = new ArrayList<>();
+    private final Random rng = new Random();
+    private Runnable customRandomAction;
+    private String customRandomTooltip;
     private final Consumer<PresetLadder> onLadderChanged;
     private final IntConsumer onRungClicked;
     private final Consumer<Boolean> onPinRolesChanged;
@@ -95,6 +102,10 @@ final class LadderPanel extends JPanel {
         reloadBtn.setFocusable(false);
         pinRolesCheck.setFocusable(false);
         presetCombo.setFocusable(false);
+        randomPresetBtn.setFocusable(false);
+        randomPresetBtn.setMargin(new Insets(3, 8, 3, 8));
+        randomPresetBtn.setToolTipText("Pick a random saved preset and send straight to Hello A2A (press R)");
+        randomPresetBtn.addActionListener(e -> triggerRandomPrompt());
         sendPromptBtn.setFocusable(false);
         clearPromptBtn.setFocusable(false);
 
@@ -165,10 +176,15 @@ final class LadderPanel extends JPanel {
         textRow.add(textPromptField, BorderLayout.CENTER);
         textRow.add(textBtns, BorderLayout.EAST);
 
+        JPanel presetRow = new JPanel(new BorderLayout(6, 0));
+        presetRow.setOpaque(false);
+        presetRow.add(presetCombo, BorderLayout.CENTER);
+        presetRow.add(randomPresetBtn, BorderLayout.EAST);
+
         JPanel footer = new JPanel(new GridLayout(3, 1, 0, 5));
         footer.setOpaque(false);
         footer.add(statusRow);
-        footer.add(presetCombo);
+        footer.add(presetRow);
         footer.add(textRow);
 
         add(header, BorderLayout.NORTH);
@@ -261,6 +277,7 @@ final class LadderPanel extends JPanel {
             } else {
                 activePromptLabel.setText("Active: --");
             }
+            randomPresetBtn.setEnabled(isConnected && (customRandomAction != null || !randomPool.isEmpty()));
             highlightActiveRung();
         } finally {
             syncing = false;
@@ -270,6 +287,8 @@ final class LadderPanel extends JPanel {
     private void rebuildPresetBrowserIfNeeded(List<MrtPresetGroup> groups) {
         List<PresetItem> items = new ArrayList<>();
         items.add(new PresetItem("", "Browse Hello A2A presets…"));
+        List<MrtPreset> userPresets = new ArrayList<>();
+        List<MrtPreset> allPresets = new ArrayList<>();
         for (MrtPresetGroup group : groups) {
             for (MrtPreset p : group.presets()) {
                 if (PresetStore.isGlideStone(p.id())) {
@@ -277,11 +296,89 @@ final class LadderPanel extends JPanel {
                 }
                 String prefix = group.user() ? "★ " : "";
                 items.add(new PresetItem(p.id(), prefix + p.title()));
+                if (!"roulette_live".equals(p.id())) {
+                    allPresets.add(p);
+                    if (group.user()) {
+                        userPresets.add(p);
+                    }
+                }
             }
         }
+        randomPool.clear();
+        randomPool.addAll(userPresets.size() >= 2 ? userPresets : allPresets);
+        refreshRandomButtonTooltip(userPresets.size() >= 2);
         if (presetCombo.getItemCount() != items.size()) {
             presetCombo.setModel(new DefaultComboBoxModel<>(items.toArray(PresetItem[]::new)));
         }
+    }
+
+    private void refreshRandomButtonTooltip(boolean usingSavedOnly) {
+        if (customRandomAction != null) {
+            randomPresetBtn.setToolTipText(customRandomTooltip != null && !customRandomTooltip.isBlank()
+                    ? customRandomTooltip
+                    : "Send a random prompt to Hello A2A (press R)");
+        } else if (randomPool.isEmpty()) {
+            randomPresetBtn.setToolTipText("No saved presets available yet");
+        } else {
+            String scope = usingSavedOnly ? "saved" : "available";
+            randomPresetBtn.setToolTipText(
+                    "Send a random " + scope + " preset to Hello A2A ("
+                            + randomPool.size() + " presets • respects Pin Roles • press R)");
+        }
+    }
+
+    /**
+     * Allows a host cockpit (e.g. {@code practice-studio}) to override the
+     * {@code ✦ Random} button with a filtered-table Prompt Roulette action.
+     * Pass {@code null} to restore the built-in saved-preset randomizer.
+     */
+    void setCustomRandomAction(Runnable action, String tooltip) {
+        this.customRandomAction = action;
+        this.customRandomTooltip = tooltip;
+        refreshRandomButtonTooltip(true);
+        randomPresetBtn.setEnabled(connected && (customRandomAction != null || !randomPool.isEmpty()));
+    }
+
+    /** Invokes the host-installed random prompt action if present, else selects a random saved preset. */
+    String triggerRandomPrompt() {
+        if (customRandomAction != null) {
+            if (connected) {
+                customRandomAction.run();
+            }
+            return null;
+        }
+        return selectRandomPreset();
+    }
+
+    /**
+     * Picks a random non-glide preset distinct from the currently active preset
+     * (when possible) and dispatches it immediately to Hello A2A.
+     */
+    String selectRandomPreset() {
+        if (!connected || randomPool.isEmpty()) {
+            return null;
+        }
+        List<MrtPreset> candidates = randomPool.size() > 1
+                ? randomPool.stream().filter(p -> !p.id().equals(activePresetId)).toList()
+                : randomPool;
+        if (candidates.isEmpty()) {
+            candidates = randomPool;
+        }
+        MrtPreset chosen = candidates.get(rng.nextInt(candidates.size()));
+        syncing = true;
+        try {
+            for (int i = 0; i < presetCombo.getItemCount(); i++) {
+                PresetItem item = presetCombo.getItemAt(i);
+                if (item != null && chosen.id().equals(item.id())) {
+                    presetCombo.setSelectedIndex(i);
+                    break;
+                }
+            }
+        } finally {
+            syncing = false;
+        }
+        onSelectPreset.accept(chosen.id());
+        return chosen.id();
     }
 
     private void highlightActiveRung() {
@@ -298,8 +395,41 @@ final class LadderPanel extends JPanel {
         return pinRolesCheck.isSelected();
     }
 
+    void setPinRolesSelected(boolean selected) {
+        syncing = true;
+        try {
+            pinRolesCheck.setSelected(selected);
+        } finally {
+            syncing = false;
+        }
+    }
+
+    PresetLadder selectLadderById(String ladderId) {
+        if (ladderId == null || ladderId.isBlank()) {
+            return null;
+        }
+        syncing = true;
+        try {
+            for (int i = 0; i < ladderCombo.getItemCount(); i++) {
+                LadderItem item = ladderCombo.getItemAt(i);
+                if (item != null && ladderId.equals(item.ladder().id())) {
+                    ladderCombo.setSelectedIndex(i);
+                    setActiveLadder(item.ladder());
+                    return item.ladder();
+                }
+            }
+            return null;
+        } finally {
+            syncing = false;
+        }
+    }
+
     List<RungPad> rungPads() {
         return List.copyOf(rungPads);
+    }
+
+    JButton randomPresetButton() {
+        return randomPresetBtn;
     }
 
     private static String trim(String s, int max) {
