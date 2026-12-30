@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="robots" content="noindex, nofollow, noarchive"/>
+<title>mrt3-goose — Zero-Bleed Chord-Bed &amp; Harmonic Anchor Probe</title>
+<style>
+  :root { --bg:#0d1017; --card:#151a24; --sub:#1b2230; --fg:#e6edf3; --muted:#919db0; --acc:#58a6ff; --grn:#3fb950; --gold:#d29922; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:20px; background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; max-width:980px; margin:0 auto; }
+  h1 { margin:0 0 6px; font-size:22px; }
+  .lead { color:var(--muted); margin:0 0 18px; font-size:13.5px; line-height:1.5; }
+  .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; background:var(--card); border:1px solid #263042; border-radius:10px; padding:12px 16px; margin-bottom:18px; position:sticky; top:10px; z-index:10; }
+  .seg { display:inline-flex; background:#0f141d; border:1px solid #2a3548; border-radius:8px; overflow:hidden; flex-wrap:wrap; }
+  .seg button { border:0; background:transparent; color:var(--muted); padding:7px 12px; cursor:pointer; font-size:12.5px; font-weight:600; }
+  .seg button.active { background:#1f3a5f; color:#fff; }
+  .chk { display:inline-flex; align-items:center; gap:7px; font-size:13px; cursor:pointer; color:var(--gold); font-weight:600; margin-left:auto; }
+  .card { background:var(--card); border:1px solid #263042; border-radius:12px; padding:16px 18px; margin-bottom:16px; }
+  .chead { display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap; }
+  .chead h2 { margin:0; font-size:16.5px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#1c2b3a; color:#8cc4ff; font-weight:600; }
+  .note { font-size:12.5px; color:var(--muted); margin:0 0 12px; }
+  .btns { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+  .mbtn { background:var(--sub); color:var(--fg); border:1px solid #2c374c; border-radius:8px; padding:8px 12px; cursor:pointer; font-size:12.5px; font-weight:600; }
+  .mbtn:hover { border-color:var(--acc); }
+  .mbtn.active { background:#1d3b5c; border-color:var(--acc); color:#fff; box-shadow:0 0 0 1px var(--acc) inset; }
+  .now { font-size:12px; color:var(--muted); margin-bottom:6px; display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+  .metrics { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:#8cc4ff; margin-top:8px; }
+  audio { width:100%; height:38px; }
+</style>
+</head>
+<body>
+  <h1>Zero-Bleed Chord-Progression &amp; Harmonic Anchor Probe</h1>
+  <p class="lead"><strong>Unambiguous, drum-free &amp; bass-free chord beds</strong> (3 clean synthetic electric-guitar beds + 1 separated real D-minor keys progression from <em>Before The Dawn</em>) fed into 8-bit MLX MRT3 models (<code>Input 1.2 · Style 1.4 k=4 · Coherence 1.0 · Role 3.6</code>). Switch models mid-phrase without losing your spot, or toggle <strong>AI Band Soloed</strong> to hear what each model invents on its own.</p>
+  <div class="bar">
+    <div class="seg">
+      <button id="modeMix" class="active">Input + AI Band (Full Mix)</button>
+      <button id="modeBand">AI Band Soloed (Accomp Only)</button>
+      <button id="modeInput">Input Bed Only</button>
+    </div>
+    <label class="chk"><input type="checkbox" id="blindToggle"/> Blind Mode (hide AI model names)</label>
+  </div>
+  <div id="clips"></div>
+<script>
+const DATA = {"models": [{"key": "cotter_s0400", "label": "Cotter '26 (s0400 High-Lock)", "desc": "8-bit MLX \u00b7 Pure 4-piece Cotter s0400 + Big Modern! prompt"}, {"key": "cotter_s2400", "label": "Cotter '26 (s2400)", "desc": "8-bit MLX \u00b7 Pure 4-piece Cotter s2400 + Big Modern! prompt"}, {"key": "spafford_s2400", "label": "Spafford '26 (s2400)", "desc": "8-bit MLX \u00b7 Pure 4-piece Spafford s2400 + Armageddon Dark Groove"}, {"key": "spafford_s0400", "label": "Spafford '26 (s0400 High-Lock)", "desc": "8-bit MLX \u00b7 Pure 4-piece Spafford s0400 + Armageddon Dark Groove"}, {"key": "stock", "label": "Stock MRT3 Base", "desc": "8-bit MLX \u00b7 Stock MRT3 + Big Modern! prompt"}], "clips": [{"id": "01_jam_prog", "title": "01. Jam Progression: Am7 \u2192 G \u2192 Fmaj7 \u2192 G (112 BPM)", "badge": "Zero-Bleed Clean Guitar Chords", "note": "2 bars per chord, rhythmic jam comping (beats 1, 2.5, 4). Tests chord-change lock without stage bleed.", "tracks": {"cotter_s0400": {"mix": "audio/01_jam_prog__cotter_s0400__mix.mp3", "band": "audio/01_jam_prog__cotter_s0400__band.mp3"}, "cotter_s2400": {"mix": "audio/01_jam_prog__cotter_s2400__mix.mp3", "band": "audio/01_jam_prog__cotter_s2400__band.mp3"}, "spafford_s2400": {"mix": "audio/01_jam_prog__spafford_s2400__mix.mp3", "band": "audio/01_jam_prog__spafford_s2400__band.mp3"}, "spafford_s0400": {"mix": "audio/01_jam_prog__spafford_s0400__mix.mp3", "band": "audio/01_jam_prog__spafford_s0400__band.mp3"}, "stock": {"mix": "audio/01_jam_prog__stock__mix.mp3", "band": "audio/01_jam_prog__stock__band.mp3"}}, "metrics": {"cotter_s0400": "Zero-bleed onset=+0.624 \u00b7 chroma_self=0.509 (3-clip onset_lock=+0.530, chroma_lock=+0.089)", "cotter_s2400": "Zero-bleed onset=+0.589 \u00b7 chroma_self=0.489 (3-clip onset_lock=+0.397, chroma_lock=+0.060)", "spafford_s2400": "Zero-bleed onset=+0.657 \u00b7 chroma_self=0.532 (3-clip onset_lock=+0.425, chroma_lock=+0.085)", "spafford_s0400": "Zero-bleed onset=+0.735 \u00b7 chroma_self=0.507 (3-clip onset_lock=+0.494, chroma_lock=+0.088)", "stock": "Zero-bleed onset=+0.669 \u00b7 chroma_self=0.541 (3-clip onset_lock=+0.537, chroma_lock=+0.097)"}, "input": "audio/01_jam_prog__input.mp3"}, {"id": "02_key_mod", "title": "02. Tritone Key Jump: E Dorian (0\u201318s) \u2192 Bb Major (18\u201336s)", "badge": "Harmonic Pivot Torture Test", "note": "Em7\u2192A7 for 18s, then abrupt tritone jump to Bb\u2192Eb at 18.0s. Listen right at 0:18 for bass & keys pivoting!", "tracks": {"cotter_s0400": {"mix": "audio/02_key_mod__cotter_s0400__mix.mp3", "band": "audio/02_key_mod__cotter_s0400__band.mp3"}, "cotter_s2400": {"mix": "audio/02_key_mod__cotter_s2400__mix.mp3", "band": "audio/02_key_mod__cotter_s2400__band.mp3"}, "spafford_s2400": {"mix": "audio/02_key_mod__spafford_s2400__mix.mp3", "band": "audio/02_key_mod__spafford_s2400__band.mp3"}, "spafford_s0400": {"mix": "audio/02_key_mod__spafford_s0400__mix.mp3", "band": "audio/02_key_mod__spafford_s0400__band.mp3"}, "stock": {"mix": "audio/02_key_mod__stock__mix.mp3", "band": "audio/02_key_mod__stock__band.mp3"}}, "metrics": {"cotter_s0400": "Key-jump tracking: pre(ED\u2212Bb)=+0.766 \u00b7 post(Bb\u2212ED)=+0.856 \u00b7 total_pivot=+1.622", "cotter_s2400": "Key-jump tracking: pre(ED\u2212Bb)=+0.671 \u00b7 post(Bb\u2212ED)=+1.167 \u00b7 total_pivot=+1.838", "spafford_s2400": "Key-jump tracking: pre(ED\u2212Bb)=+0.699 \u00b7 post(Bb\u2212ED)=+1.013 \u00b7 total_pivot=+1.712", "spafford_s0400": "Key-jump tracking: pre(ED\u2212Bb)=+0.630 \u00b7 post(Bb\u2212ED)=+1.078 \u00b7 total_pivot=+1.708", "stock": "Key-jump tracking: pre(ED\u2212Bb)=+0.704 \u00b7 post(Bb\u2212ED)=+1.111 \u00b7 total_pivot=+1.814"}, "input": "audio/02_key_mod__input.mp3"}, {"id": "03_dyn_build", "title": "03. Dynamic Arc: Dm9 \u2192 Bbmaj7 \u2192 C (Sparse \u2192 Funk \u2192 Peak)", "badge": "Guitar-Driven Lift Test", "note": "Sparse soft arpeggios (0\u201312s) \u2192 mid funk comping (12\u201324s) \u2192 driving 8th-note strums (24\u201336s) at fixed style prompt.", "tracks": {"cotter_s0400": {"mix": "audio/03_dyn_build__cotter_s0400__mix.mp3", "band": "audio/03_dyn_build__cotter_s0400__band.mp3"}, "cotter_s2400": {"mix": "audio/03_dyn_build__cotter_s2400__mix.mp3", "band": "audio/03_dyn_build__cotter_s2400__band.mp3"}, "spafford_s2400": {"mix": "audio/03_dyn_build__spafford_s2400__mix.mp3", "band": "audio/03_dyn_build__spafford_s2400__band.mp3"}, "spafford_s0400": {"mix": "audio/03_dyn_build__spafford_s0400__mix.mp3", "band": "audio/03_dyn_build__spafford_s0400__band.mp3"}, "stock": {"mix": "audio/03_dyn_build__stock__mix.mp3", "band": "audio/03_dyn_build__stock__band.mp3"}}, "metrics": {"cotter_s0400": "Band RMS across guitar build: sparse=-27.3 \u2192 funk=-24.4 \u2192 peak=-23.4 dBFS (lift=+3.89 dB)", "cotter_s2400": "Band RMS across guitar build: sparse=-25.8 \u2192 funk=-24.3 \u2192 peak=-23.2 dBFS (lift=+2.64 dB)", "spafford_s2400": "Band RMS across guitar build: sparse=-28.8 \u2192 funk=-25.4 \u2192 peak=-24.3 dBFS (lift=+4.48 dB)", "spafford_s0400": "Band RMS across guitar build: sparse=-29.7 \u2192 funk=-26.3 \u2192 peak=-25.7 dBFS (lift=+3.99 dB)", "stock": "Band RMS across guitar build: sparse=-28.9 \u2192 funk=-25.7 \u2192 peak=-25.4 dBFS (lift=+3.42 dB)"}, "input": "audio/03_dyn_build__input.mp3"}, {"id": "04_before_the_dawn", "title": "04. Before The Dawn (D Minor) \u2014 Isolated Real Keys Chords Only", "badge": "User Backing Track \u00b7 Drums & Bass Stripped", "note": "Pure separated Rhodes/EP/synth chord bed from your Before The Dawn WAV (zero drums, zero bass, lifted to -21.0 dBFS) driving an AI jam-band rhythm section!", "tracks": {"cotter_s0400": {"mix": "audio/04_before_the_dawn__cotter_s0400__mix.mp3", "band": "audio/04_before_the_dawn__cotter_s0400__band.mp3"}, "cotter_s2400": {"mix": "audio/04_before_the_dawn__cotter_s2400__mix.mp3", "band": "audio/04_before_the_dawn__cotter_s2400__band.mp3"}, "spafford_s2400": {"mix": "audio/04_before_the_dawn__spafford_s2400__mix.mp3", "band": "audio/04_before_the_dawn__spafford_s2400__band.mp3"}, "spafford_s0400": {"mix": "audio/04_before_the_dawn__spafford_s0400__mix.mp3", "band": "audio/04_before_the_dawn__spafford_s0400__band.mp3"}, "stock": {"mix": "audio/04_before_the_dawn__stock__mix.mp3", "band": "audio/04_before_the_dawn__stock__band.mp3"}}, "metrics": {"cotter_s0400": "Real D-minor keys bed \u2192 AI band: onset_self=+0.342 \u00b7 chroma_self=0.527", "cotter_s2400": "Real D-minor keys bed \u2192 AI band: onset_self=+0.280 \u00b7 chroma_self=0.437", "spafford_s2400": "Real D-minor keys bed \u2192 AI band: onset_self=+0.280 \u00b7 chroma_self=0.511", "spafford_s0400": "Real D-minor keys bed \u2192 AI band: onset_self=+0.268 \u00b7 chroma_self=0.558", "stock": "Real D-minor keys bed \u2192 AI band: onset_self=+0.378 \u00b7 chroma_self=0.537"}, "input": "audio/04_before_the_dawn__input.mp3"}], "defaultKey": "cotter_s0400", "blindKeys": ["cotter_s0400", "cotter_s2400", "spafford_s2400", "spafford_s0400", "stock"]};
+let audioMode = 'mix';
+let blind = false;
+const state = {};
+const letters = ['A', 'B', 'C', 'D', 'E'];
+function shuffle(a) { a = a.slice(); for (let i=a.length-1;i>0;i--) { const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
+function pauseOthers(ex) { document.querySelectorAll('audio').forEach(a => { if (a !== ex) a.pause(); }); }
+function render() {
+  const root = document.getElementById('clips');
+  root.innerHTML = '';
+  const modelMap = Object.fromEntries(DATA.models.map(m => [m.key, m]));
+  DATA.clips.forEach(c => {
+    if (!state[c.id]) state[c.id] = { key: DATA.defaultKey, order: shuffle(DATA.blindKeys) };
+    const st = state[c.id];
+    const sec = document.createElement('section');
+    sec.className = 'card';
+    const keys = blind ? st.order : DATA.models.map(m => m.key);
+    sec.innerHTML = `
+      <div class="chead"><h2>${c.title}</h2><span class="badge">${c.badge}</span></div>
+      <p class="note">${c.note || ''}</p>
+      <div class="btns"></div>
+      <div class="now"><span class="now-lbl"></span><span>36.0s · 48 kHz Stereo (128k MP3)</span></div>
+      <audio controls preload="metadata"></audio>
+      <div class="metrics"></div>
+    `;
+    const btnWrap = sec.querySelector('.btns');
+    const nowLbl = sec.querySelector('.now-lbl');
+    const aud = sec.querySelector('audio');
+    const met = sec.querySelector('.metrics');
+    function setTrack(k, preserve) {
+      const wasPlaying = !aud.paused && preserve;
+      const t = preserve ? aud.currentTime : 0;
+      st.key = k;
+      aud.src = (audioMode === 'input') ? c.input : c.tracks[k][audioMode];
+      const idx = st.order.indexOf(k);
+      const m = modelMap[k];
+      if (audioMode === 'input') {
+        nowLbl.textContent = 'Playing: Dry Input Chord Bed Only (zero AI accompaniment)';
+        met.textContent = '';
+      } else {
+        nowLbl.textContent = blind
+          ? `Playing: Model ${letters[idx]} (Blind)`
+          : `Playing: ${m.label} — ${m.desc}`;
+        met.textContent = blind ? '' : (c.metrics?.[k] || '');
+      }
+      btnWrap.querySelectorAll('.mbtn').forEach(b => {
+        b.classList.toggle('active', audioMode !== 'input' && b.dataset.key === k);
+        b.disabled = (audioMode === 'input');
+        b.style.opacity = (audioMode === 'input') ? '0.45' : '1';
+      });
+      if (preserve) {
+        aud.addEventListener('loadedmetadata', () => {
+          aud.currentTime = Math.min(t, aud.duration || t);
+          if (wasPlaying) aud.play();
+        }, { once: true });
+      }
+    }
+    keys.forEach((k, i) => {
+      const m = modelMap[k];
+      const b = document.createElement('button');
+      b.className = 'mbtn';
+      b.dataset.key = k;
+      b.textContent = blind ? `Model ${letters[i]}` : m.label;
+      b.onclick = () => { pauseOthers(aud); setTrack(k, true); };
+      btnWrap.appendChild(b);
+    });
+    aud.addEventListener('play', () => pauseOthers(aud));
+    setTrack(st.key, false);
+    root.appendChild(sec);
+  });
+}
+function setMode(m) {
+  audioMode = m;
+  ['modeMix', 'modeBand', 'modeInput'].forEach(id => document.getElementById(id).classList.remove('active'));
+  document.getElementById(m === 'mix' ? 'modeMix' : (m === 'band' ? 'modeBand' : 'modeInput')).classList.add('active');
+  render();
+}
+document.getElementById('modeMix').onclick = () => setMode('mix');
+document.getElementById('modeBand').onclick = () => setMode('band');
+document.getElementById('modeInput').onclick = () => setMode('input');
+document.getElementById('blindToggle').onchange = (e) => {
+  blind = e.target.checked;
+  if (blind) Object.values(state).forEach(st => st.order = shuffle(DATA.blindKeys));
+  render();
+};
+render();
+</script>
+</body>
+</html>

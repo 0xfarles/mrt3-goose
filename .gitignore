@@ -12,6 +12,7 @@ audit/
 *.wav
 *.mp3
 !docs/demo/audio/*.mp3
+!docs/chord-probe/audio/*.mp3
 *.m4a
 *.ogg
 *.aiff
