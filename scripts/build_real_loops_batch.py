@@ -56,7 +56,7 @@ NOTE_TO_PC = {
     "B": 11, "Cb": 11,
 }
 KEY_IN_TITLE_RE = re.compile(
-    r"\bin\s+([A-G][#b]?)\s*(Minor|Major|Dorian|Mixolydian|Lydian|Phrygian|Aeolian|Ionian|Blues)?\b",
+    r"\bin\s+([A-G][#b]?)(?:(?-i:m)(?=\s|$|[^A-Za-z])|\s+(Minor|Major|Dorian|Mixolydian|Lydian|Phrygian|Aeolian|Ionian|Blues))?",
     re.IGNORECASE,
 )
 
@@ -123,6 +123,8 @@ def infer_key_mode_tags(title: str, sections: list[dict[str, Any]]) -> tuple[str
     m = KEY_IN_TITLE_RE.search(title)
     key = m.group(1) if m else "C"
     raw_mode = (m.group(2) or "").strip().lower() if m else ""
+    if not raw_mode and m and re.search(rf"\bin\s+{re.escape(key)}m(?:\s|$|[^A-Za-z])", title):
+        raw_mode = "minor"
     if raw_mode == "minor":
         mode = "Aeolian"
     elif raw_mode in ("", "major"):
