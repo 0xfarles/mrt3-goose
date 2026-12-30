@@ -548,7 +548,7 @@ def snap_beat1_joint(
         if len(ts) < 16:
             continue
         idx = np.round(ts * SR).astype(int)
-        sc = float((ok_n[idx] + osn_n[idx] + 0.4 * ob_n[idx] + 0.25 * og_n[idx]).mean())
+        sc = float((ok_n[idx] + osn_n[idx] + 0.10 * ob_n[idx]).mean())
         if sc > best_grid[0]:
             best_grid = (sc, float(ph))
     b_grid = best_grid[1]
