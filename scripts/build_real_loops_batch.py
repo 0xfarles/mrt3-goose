@@ -537,21 +537,35 @@ def snap_beat1_joint(
     bar_s = 4.0 * beat_s
     dur = len(drums) / SR
 
-    # Stage A: 1 ms beat-grid comb across all beats (mod beat_s)
-    n_grid = max(400, int(round(beat_s * 1000)) + 1)
-    phs = np.linspace(approx_t0_in_slice - 0.5 * beat_s, approx_t0_in_slice + 0.5 * beat_s, n_grid)
+    # Stage A: 3 ms Hann-smoothed 0.25 ms beat-grid comb across all beats (mod beat_s)
+    sig = ok_n + osn_n + 0.10 * ob_n
+    w = np.hanning(145)  # 3 ms at 48 kHz
+    sig = np.convolve(sig, w / w.sum(), mode="same")
+
+    phs = np.arange(
+        approx_t0_in_slice - 0.5 * beat_s,
+        approx_t0_in_slice + 0.5 * beat_s,
+        0.00025,  # 0.25 ms grid
+    )
     beats_idx = np.arange(0, total_bars * 4)
-    best_grid = (-1.0, approx_t0_in_slice)
-    for ph in phs:
+    scores = np.full(len(phs), -1.0, dtype=np.float64)
+    for p_i, ph in enumerate(phs):
         ts = ph + beats_idx * beat_s
         ts = ts[(ts > 0.2) & (ts < dur - 0.2)]
         if len(ts) < 16:
             continue
         idx = np.round(ts * SR).astype(int)
-        sc = float((ok_n[idx] + osn_n[idx] + 0.10 * ob_n[idx]).mean())
-        if sc > best_grid[0]:
-            best_grid = (sc, float(ph))
-    b_grid = best_grid[1]
+        scores[p_i] = float(sig[idx].mean())
+
+    best_i = int(np.argmax(scores))
+    best_score = float(scores[best_i])
+    b_grid = float(phs[best_i]) if best_score >= 0.0 else approx_t0_in_slice
+
+    # BEAT1_MARGIN: best phase score vs best phase at least one 16th away (circular mod beat_s)
+    circ_dist = np.abs((phs - b_grid + 0.5 * beat_s) % beat_s - 0.5 * beat_s)
+    far_mask = (circ_dist >= 0.25 * beat_s) & (scores > 0.0)
+    second_best = float(scores[far_mask].max()) if np.any(far_mask) else 0.0
+    stage_a_margin = (best_score / second_best) if (best_score > 0.0 and second_best > 1e-12) else float("inf")
 
     # Stage B: 50 Hz chord-template chroma match across discrete beat offsets k in [-2, +2]
     harm = (guitar + other + bass).mean(axis=1)
@@ -613,11 +627,15 @@ def snap_beat1_joint(
 
     assert best_cand is not None, f"No valid Beat-1 candidate found near {approx_t0_in_slice:.3f}s"
     total_sc, chosen_t0, cc, mode_used, k1, s1, s2, s3, s4 = best_cand
+    shift_ms = (chosen_t0 - approx_t0_in_slice) * 1000.0
     diag = {
         "mode": mode_used,
         "chroma50": round(cc, 4),
         "score": round(total_sc, 4),
-        "shift_ms": round((chosen_t0 - approx_t0_in_slice) * 1000.0, 1),
+        "shift_ms": round(shift_ms, 1),
+        "stage_a_margin": round(stage_a_margin, 3) if np.isfinite(stage_a_margin) else 999.0,
+        "beat1_far": bool(abs(shift_ms) > 150.0),
+        "beat1_low_margin": bool(stage_a_margin < 1.15),
         "kick_b1": round(k1, 1),
         "snare_b1": round(s1, 1),
         "snare_b2": round(s2, 1),
@@ -625,6 +643,28 @@ def snap_beat1_joint(
         "snare_b4": round(s4, 1),
     }
     return chosen_t0, diag
+
+
+def choose_default_stem_mix(
+    guitar_rms_dbfs: float,
+    other_rms_dbfs: float,
+    active_thresh_dbfs: float = -38.0,
+) -> str:
+    """Choose canonical Real Loops defaultStemMix from both guitar and keys/other RMS levels."""
+    gtr_active = guitar_rms_dbfs >= active_thresh_dbfs
+    oth_active = other_rms_dbfs >= active_thresh_dbfs
+    if gtr_active and oth_active:
+        return "guitar_plus_keys"
+    if gtr_active:
+        return "guitar_only"
+    if oth_active:
+        return "keys_only"
+    # Both stems below threshold: avoid selecting a silent stem when one clearly carries the bed
+    if guitar_rms_dbfs >= other_rms_dbfs + 6.0:
+        return "guitar_only"
+    if other_rms_dbfs >= guitar_rms_dbfs + 6.0:
+        return "keys_only"
+    return "guitar_plus_keys"
 
 
 def slice_seamless_loop(
@@ -707,7 +747,8 @@ def main() -> int:
     ap.add_argument(
         "--media-root",
         type=Path,
-        default=Path("/Users/farles/data/guitar/media/downloads/elevated-jam-tracks"),
+        default=None,
+        help="Root directory containing downloaded track media (required for prepare/all/validate-known).",
     )
     ap.add_argument("--out-dir", type=Path, default=Path("data/real_loops"))
     ap.add_argument("--work-dir", type=Path, default=Path("data/eval/elevated_poc/batch25"))
@@ -723,12 +764,21 @@ def main() -> int:
         help="Run a specific stage (useful for keeping sandboxed vs MPS steps split).",
     )
     ap.add_argument(
+        "--only",
+        type=str,
+        default="",
+        help="Comma-separated videoIds to rebuild in --stage finalize (e.g. W0qArI8BVA0,0ScKDTjylT8,-BiKRGyiENY).",
+    )
+    ap.add_argument(
         "--validate-known",
         type=str,
         default="",
         help="Validate scrape parser + chroma aligner on a single videoId without demixing.",
     )
     args = ap.parse_args()
+
+    if (args.validate_known or args.stage in ("all", "prepare")) and args.media_root is None:
+        ap.error("--media-root is required for --validate-known and --stage all|prepare")
 
     if args.validate_known:
         vid = args.validate_known
@@ -845,6 +895,14 @@ def main() -> int:
 
     if args.stage in ("all", "finalize"):
         prepared = json.loads(plan_file.read_text())
+        only_ids = [s.strip() for s in args.only.split(",") if s.strip()]
+        if only_ids:
+            by_id = {e["videoId"]: e for e in prepared}
+            missing = [vid for vid in only_ids if vid not in by_id]
+            if missing:
+                ap.error(f"--only videoId(s) not found in {plan_file}: {', '.join(missing)}")
+            prepared = [by_id[vid] for vid in only_ids]
+
         audit_chunks: list[np.ndarray] = []
         audit_index: list[dict[str, Any]] = []
         finalized = 0
@@ -905,17 +963,21 @@ def main() -> int:
                 if first_loop_go is None:
                     first_loop_go = lg + lo
 
+                sec_gtr_rms = float(20.0 * np.log10(np.sqrt(np.mean(lg**2)) + 1e-12))
+                sec_oth_rms = float(20.0 * np.log10(np.sqrt(np.mean(lo**2)) + 1e-12))
                 json_sections.append({
                     "id": sid,
                     "name": s["name"],
                     "bars": bars,
                     "recommendedRung": s["recommendedRung"],
                     "recommendedEnergy": s["recommendedEnergy"],
+                    "guitarRmsDbfs": round(sec_gtr_rms, 2),
+                    "otherRmsDbfs": round(sec_oth_rms, 2),
                     "stems": {"guitar": g_name, "other": o_name},
                     "chords": s["chords"],
                 })
 
-            default_mix = "guitar_only" if oth_rms < -38.0 else "guitar_plus_keys"
+            default_mix = choose_default_stem_mix(gtr_rms, oth_rms)
             manifest = {
                 "schemaVersion": 1,
                 "id": vid,
@@ -928,10 +990,13 @@ def main() -> int:
                 "beatsPerBar": 4,
                 "tags": e["tags"],
                 "defaultStemMix": default_mix,
+                "guitarRmsDbfs": round(gtr_rms, 2),
+                "otherRmsDbfs": round(oth_rms, 2),
                 "notes": (
                     f"Auto-built from JamHunter scrape (chroma corr={e['chroma_corr']:.2f}) "
                     f"via mrt3-demix {args.profile}; Beat-1 {diag['mode']} locked "
-                    f"(shift={diag['shift_ms']:+.1f}ms, gtr={gtr_rms:.1f} dBFS, oth={oth_rms:.1f} dBFS)."
+                    f"(shift={diag['shift_ms']:+.1f}ms, margin={diag['stage_a_margin']:.2f}, "
+                    f"gtr={gtr_rms:.1f} dBFS, oth={oth_rms:.1f} dBFS)."
                 ),
                 "sections": json_sections,
             }
@@ -953,18 +1018,27 @@ def main() -> int:
                 })
                 audit_chunks.append(clip)
 
-            flag = " [LOW_CC50]" if diag["chroma50"] < 0.50 else ""
+            flags = []
+            if diag["chroma50"] < 0.50:
+                flags.append("[LOW_CC50]")
+            if diag.get("beat1_far"):
+                flags.append("[BEAT1_FAR]")
+            if diag.get("beat1_low_margin"):
+                flags.append("[BEAT1_MARGIN]")
+            flag = (" " + " ".join(flags)) if flags else ""
             print(
                 f"  [DONE] {vid} | {bpm:5.1f} BPM | {e['key']:2s} {e['mode']:10s} "
-                f"| {diag['mode']:13s} shift={diag['shift_ms']:+6.1f}ms cc50={diag['chroma50']:.3f} "
+                f"| {diag['mode']:13s} shift={diag['shift_ms']:+6.1f}ms margin={diag['stage_a_margin']:4.2f} "
+                f"cc50={diag['chroma50']:.3f} "
                 f"k1={diag['kick_b1']:4.1f} s1={diag['snare_b1']:4.1f} s2={diag['snare_b2']:5.1f} s3={diag['snare_b3']:5.1f} s4={diag['snare_b4']:5.1f} "
                 f"| {e['title'][:36]}{flag}"
             )
 
         if audit_chunks:
-            audit_wav = work_dir / "batch_seams_ear_audit.wav"
+            suffix = "_only" if only_ids else ""
+            audit_wav = work_dir / f"batch_seams_ear_audit{suffix}.wav"
             sf.write(audit_wav, np.clip(np.concatenate(audit_chunks, axis=0), -0.99, 0.99), SR, subtype="PCM_16")
-            (work_dir / "batch_seams_audit_index.json").write_text(json.dumps(audit_index, indent=2) + "\n")
+            (work_dir / f"batch_seams_audit_index{suffix}.json").write_text(json.dumps(audit_index, indent=2) + "\n")
             print(f"\nWrote {len(audit_chunks) * 6}s combined seam ear-audit WAV -> {audit_wav}")
 
         total_rl = len([p for p in args.out_dir.iterdir() if p.is_dir() and (p / "track.json").is_file()])
