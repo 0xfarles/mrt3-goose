@@ -50,12 +50,13 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     public static final double MANUAL_HOLD_SEC = 20.0;
     public static final double MANUAL_EASE_SEC = 8.0;
 
-    private record PresetDispatch(String presetId, boolean pinRoles) {
+    private record PresetDispatch(String presetId, boolean pinRoles, boolean takeover, String owner) {
     }
 
     private final MrtDriver driver;
     private final DoubleSupplier clockSeconds;
     private final Consumer<Runnable> deliver;
+    @SuppressWarnings("unused")
     private final Supplier<Set<MrtRole>> activeRolesSupplier;
     private final ScheduledExecutorService scheduler;
     private final List<Consumer<GlideSnapshot>> listeners = new CopyOnWriteArrayList<>();
@@ -76,6 +77,13 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     private double normalizedPos;
     private int activeStepIndex;
     private String activePresetId = "";
+
+    private long ownedPromptEpoch;
+    private boolean hasOwnedPromptEpoch;
+    private boolean nextTickRequiresTakeover;
+    private String supersededByOwner = "";
+    private String failedPresetId = "";
+    private double lastFailedAtSec = Double.NEGATIVE_INFINITY;
 
     private boolean manualOverrideActive;
     private double manualOverridePos;
@@ -122,7 +130,13 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             t.setDaemon(true);
             return t;
         });
-        this.presetCoalescer = new LatestOnly<>(this::sendCoalescedPreset);
+        this.presetCoalescer = new LatestOnly<>(
+                this::sendCoalescedPreset,
+                (older, newer) -> new PresetDispatch(
+                        newer.presetId(),
+                        newer.pinRoles(),
+                        older.takeover() || newer.takeover(),
+                        newer.takeover() ? newer.owner() : older.owner()));
         recomputePreviewLocked();
     }
 
@@ -242,15 +256,18 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             this.pendingEnergyTarget = Double.NaN;
             this.running = true;
             this.holding = false;
+            this.supersededByOwner = "";
+            this.failedPresetId = "";
             this.lastTickSec = now;
             ensureTickScheduledLocked();
             double targetPos0 = evaluateRawLfoPosLocked();
             if (config.smoothTransitions() && hadActivePreset && Math.abs(targetPos0 - prevPos) > 0.05) {
                 engageTransitionLocked(now, prevPos, config.transitionSec());
-                dispatch = evaluateAndDispatchLocked(now, false);
+                this.nextTickRequiresTakeover = true;
+                dispatch = evaluateAndDispatchLocked(now, false, true);
             } else {
                 this.transitionActive = false;
-                dispatch = evaluateAndDispatchLocked(now, true);
+                dispatch = evaluateAndDispatchLocked(now, true, true);
             }
             snap = snapshotLocked();
         }
@@ -266,6 +283,9 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             this.manualOverrideActive = false;
             this.transitionActive = false;
             this.rungWalkActive = false;
+            this.supersededByOwner = "";
+            this.failedPresetId = "";
+            this.nextTickRequiresTakeover = false;
             this.lastTickSec = Double.NaN;
             cancelTickLocked();
             snap = snapshotLocked();
@@ -283,6 +303,10 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 return;
             }
             this.holding = !this.holding;
+            if (!this.holding && !this.supersededByOwner.isBlank()) {
+                this.supersededByOwner = "";
+                this.nextTickRequiresTakeover = true;
+            }
             this.lastTickSec = clockSeconds.getAsDouble();
             snap = snapshotLocked();
         }
@@ -296,6 +320,10 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 return;
             }
             this.holding = hold;
+            if (!this.holding && !this.supersededByOwner.isBlank()) {
+                this.supersededByOwner = "";
+                this.nextTickRequiresTakeover = true;
+            }
             this.lastTickSec = clockSeconds.getAsDouble();
             snap = snapshotLocked();
         }
@@ -315,17 +343,20 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             this.manualOverrideActive = false;
             this.rungWalkActive = false;
             this.pendingEnergyTarget = Double.NaN;
+            this.supersededByOwner = "";
+            this.failedPresetId = "";
             double now = clockSeconds.getAsDouble();
             this.lastTickSec = now;
             recomputePreviewLocked();
             double homePos = evaluateRawLfoPosLocked();
             if (running && config.smoothTransitions() && Math.abs(homePos - prevPos) > 0.05) {
                 engageTransitionLocked(now, prevPos, config.transitionSec());
-                dispatch = evaluateAndDispatchLocked(now, false);
+                this.nextTickRequiresTakeover = true;
+                dispatch = evaluateAndDispatchLocked(now, false, true);
             } else {
                 this.transitionActive = false;
                 this.lastSwitchSec = Double.NEGATIVE_INFINITY;
-                dispatch = evaluateAndDispatchLocked(now, running);
+                dispatch = evaluateAndDispatchLocked(now, running, running);
             }
             snap = snapshotLocked();
         }
@@ -351,13 +382,14 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             this.pendingEnergyTarget = Double.NaN;
             this.transitionActive = false;
             this.rungWalkActive = false;
+            this.holding = false;
             if (!running) {
                 cancelTickLocked();
             }
             if (running) {
                 engageManualOverrideLocked(now, this.normalizedPos);
             }
-            dispatch = markDispatchLocked(steps.get(nextIdx));
+            dispatch = markDispatchLocked(steps.get(nextIdx), true, "ladder");
             snap = snapshotLocked();
         }
         dispatchOutsideLock(dispatch);
@@ -372,6 +404,12 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
      * stones over {@link GlideConfig#transitionSec()}; otherwise jumps immediately.
      */
     public void jumpToRung(int rungIndex) {
+        jumpToRung(rungIndex, "ladder");
+    }
+
+    /** Moves to a discrete rung index with an explicit bridge takeover {@code owner} label. */
+    public void jumpToRung(int rungIndex, String owner) {
+        String resolvedOwner = (owner == null || owner.isBlank()) ? "ladder" : owner.trim();
         PresetDispatch dispatch;
         GlideSnapshot snap;
         synchronized (this) {
@@ -385,6 +423,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             double now = clockSeconds.getAsDouble();
             this.pendingEnergyTarget = Double.NaN;
             this.transitionActive = false;
+            this.holding = false;
 
             boolean canWalkStones = config.smoothTransitions()
                     && config.useGlideStones()
@@ -410,7 +449,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                     engageManualOverrideLocked(now, this.normalizedPos);
                 }
                 ensureTickScheduledLocked();
-                dispatch = markDispatchLocked(steps.get(firstStep));
+                dispatch = markDispatchLocked(steps.get(firstStep), true, resolvedOwner);
             } else {
                 this.rungWalkActive = false;
                 if (!running) {
@@ -429,7 +468,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 if (running) {
                     engageManualOverrideLocked(now, this.normalizedPos);
                 }
-                dispatch = markDispatchLocked(rung.presetId());
+                dispatch = markDispatchLocked(rung.presetId(), true, resolvedOwner);
             }
             snap = snapshotLocked();
         }
@@ -503,7 +542,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                         walkPos = Math.max(0.0, Math.min(1.0,
                                 walkPos + meanPull + walkRng.nextGaussian() * stepScale));
                     }
-                    PresetDispatch lfoDispatch = evaluateAndDispatchLocked(now, false);
+                    PresetDispatch lfoDispatch = evaluateAndDispatchLocked(now, false, false);
                     if (lfoDispatch != null) {
                         dispatch = lfoDispatch;
                     }
@@ -680,7 +719,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                     ? rungWalkTargetPresetId
                     : steps.get(clampedTarget);
             if (!finalId.equals(activePresetId)) {
-                return markDispatchLocked(finalId);
+                return markDispatchLocked(finalId, false, "ladder");
             }
             return null;
         }
@@ -693,7 +732,7 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             }
             String stoneId = steps.get(nextStep);
             if (!stoneId.equals(activePresetId)) {
-                return markDispatchLocked(stoneId);
+                return markDispatchLocked(stoneId, false, "ladder");
             }
         }
         return null;
@@ -709,12 +748,13 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
         if (idx != activeStepIndex || !steps.get(idx).equals(activePresetId)) {
             this.activeStepIndex = idx;
             this.lastSwitchSec = nowSec;
-            return markDispatchLocked(steps.get(idx));
+            return markDispatchLocked(steps.get(idx), true, "ladder");
         }
         return null;
     }
 
-    private PresetDispatch evaluateAndDispatchLocked(double nowSec, boolean forceDispatch) {
+    private PresetDispatch evaluateAndDispatchLocked(
+            double nowSec, boolean forceDispatch, boolean takeover) {
         List<String> steps = stepsLocked();
         if (steps.isEmpty()) {
             return null;
@@ -761,20 +801,36 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             }
         }
 
-        if (forceDispatch || targetIdx != activeStepIndex || !steps.get(targetIdx).equals(activePresetId)) {
+        String targetPreset = steps.get(targetIdx);
+        boolean retryDue = !forceDispatch
+                && targetIdx == activeStepIndex
+                && targetPreset.equals(activePresetId)
+                && targetPreset.equals(failedPresetId)
+                && (nowSec - lastFailedAtSec) >= config.minDwellSec();
+
+        if (forceDispatch || targetIdx != activeStepIndex || !targetPreset.equals(activePresetId) || retryDue) {
             this.activeStepIndex = targetIdx;
             this.lastSwitchSec = nowSec;
-            return markDispatchLocked(steps.get(targetIdx));
+            if (retryDue) {
+                this.lastFailedAtSec = nowSec;
+            }
+            boolean isTakeover = takeover || this.nextTickRequiresTakeover;
+            return markDispatchLocked(targetPreset, isTakeover, "ladder");
         }
         return null;
     }
 
-    private PresetDispatch markDispatchLocked(String presetId) {
+    private PresetDispatch markDispatchLocked(String presetId, boolean takeover, String owner) {
         this.activePresetId = presetId == null ? "" : presetId;
+        this.failedPresetId = "";
+        if (takeover) {
+            this.supersededByOwner = "";
+            this.nextTickRequiresTakeover = false;
+        }
         if (driver == null || presetId == null || presetId.isBlank()) {
             return null;
         }
-        return new PresetDispatch(presetId, config.pinRoles());
+        return new PresetDispatch(presetId, config.pinRoles(), takeover, owner);
     }
 
     private void dispatchOutsideLock(PresetDispatch dispatch) {
@@ -787,41 +843,74 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
     }
 
     private boolean sendCoalescedPreset(PresetDispatch req, Runnable answered) {
-        Set<MrtRole> pinned = null;
-        if (req.pinRoles()) {
-            try {
-                pinned = activeRolesSupplier.get();
-            } catch (RuntimeException e) {
-                LOG.warn("activeRolesSupplier threw; dispatching unpinned preset", e);
+        Long ifEpoch = null;
+        if (!req.takeover()) {
+            synchronized (this) {
+                if (hasOwnedPromptEpoch) {
+                    ifEpoch = ownedPromptEpoch;
+                }
             }
         }
-        Set<MrtRole> finalPinned = pinned;
+        Long finalIfEpoch = ifEpoch;
         return driver.submit(
-                api -> api.selectPreset(req.presetId(), finalPinned),
+                api -> api.selectPreset(req.presetId(), null, req.pinRoles(), req.owner(), finalIfEpoch),
                 reply -> {
+                    handlePresetReply(req, reply);
                     synchronized (dispatchLock) {
                         answered.run();
                     }
-                    handlePresetReply(req.presetId(), reply);
                 });
     }
 
-    private void handlePresetReply(String presetId, MrtReply reply) {
-        boolean failed = reply == null || !reply.ok() || Boolean.FALSE.equals(reply.applied());
-        if (!failed) {
-            return;
-        }
-        LOG.warn("GlideEngine preset '{}' did not apply: {}",
-                presetId, reply == null ? "null reply" : reply.describe());
-        GlideSnapshot snap = null;
-        synchronized (this) {
-            if (presetId.equals(this.activePresetId)) {
-                this.activePresetId = "";
+    private void handlePresetReply(PresetDispatch req, MrtReply reply) {
+        if (reply != null && reply.superseded()) {
+            String newOwner = reply.promptOwner().isBlank() ? "external" : reply.promptOwner();
+            LOG.info("GlideEngine preset '{}' superseded by '{}' (epoch {})",
+                    req.presetId(), newOwner, reply.promptEpoch());
+            GlideSnapshot snap;
+            synchronized (this) {
+                this.supersededByOwner = newOwner;
+                this.holding = true;
+                this.rungWalkActive = false;
+                this.failedPresetId = "";
+                if (!running) {
+                    cancelTickLocked();
+                }
                 snap = snapshotLocked();
             }
-        }
-        if (snap != null) {
+            synchronized (dispatchLock) {
+                presetCoalescer.dropWaiting();
+            }
             deliverSnapshot(snap);
+            return;
+        }
+
+        boolean failed = reply == null || !reply.ok() || Boolean.FALSE.equals(reply.applied());
+        if (!failed) {
+            synchronized (this) {
+                if (req.takeover() && reply.promptEpoch() > 0) {
+                    this.ownedPromptEpoch = reply.promptEpoch();
+                    this.hasOwnedPromptEpoch = true;
+                }
+                this.supersededByOwner = "";
+                if (req.presetId().equals(this.failedPresetId)) {
+                    this.failedPresetId = "";
+                }
+            }
+            return;
+        }
+
+        LOG.warn("GlideEngine preset '{}' did not apply: {}",
+                req.presetId(), reply == null ? "null reply" : reply.describe());
+        synchronized (this) {
+            if (req.takeover() && reply != null && reply.promptEpoch() > 0) {
+                this.ownedPromptEpoch = reply.promptEpoch();
+                this.hasOwnedPromptEpoch = true;
+            }
+            if (req.presetId().equals(this.activePresetId)) {
+                this.failedPresetId = req.presetId();
+                this.lastFailedAtSec = clockSeconds.getAsDouble();
+            }
         }
     }
 
@@ -847,7 +936,8 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
                 sinceSwitch,
                 previewCurve,
                 phase,
-                transitionActive || rungWalkActive);
+                transitionActive || rungWalkActive,
+                supersededByOwner);
     }
 
     private void recomputePreviewLocked() {

@@ -78,6 +78,10 @@ public final class MrtBridgeServer implements AutoCloseable {
     private long nextCmdId;
     private String activeSessionId = "";
     private long pollEpoch;
+    private long promptEpoch;
+    private String promptOwner = "";
+    private String lastQueuedRolesCmd;
+    private long lastQueuedRolesMs;
     private String stateJson = "{}";
     private long stateSeq;
     private String telemetryJson = "{}";
@@ -366,6 +370,8 @@ public final class MrtBridgeServer implements AutoCloseable {
             if (!sid.isEmpty() && !sid.equals(activeSessionId)) {
                 // Fresh Hello A2A page load supersedes any prior session immediately
                 activeSessionId = sid;
+                promptEpoch++;
+                promptOwner = "";
                 stateJson = "{}";
                 telemetryJson = "{}";
                 stateSeq++;
@@ -431,9 +437,19 @@ public final class MrtBridgeServer implements AutoCloseable {
         String wantPrompt = null;
         String wantPresetId = null;
         boolean rejectIfLoading = false;
+        boolean isPromptWrite = false;
+        boolean isClaim = false;
+        String reqOwner = sanitizeOwner(q.get("owner"));
+        Long ifEpoch = null;
+        boolean keepRoles = false;
+        String explicitRolesCmd = null;
 
         switch (what) {
             case "status":
+                break;
+
+            case "claim":
+                isClaim = true;
                 break;
 
             case "prompt": {
@@ -443,17 +459,24 @@ public final class MrtBridgeServer implements AutoCloseable {
                     fail(ex, 400, "prompt is limited to 300 characters");
                     return;
                 }
+                isPromptWrite = true;
                 cmds.add(text.isEmpty()
                         ? "{\"type\":\"clearPrompt\"}"
                         : "{\"type\":\"textPrompt\",\"value\":" + quote(text) + "}");
                 wantPrompt = text;
-                if (q.containsKey("roles")) {
-                    String r = rolesCommand(q.get("roles"));
-                    if (r == null) {
-                        fail(ex, 400, "roles must be bass, drums, other, or auto");
-                        return;
+                if (q.containsKey("roles") && !q.get("roles").isBlank()) {
+                    String rawRoles = q.get("roles").trim();
+                    if ("keep".equalsIgnoreCase(rawRoles)) {
+                        keepRoles = true;
+                    } else {
+                        String r = rolesCommand(rawRoles);
+                        if (r == null) {
+                            fail(ex, 400, "roles must be bass, drums, other, auto, or keep");
+                            return;
+                        }
+                        explicitRolesCmd = r;
+                        cmds.add(r);
                     }
-                    cmds.add(r);
                 }
                 break;
             }
@@ -465,15 +488,35 @@ public final class MrtBridgeServer implements AutoCloseable {
                     fail(ex, 400, "invalid preset id");
                     return;
                 }
+                if (q.containsKey("if_epoch") && !q.get("if_epoch").isBlank()) {
+                    try {
+                        long parsedEpoch = Long.parseLong(q.get("if_epoch").trim());
+                        if (parsedEpoch < 0) {
+                            fail(ex, 400, "invalid if_epoch");
+                            return;
+                        }
+                        ifEpoch = parsedEpoch;
+                    } catch (NumberFormatException e) {
+                        fail(ex, 400, "invalid if_epoch");
+                        return;
+                    }
+                }
+                isPromptWrite = true;
                 wantPresetId = id;
                 cmds.add("{\"type\":\"selectPreset\",\"id\":" + quote(id) + "}");
                 if (q.containsKey("roles") && !q.get("roles").isBlank()) {
-                    String r = rolesCommand(q.get("roles"));
-                    if (r == null) {
-                        fail(ex, 400, "roles must be bass, drums, other, or auto");
-                        return;
+                    String rawRoles = q.get("roles").trim();
+                    if ("keep".equalsIgnoreCase(rawRoles)) {
+                        keepRoles = true;
+                    } else {
+                        String r = rolesCommand(rawRoles);
+                        if (r == null) {
+                            fail(ex, 400, "roles must be bass, drums, other, auto, or keep");
+                            return;
+                        }
+                        explicitRolesCmd = r;
+                        cmds.add(r);
                     }
-                    cmds.add(r);
                 }
                 break;
             }
@@ -496,6 +539,7 @@ public final class MrtBridgeServer implements AutoCloseable {
                     fail(ex, 400, "give ?set= with bass, drums, other (comma separated), or auto");
                     return;
                 }
+                explicitRolesCmd = r;
                 cmds.add(r);
                 break;
             }
@@ -578,9 +622,14 @@ public final class MrtBridgeServer implements AutoCloseable {
         String snapState;
         String snapTelemetry;
         boolean isConn;
+        long snapEpoch;
+        String snapOwner;
 
         synchronized (lock) {
-            if (!cmds.isEmpty()) {
+            if (isClaim) {
+                promptEpoch++;
+                promptOwner = reqOwner;
+            } else if (!cmds.isEmpty()) {
                 if (!connectedLocked()) {
                     fail(ex, 409, "Hello A2A is not connected. Start bridge first, then open Hello A2A.");
                     return;
@@ -589,8 +638,37 @@ public final class MrtBridgeServer implements AutoCloseable {
                     fail(ex, 409, "Hello A2A is currently loading a model; wait until load completes.");
                     return;
                 }
+                if (isPromptWrite) {
+                    if (ifEpoch != null) {
+                        if (promptEpoch != ifEpoch.longValue()) {
+                            String supersededBody = "{\"ok\":false,\"superseded\":true"
+                                    + ",\"connected\":" + connectedLocked()
+                                    + ",\"prompt_epoch\":" + promptEpoch
+                                    + ",\"prompt_owner\":" + quote(promptOwner)
+                                    + ",\"state\":" + stateJson
+                                    + ",\"telemetry\":" + telemetryJson
+                                    + "}\n";
+                            send(ex, 412, "application/json", supersededBody);
+                            return;
+                        }
+                    } else {
+                        promptEpoch++;
+                        promptOwner = reqOwner;
+                    }
+                }
+                List<String> effectiveCmds = new ArrayList<>(cmds);
+                long nowMs = System.currentTimeMillis();
+                if (keepRoles) {
+                    String keepCmd = resolveKeepRolesLocked(nowMs);
+                    if (keepCmd != null) {
+                        effectiveCmds.add(keepCmd);
+                    }
+                } else if (explicitRolesCmd != null) {
+                    lastQueuedRolesCmd = explicitRolesCmd;
+                    lastQueuedRolesMs = nowMs;
+                }
                 Set<Long> myIds = new HashSet<>();
-                for (String c : cmds) {
+                for (String c : effectiveCmds) {
                     long id = ++nextCmdId;
                     queue.add(new QueuedCmd(id, c));
                     myIds.add(id);
@@ -641,6 +719,8 @@ public final class MrtBridgeServer implements AutoCloseable {
             snapState = stateJson;
             snapTelemetry = telemetryJson;
             isConn = connectedLocked();
+            snapEpoch = promptEpoch;
+            snapOwner = promptOwner;
         }
 
         StringBuilder out = new StringBuilder("{\"ok\":").append(delivered);
@@ -651,10 +731,58 @@ public final class MrtBridgeServer implements AutoCloseable {
             out.append(",\"applied\":").append(applied);
         }
         out.append(",\"connected\":").append(isConn)
+                .append(",\"prompt_epoch\":").append(snapEpoch)
+                .append(",\"prompt_owner\":").append(quote(snapOwner))
                 .append(",\"state\":").append(snapState)
                 .append(",\"telemetry\":").append(snapTelemetry)
                 .append("}\n");
         send(ex, delivered ? 200 : 504, "application/json", out.toString());
+    }
+
+    private String resolveKeepRolesLocked(long nowMs) {
+        if (lastQueuedRolesCmd != null && (nowMs - lastQueuedRolesMs) <= 1000L) {
+            return lastQueuedRolesCmd;
+        }
+        return rolesCommandFromStateJson(stateJson);
+    }
+
+    private static String rolesCommandFromStateJson(String json) {
+        try {
+            JsonNode n = MAPPER.readTree(json);
+            if (n == null || !n.has("roles") || !n.get("roles").isArray()) {
+                return null;
+            }
+            List<String> roles = new ArrayList<>();
+            for (JsonNode r : n.get("roles")) {
+                if (r.isTextual()) {
+                    MrtRole parsed = MrtRole.byWireName(r.asText());
+                    if (parsed != null && !roles.contains(parsed.wireName())) {
+                        roles.add(parsed.wireName());
+                    }
+                }
+            }
+            StringBuilder sb = new StringBuilder("{\"type\":\"setRoles\",\"roles\":[");
+            for (int i = 0; i < roles.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(quote(roles.get(i)));
+            }
+            return sb.append("]}").toString();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String sanitizeOwner(String raw) {
+        if (raw == null) {
+            return "anon";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "anon";
+        }
+        return trimmed.length() > 64 ? trimmed.substring(0, 64) : trimmed;
     }
 
     private boolean connectedLocked() {
@@ -731,8 +859,20 @@ public final class MrtBridgeServer implements AutoCloseable {
     // --------------------------------------------------------------- helpers
 
     private void fail(HttpExchange ex, int code, String msg) throws IOException {
+        boolean conn;
+        long ep;
+        String own;
+        synchronized (lock) {
+            conn = connectedLocked();
+            ep = promptEpoch;
+            own = promptOwner;
+        }
         send(ex, code, "application/json",
-                "{\"ok\":false,\"error\":" + quote(msg) + ",\"connected\":" + isConnected() + "}\n");
+                "{\"ok\":false,\"error\":" + quote(msg)
+                        + ",\"connected\":" + conn
+                        + ",\"prompt_epoch\":" + ep
+                        + ",\"prompt_owner\":" + quote(own)
+                        + "}\n");
     }
 
     private static void send(HttpExchange ex, int code, String type, String body) throws IOException {

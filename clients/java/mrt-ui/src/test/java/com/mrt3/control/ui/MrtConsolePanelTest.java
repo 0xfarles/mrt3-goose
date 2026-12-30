@@ -632,4 +632,98 @@ class MrtConsolePanelTest {
             }
         }
     }
+
+    @Test
+    void ladderPanelDoesNotShowRouletteMorphSlotAsActiveLadderRung(@TempDir Path emptyPresets) throws Exception {
+        FakeMrtApi api = new FakeMrtApi();
+        api.registerPreset(new com.mrt3.control.model.MrtPreset(
+                "glide_roulette_morph_a",
+                "Gliding -> Roulette: Madhuvan (1/6)",
+                java.util.EnumSet.allOf(MrtRole.class),
+                false,
+                true));
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, () -> 0.0, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, () -> 0.0, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                // Click Quiet rung so ladder has a known active rung label
+                SwingUtilities.invokeAndWait(() -> panel.ladderPanel().rungPads().get(0).doClick());
+                driver.awaitIdle();
+                flushEdt();
+                assertTrue(panel.ladderPanel().rungPads().get(0).isActive());
+
+                // Now bridge reports a roulette morph slot live
+                driver.submit(a -> a.selectPreset("glide_roulette_morph_a", null));
+                driver.awaitIdle();
+                flushEdt();
+
+                for (var pad : panel.ladderPanel().rungPads()) {
+                    assertFalse(pad.isActive(),
+                            "Roulette morph slot must not highlight ladder rung " + pad.rung.label());
+                }
+                String lbl = panel.ladderPanel().activePromptLabelText();
+                assertTrue(lbl.contains("Gliding -> Roulette:"),
+                        "Expected roulette morph title, got: " + lbl);
+                assertFalse(lbl.contains("Quiet"),
+                        "Roulette morph slot must not be labeled as ladder rung Quiet: " + lbl);
+            } finally {
+                panel.close();
+                flushEdt();
+            }
+        }
+    }
+
+    @Test
+    void externalPromptTakeoverStopsGlideAndConsolePresetClickUsesOwnerAndKeepRoles(@TempDir Path emptyPresets)
+            throws Exception {
+        FakeMrtApi api = new FakeMrtApi();
+        api.roles(java.util.Set.of()); // Auto roles on bridge
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, () -> 0.0, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, () -> 0.0, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                // Start glide, then call beginExternalPromptTakeover() -> stops GlideEngine cleanly
+                SwingUtilities.invokeAndWait(glide::start);
+                driver.awaitIdle();
+                flushEdt();
+                assertTrue(glide.snapshot().running());
+
+                SwingUtilities.invokeAndWait(panel::beginExternalPromptTakeover);
+                flushEdt();
+                assertFalse(glide.snapshot().running(),
+                        "beginExternalPromptTakeover() must stop GlideEngine (F4 item 6)");
+
+                // Console preset click sends owner=console-preset and roles=keep (preserving Auto roles)
+                SwingUtilities.invokeAndWait(() -> panel.ladderPanel().randomPresetButton().doClick());
+                driver.awaitIdle();
+                flushEdt();
+                assertEquals("console-preset", api.status().promptOwner());
+                assertTrue(api.status().state().roles().isEmpty(),
+                        "Console preset click with Pin Roles on must send roles=keep and preserve Auto roles");
+                assertTrue(api.recordedCalls().stream().anyMatch(
+                        c -> c.contains("roles=keep") && c.contains("owner=console-preset")));
+            } finally {
+                panel.close();
+                flushEdt();
+            }
+        }
+    }
 }

@@ -1119,6 +1119,224 @@ def test_codebook_extraction_config_resolution_and_rvq_verification(tmp_path: Pa
     assert abs(float(np.linalg.norm(decoded)) - 1.0) < 1e-5
 
 
+def test_python_morph_uses_epoch_keep_roles_412_and_cancel_morph_endpoint(tmp_path: Path) -> None:
+    """WP4.5 / F2 & F3: owner=roulette, if_epoch, roles=keep, 412 -> superseded, /api/cancel_morph, status morph block."""
+    import threading
+    import time
+    from urllib.parse import parse_qs, urlparse
+
+    quiet_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_01_quiet_jam__s001"
+    loud_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_02_peak_jam__s001"
+    sr = TARGET_SAMPLE_RATE
+    t = np.arange(14 * sr, dtype=np.float64) / float(sr)
+    for sdir, amp in ((quiet_dir, 0.04), (loud_dir, 0.45)):
+        sig = (amp * np.sin(2.0 * np.pi * 110.0 * t))[:, None]
+        stereo = np.repeat(sig, 2, axis=1).astype(np.float32)
+        write_pcm_48k(sdir / "drums.wav", stereo, subtype="PCM_16")
+        write_pcm_48k(sdir / "bass.wav", stereo * 0.5, subtype="PCM_16")
+        write_pcm_48k(sdir / "other.wav", stereo * 0.25, subtype="PCM_16")
+
+    store = PromptIndexStore(tmp_path / "wp4.sqlite")
+    store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    with store._connect() as conn:
+        tracks = {
+            str(r[1]): str(r[0])
+            for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
+        }
+    quiet_id = next(tid for name, tid in tracks.items() if "Quiet" in name)
+    loud_id = next(tid for name, tid in tracks.items() if "Peak" in name)
+
+    presets_dir = tmp_path / "a2a_presets"
+    bridge_epoch = 10
+    bridge_owner = "anon"
+    live_pid = ""
+    live_title = ""
+    live_toks: list[int] = []
+    seen_preset_urls: list[str] = []
+    supersede_after_push: list[int] = []
+    lock = threading.Lock()
+
+    def epoch_bridge_http(url: str, timeout: float) -> tuple[int, str]:
+        nonlocal bridge_epoch, bridge_owner, live_pid, live_title, live_toks
+        parsed = urlparse(url)
+        qs = parse_qs(parsed.query)
+        with lock:
+            if parsed.path == "/api/status":
+                return (
+                    200,
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "connected": True,
+                            "prompt_epoch": bridge_epoch,
+                            "prompt_owner": bridge_owner,
+                            "state": {
+                                "model": "mrt3_custom",
+                                "roles": ["bass", "drums"],
+                                "promptId": live_pid,
+                                "prompt": live_title,
+                                "mulanTokens": live_toks,
+                                "knobs": {"style_resolution": 4.0},
+                            },
+                        }
+                    ),
+                )
+            seen_preset_urls.append(url)
+            if_epoch_raw = qs.get("if_epoch", [None])[0]
+            if if_epoch_raw is not None:
+                if int(if_epoch_raw) != bridge_epoch:
+                    return (
+                        412,
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "superseded": True,
+                                "connected": True,
+                                "prompt_epoch": bridge_epoch,
+                                "prompt_owner": bridge_owner,
+                            }
+                        ),
+                    )
+            else:
+                bridge_epoch += 1
+                bridge_owner = qs.get("owner", ["anon"])[0]
+            pid = qs["id"][0]
+            data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+            live_pid = pid
+            live_title = data["title"]
+            live_toks = data["tokens"]
+            if supersede_after_push and len(seen_preset_urls) == supersede_after_push[0]:
+                # Simulate external takeover bumping bridge epoch while status still lags!
+                bridge_epoch += 1
+                bridge_owner = "console-preset"
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "delivered": True,
+                        "prompt_epoch": bridge_epoch,
+                        "prompt_owner": bridge_owner,
+                        "state": {
+                            "promptId": live_pid,
+                            "prompt": live_title,
+                            "mulanTokens": live_toks,
+                        },
+                    }
+                ),
+            )
+
+    app = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved",
+        presets_dir=presets_dir,
+        style_encoder=_FakeStyleEncoder(),
+        http_get=epoch_bridge_http,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
+        default_smooth_morph=True,
+        default_morph_sec=0.1,
+        default_morph_steps=5,
+    )
+
+    # 1. Direct push uses owner=roulette and roles=keep (since bridge reports prompt_epoch)
+    r1 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0, pin_roles=True)
+    assert r1["sent_live"] is True
+    assert "owner=roulette" in seen_preset_urls[-1]
+    assert "roles=keep" in seen_preset_urls[-1]
+    assert "if_epoch=" not in seen_preset_urls[-1]
+
+    # 2. Morph where stone 2 succeeds and bridge epoch bumps before stone 3 -> stone 3 gets 412,
+    # worker exits cleanly with NO fallback push and state == "superseded"
+    start_url_idx = len(seen_preset_urls)
+    supersede_after_push.append(start_url_idx + 2)  # bump epoch right after stone 2
+    r2 = app.send_to_a2a(track_id=loud_id, start_sec=0.0, pin_roles=True)
+    assert r2["morphing"] is True
+    assert app.wait_for_morph(timeout=3.0) is True
+    morph_urls = seen_preset_urls[start_url_idx:]
+    assert len(morph_urls) == 3, f"Expected stone1, stone2, 412-stone3 only (no fallback); got {morph_urls}"
+    assert "owner=roulette" in morph_urls[0] and "if_epoch=" not in morph_urls[0]
+    assert "roles=keep" in morph_urls[0]
+    assert "if_epoch=" in morph_urls[1] and "roles=keep" in morph_urls[1]
+    assert "if_epoch=" in morph_urls[2]
+    assert app.morph_status()["state"] == "superseded"
+
+    # 3. HTTP routes: GET /api/a2a/status includes morph block; POST /api/cancel_morph stop & finish
+    class _FakeServer:
+        def __init__(self, app_inst: PromptRouletteApp) -> None:
+            self.app = app_inst
+            self.allow_non_loopback = False
+
+    def _dispatch(method: str, path: str, body: bytes = b"") -> tuple[int, dict[str, object]]:
+        h = _PromptRouletteHandler.__new__(_PromptRouletteHandler)
+        h.server = _FakeServer(app)  # type: ignore[assignment]
+        h.path = path
+        h.request_version = "HTTP/1.1"
+        h.client_address = ("127.0.0.1", 12345)
+        msg = Message()
+        msg["Host"] = "127.0.0.1:8765"
+        if method == "POST":
+            msg["Content-Type"] = "application/json"
+            msg["Content-Length"] = str(len(body))
+        h.headers = msg
+        h.rfile = io.BytesIO(body)
+        h.wfile = io.BytesIO()
+        codes: list[int] = []
+        h.send_response = lambda code, _m=None: codes.append(int(code))  # type: ignore[method-assign]
+        h.send_header = lambda _k, _v: None  # type: ignore[method-assign]
+        h.end_headers = lambda: None  # type: ignore[method-assign]
+        getattr(h, f"do_{method}")()
+        return codes[0], json.loads(h.wfile.getvalue().decode("utf-8"))
+
+    code_st, st_body = _dispatch("GET", "/api/a2a/status")
+    assert code_st == 200
+    assert "morph" in st_body and st_body["morph"]["state"] == "superseded"  # type: ignore[index]
+
+    # Cancel when idle is idempotent and returns was_active=False
+    code_idle, idle_body = _dispatch("POST", "/api/cancel_morph", b'{"mode":"stop"}')
+    assert code_idle == 200
+    assert idle_body["ok"] is True
+    assert idle_body["was_active"] is False
+
+    # Start a slow morph, cancel with mode="stop"
+    supersede_after_push.clear()
+    app.send_to_a2a(track_id=quiet_id, start_sec=0.0, smooth_morph=False)
+    r_slow = app.send_to_a2a(
+        track_id=loud_id, start_sec=0.0, smooth_morph=True, morph_sec=1.0, morph_steps=5
+    )
+    assert r_slow["morphing"] is True
+    code_stop, stop_body = _dispatch(
+        "POST", "/api/cancel_morph", b'{"mode":"stop","reason":"rung click"}'
+    )
+    assert code_stop == 200
+    assert stop_body["ok"] is True
+    assert stop_body["was_active"] is True
+    assert stop_body["mode"] == "stop"
+    assert stop_body["target_preset_id"] == LIVE_AUDITION_PRESET_ID
+    assert stop_body["live_preset_id"] == MORPH_SLOT_A_ID
+    count_after_stop = len(seen_preset_urls)
+    assert app.wait_for_morph(timeout=3.0) is True
+    time.sleep(0.25)
+    assert len(seen_preset_urls) == count_after_stop
+
+    # Start another slow morph, cancel with mode="finish" -> pushes final target as takeover
+    app.send_to_a2a(track_id=quiet_id, start_sec=0.0, smooth_morph=False)
+    r_fin = app.send_to_a2a(
+        track_id=loud_id, start_sec=0.0, smooth_morph=True, morph_sec=1.0, morph_steps=5
+    )
+    assert r_fin["morphing"] is True
+    code_fin, fin_body = _dispatch("POST", "/api/cancel_morph", b'{"mode":"finish"}')
+    assert code_fin == 200
+    assert fin_body["ok"] is True
+    assert fin_body["was_active"] is True
+    assert fin_body["mode"] == "finish"
+    assert fin_body["live_preset_id"] == LIVE_AUDITION_PRESET_ID
+    assert live_pid == LIVE_AUDITION_PRESET_ID
+    assert live_toks == r_fin["tokens"]
+    assert app.wait_for_morph(timeout=3.0) is True
+
+
 def test_morph_push_failure_falls_back_to_final_target_and_records_failed_state(
     tmp_path: Path,
 ) -> None:

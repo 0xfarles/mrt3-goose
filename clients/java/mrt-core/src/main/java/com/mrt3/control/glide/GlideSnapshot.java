@@ -16,7 +16,8 @@ public record GlideSnapshot(
         double secondsSinceLastSwitch,
         double[] previewCurve,
         double phase,
-        boolean transitioning) {
+        boolean transitioning,
+        String supersededByOwner) {
 
     public GlideSnapshot(
             boolean running,
@@ -34,7 +35,8 @@ public record GlideSnapshot(
                 activePresetId, activeRungLabel, elapsedSec, secondsSinceLastSwitch,
                 previewCurve,
                 config == null ? 0.0 : elapsedSec / Math.max(1.0, config.periodSec()),
-                false);
+                false,
+                "");
     }
 
     public GlideSnapshot(
@@ -52,13 +54,33 @@ public record GlideSnapshot(
             double phase) {
         this(running, holding, config, normalizedPos, activeStepIndex, totalSteps,
                 activePresetId, activeRungLabel, elapsedSec, secondsSinceLastSwitch,
-                previewCurve, phase, false);
+                previewCurve, phase, false, "");
+    }
+
+    public GlideSnapshot(
+            boolean running,
+            boolean holding,
+            GlideConfig config,
+            double normalizedPos,
+            int activeStepIndex,
+            int totalSteps,
+            String activePresetId,
+            String activeRungLabel,
+            double elapsedSec,
+            double secondsSinceLastSwitch,
+            double[] previewCurve,
+            double phase,
+            boolean transitioning) {
+        this(running, holding, config, normalizedPos, activeStepIndex, totalSteps,
+                activePresetId, activeRungLabel, elapsedSec, secondsSinceLastSwitch,
+                previewCurve, phase, transitioning, "");
     }
 
     public GlideSnapshot {
         activePresetId = activePresetId == null ? "" : activePresetId;
         activeRungLabel = activeRungLabel == null ? "" : activeRungLabel;
         previewCurve = previewCurve == null ? new double[0] : previewCurve.clone();
+        supersededByOwner = supersededByOwner == null ? "" : supersededByOwner;
     }
 
     @Override

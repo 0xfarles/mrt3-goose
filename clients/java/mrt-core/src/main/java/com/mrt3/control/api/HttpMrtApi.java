@@ -65,8 +65,28 @@ public final class HttpMrtApi implements MrtApi {
     }
 
     @Override
+    public MrtReply prompt(String text, String owner) {
+        return get(promptPath(text, owner));
+    }
+
+    @Override
     public MrtReply selectPreset(String presetId, Set<MrtRole> pinnedRoles) {
         return get(presetPath(presetId, pinnedRoles));
+    }
+
+    @Override
+    public MrtReply selectPreset(
+            String presetId,
+            Set<MrtRole> pinnedRoles,
+            boolean keepRoles,
+            String owner,
+            Long ifEpoch) {
+        return get(presetPath(presetId, pinnedRoles, keepRoles, owner, ifEpoch));
+    }
+
+    @Override
+    public MrtReply claim(String owner) {
+        return get(claimPath(owner));
     }
 
     @Override
@@ -141,15 +161,48 @@ public final class HttpMrtApi implements MrtApi {
     // --------------------------------------------------------- pure builders
 
     public static String promptPath(String text) {
-        return "/api/prompt?text=" + encode(text == null ? "" : text);
+        return promptPath(text, null);
+    }
+
+    public static String promptPath(String text, String owner) {
+        String base = "/api/prompt?text=" + encode(text == null ? "" : text);
+        if (owner != null && !owner.isBlank()) {
+            base += "&owner=" + encode(owner.trim());
+        }
+        return base;
     }
 
     public static String presetPath(String presetId, Set<MrtRole> pinnedRoles) {
-        String base = "/api/preset?id=" + encode(presetId == null ? "" : presetId);
-        if (pinnedRoles == null) {
-            return base;
+        return presetPath(presetId, pinnedRoles, false, null, null);
+    }
+
+    public static String presetPath(
+            String presetId,
+            Set<MrtRole> pinnedRoles,
+            boolean keepRoles,
+            String owner,
+            Long ifEpoch) {
+        StringBuilder sb = new StringBuilder("/api/preset?id=")
+                .append(encode(presetId == null ? "" : presetId));
+        if (keepRoles) {
+            sb.append("&roles=keep");
+        } else if (pinnedRoles != null) {
+            sb.append("&roles=").append(encode(rolesQueryValue(pinnedRoles)));
         }
-        return base + "&roles=" + encode(rolesQueryValue(pinnedRoles));
+        if (owner != null && !owner.isBlank()) {
+            sb.append("&owner=").append(encode(owner.trim()));
+        }
+        if (ifEpoch != null) {
+            sb.append("&if_epoch=").append(ifEpoch.longValue());
+        }
+        return sb.toString();
+    }
+
+    public static String claimPath(String owner) {
+        if (owner == null || owner.isBlank()) {
+            return "/api/claim";
+        }
+        return "/api/claim?owner=" + encode(owner.trim());
     }
 
     public static String modelPath(String modelName) {
@@ -211,11 +264,18 @@ public final class HttpMrtApi implements MrtApi {
         }
 
         boolean ok = root.path("ok").asBoolean(false);
+        boolean superseded = root.path("superseded").asBoolean(false) || httpStatus == 412;
+        long promptEpoch = root.path("prompt_epoch").asLong(0L);
+        String promptOwner = root.path("prompt_owner").asText("");
         String error = root.path("error").isTextual() ? root.path("error").asText() : null;
         if (!ok && (error == null || error.isBlank())) {
-            error = httpStatus == 504
-                    ? "Hello A2A did not take the command (HTTP 504)"
-                    : "request refused (HTTP " + httpStatus + ")";
+            if (superseded) {
+                error = promptOwner.isBlank() ? "superseded" : ("superseded by " + promptOwner);
+            } else {
+                error = httpStatus == 504
+                        ? "Hello A2A did not take the command (HTTP 504)"
+                        : "request refused (HTTP " + httpStatus + ")";
+            }
         }
         boolean connected = root.path("connected").asBoolean(false);
         Boolean applied = root.has("applied") && root.get("applied").isBoolean()
@@ -223,7 +283,8 @@ public final class HttpMrtApi implements MrtApi {
                 : null;
         MrtTelemetry telemetry = parseTelemetry(root.get("telemetry"));
         MrtState state = parseState(root.get("state"), telemetry);
-        return new MrtReply(true, httpStatus, ok, ok ? null : error, connected, applied, state, raw);
+        return new MrtReply(true, httpStatus, ok, ok ? null : error, connected, applied, state, raw,
+                superseded, promptEpoch, promptOwner);
     }
 
     private static MrtTelemetry parseTelemetry(JsonNode node) {

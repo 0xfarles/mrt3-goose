@@ -664,9 +664,19 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         this.presetStyleDipEnabled = enabled;
     }
 
+    /**
+     * Prepares the console for an external prompt takeover (e.g. Practice Studio's
+     * Prompt Roulette Random action): stops {@link GlideEngine} and cancels any
+     * active preset Style Strength dip.
+     */
+    public void beginExternalPromptTakeover() {
+        cancelPresetDipState();
+        glideEngine.stop();
+    }
+
     private void onPresetSelected(String presetId) {
         glideEngine.stop();
-        Set<MrtRole> pinned = ladderPanel.isPinRolesSelected() ? knobDeck.activeRoles() : null;
+        boolean pinRoles = ladderPanel.isPinRolesSelected();
         boolean smooth = glideEngine.config().smoothTransitions();
         MrtState st = (lastReply != null && lastReply.reachable() && lastReply.connected())
                 ? lastReply.state()
@@ -680,7 +690,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         if (!presetStyleDipEnabled || !smooth || st == null || liveStyle <= PRESET_DIP_STYLE_FLOOR + 0.10) {
             presetTransitionGen++;
             presetDipRestoreStyle = null;
-            dispatchPresetNow(presetId, pinned, null);
+            dispatchPresetNow(presetId, pinRoles, null, null);
             return;
         }
 
@@ -689,6 +699,14 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         double totalSec = glideEngine.config().transitionSec();
         double dipSec = Math.max(0.5, totalSec * 0.35);
         double bloomSec = Math.max(0.5, totalSec * 0.65);
+
+        // Claim prompt ownership immediately so any running morph stops before the dip finishes
+        var claimEpochRef = new java.util.concurrent.atomic.AtomicReference<Long>();
+        driver.submit(api -> api.claim("console-preset"), claimReply -> {
+            if (claimReply != null && claimReply.ok() && claimReply.promptEpoch() > 0) {
+                claimEpochRef.set(claimReply.promptEpoch());
+            }
+        });
 
         knobGlideEngine.transitionTo(
                 Map.of(MrtKnob.STYLE_STRENGTH, PRESET_DIP_STYLE_FLOOR),
@@ -700,7 +718,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                     if (!Boolean.TRUE.equals(completed) || closed || presetTransitionGen != myGen) {
                         return;
                     }
-                    dispatchPresetNow(presetId, pinned, () -> runOnEdt(() -> {
+                    dispatchPresetNow(presetId, pinRoles, claimEpochRef.get(), () -> runOnEdt(() -> {
                         if (closed || presetTransitionGen != myGen) {
                             return;
                         }
@@ -719,26 +737,28 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 }));
     }
 
-    private void dispatchPresetNow(String presetId, Set<MrtRole> pinned, Runnable afterApplied) {
-        driver.submit(api -> api.selectPreset(presetId, pinned), reply -> runOnEdt(() -> {
-            if (closed) {
-                return;
-            }
-            if (!reply.ok()) {
-                setActionMessage("Failed to select preset: " + reply.describe());
-            } else if (Boolean.FALSE.equals(reply.applied())) {
-                setActionMessage("Preset '" + presetId + "' was not applied by Hello A2A");
-            } else {
-                setActionMessage("");
-            }
-            if (afterApplied != null) {
-                afterApplied.run();
-            }
-        }));
+    private void dispatchPresetNow(String presetId, boolean pinRoles, Long ifEpoch, Runnable afterApplied) {
+        driver.submit(
+                api -> api.selectPreset(presetId, null, pinRoles, "console-preset", ifEpoch),
+                reply -> runOnEdt(() -> {
+                    if (closed) {
+                        return;
+                    }
+                    if (!reply.ok()) {
+                        setActionMessage("Failed to select preset: " + reply.describe());
+                    } else if (Boolean.FALSE.equals(reply.applied())) {
+                        setActionMessage("Preset '" + presetId + "' was not applied by Hello A2A");
+                    } else {
+                        setActionMessage("");
+                    }
+                    if (afterApplied != null) {
+                        afterApplied.run();
+                    }
+                }));
     }
 
     private void onSendTextPrompt(String text) {
-        runSimple("set prompt", api -> api.prompt(text));
+        runSimple("set prompt", api -> api.prompt(text, "text"));
     }
 
     private void applyLiveDefaults() {

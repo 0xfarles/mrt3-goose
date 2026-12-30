@@ -234,6 +234,8 @@ final class GlideControlPanel extends JPanel {
 
         if (snap == null || !hasSteps) {
             detailLabel.setText("No steps");
+        } else if (holding && !snap.supersededByOwner().isBlank()) {
+            detailLabel.setText("Paused — taken over by " + snap.supersededByOwner());
         } else if (running && snap.transitioning()) {
             detailLabel.setText(String.format(Locale.ROOT, "t=%.0fs • morphing", snap.elapsedSec()));
         } else if (running) {

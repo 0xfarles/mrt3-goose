@@ -259,4 +259,161 @@ class MrtBridgeServerContractTest {
             assertTrue(kPath.contains("auto_inc_sub_sub_variant=0.000"));
         }
     }
+
+    @Test
+    void promptEpochArbitrationAndRolesKeepContract(@TempDir Path uiDir) throws Exception {
+        try (MrtBridgeServer server = new MrtBridgeServer(uiDir, 0, false, true)) {
+            server.setTimeoutsForTest(400L, 200L);
+            server.start();
+            HttpClient rawHttp = HttpClient.newHttpClient();
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+
+            rawHttp.send(
+                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/__bridge/state?sid=s1"))
+                            .POST(HttpRequest.BodyPublishers.ofString(READY_STATE)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+
+            // 1. /api/status carries prompt_epoch and prompt_owner
+            HttpResponse<String> st0 = rawHttp.send(
+                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/status")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, st0.statusCode());
+            var st0Json = mapper.readTree(st0.body());
+            assertTrue(st0Json.has("prompt_epoch"), "Status must include prompt_epoch: " + st0.body());
+            assertTrue(st0Json.has("prompt_owner"), "Status must include prompt_owner: " + st0.body());
+            long e0 = st0Json.get("prompt_epoch").asLong();
+
+            // Background fake Hello A2A page that records every command batch it pulls
+            List<String> batches = new CopyOnWriteArrayList<>();
+            var stopPoller = new java.util.concurrent.atomic.AtomicBoolean(false);
+            Thread fakePage = new Thread(() -> {
+                while (!stopPoller.get()) {
+                    try {
+                        HttpResponse<String> r = rawHttp.send(
+                                HttpRequest.newBuilder(URI.create(server.baseUrl() + "/__bridge/next?sid=s1"))
+                                        .GET().build(),
+                                HttpResponse.BodyHandlers.ofString());
+                        String b = r.body();
+                        if (b != null && !b.equals("[]")) {
+                            batches.add(b);
+                            // If selectPreset was delivered, report matching promptId in state
+                            var arr = mapper.readTree(b);
+                            for (var cmd : arr) {
+                                if ("selectPreset".equals(cmd.path("type").asText())) {
+                                    String pid = cmd.path("id").asText();
+                                    rawHttp.send(
+                                            HttpRequest.newBuilder(URI.create(server.baseUrl() + "/__bridge/state?sid=s1"))
+                                                    .POST(HttpRequest.BodyPublishers.ofString(
+                                                            READY_STATE.replace("pocket_peak", pid)))
+                                                    .build(),
+                                            HttpResponse.BodyHandlers.ofString());
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            });
+            fakePage.setDaemon(true);
+            fakePage.start();
+            Thread.sleep(60);
+
+            try {
+                // 2. Takeover with owner=roulette increments epoch
+                HttpResponse<String> r1 = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(
+                                server.baseUrl() + "/api/preset?id=stone1&owner=roulette")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, r1.statusCode());
+                var j1 = mapper.readTree(r1.body());
+                long e1 = j1.get("prompt_epoch").asLong();
+                assertEquals(e0 + 1, e1);
+                assertEquals("roulette", j1.get("prompt_owner").asText());
+
+                // 3. Continuation with matching if_epoch succeeds and keeps epoch unchanged
+                HttpResponse<String> r2 = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(
+                                server.baseUrl() + "/api/preset?id=stone2&owner=roulette&if_epoch=" + e1))
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, r2.statusCode());
+                assertEquals(e1, mapper.readTree(r2.body()).get("prompt_epoch").asLong());
+
+                // 4. Takeover by console-preset increments epoch to e2
+                HttpResponse<String> r3 = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(
+                                server.baseUrl() + "/api/preset?id=user_pick&owner=console-preset"))
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, r3.statusCode());
+                long e2 = mapper.readTree(r3.body()).get("prompt_epoch").asLong();
+                assertEquals(e1 + 1, e2);
+                assertEquals("console-preset", mapper.readTree(r3.body()).get("prompt_owner").asText());
+
+                // 5. Stale continuation with if_epoch=e1 returns HTTP 412 superseded and queues NOTHING
+                int batchesBeforeStale = batches.size();
+                HttpResponse<String> stale = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(
+                                server.baseUrl() + "/api/preset?id=stone3&owner=roulette&if_epoch=" + e1))
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(412, stale.statusCode());
+                var staleJson = mapper.readTree(stale.body());
+                assertFalse(staleJson.get("ok").asBoolean());
+                assertTrue(staleJson.get("superseded").asBoolean());
+                assertEquals(e2, staleJson.get("prompt_epoch").asLong());
+                assertEquals("console-preset", staleJson.get("prompt_owner").asText());
+                Thread.sleep(50);
+                assertEquals(batchesBeforeStale, batches.size(),
+                        "Stale if_epoch request must queue nothing");
+
+                // 6. /api/claim increments epoch without queueing any commands
+                int batchesBeforeClaim = batches.size();
+                HttpResponse<String> claim = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/claim?owner=ladder"))
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, claim.statusCode());
+                var claimJson = mapper.readTree(claim.body());
+                assertTrue(claimJson.get("ok").asBoolean());
+                long e3 = claimJson.get("prompt_epoch").asLong();
+                assertEquals(e2 + 1, e3);
+                assertEquals("ladder", claimJson.get("prompt_owner").asText());
+                Thread.sleep(50);
+                assertEquals(batchesBeforeClaim, batches.size(), "/api/claim must queue nothing");
+
+                // 7. /api/prompt with owner=text increments epoch
+                HttpResponse<String> promptResp = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(
+                                server.baseUrl() + "/api/prompt?text=dark+funk&owner=text")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, promptResp.statusCode());
+                var promptJson = mapper.readTree(promptResp.body());
+                assertEquals(e3 + 1, promptJson.get("prompt_epoch").asLong());
+                assertEquals("text", promptJson.get("prompt_owner").asText());
+
+                // 8. roles=keep resolves to the last commanded roles (within 1s) even before state updates
+                HttpResponse<String> roleSet = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/roles?set=auto"))
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, roleSet.statusCode());
+                int idxBeforeKeep = batches.size();
+                HttpResponse<String> keepResp = rawHttp.send(
+                        HttpRequest.newBuilder(URI.create(
+                                server.baseUrl() + "/api/preset?id=keep_test&roles=keep&owner=ladder"))
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, keepResp.statusCode());
+                assertTrue(batches.size() > idxBeforeKeep);
+                String keepBatch = batches.get(batches.size() - 1);
+                assertTrue(keepBatch.contains("\"type\":\"selectPreset\",\"id\":\"keep_test\""), keepBatch);
+                assertTrue(keepBatch.contains("\"type\":\"setRoles\",\"roles\":[]"),
+                        "roles=keep must resolve to recently queued Auto roles: " + keepBatch);
+            } finally {
+                stopPoller.set(true);
+            }
+        }
+    }
 }

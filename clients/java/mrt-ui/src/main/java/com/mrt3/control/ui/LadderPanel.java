@@ -264,7 +264,7 @@ final class LadderPanel extends JPanel {
             if (state != null) {
                 this.activePresetId = !state.promptId().isBlank() ? state.promptId() : glidePresetId;
                 String shownName;
-                if (PresetStore.isGlideStone(this.activePresetId) && !this.activeGlideRungLabel.isBlank()) {
+                if (PresetStore.isLadderGlideStone(this.activePresetId) && !this.activeGlideRungLabel.isBlank()) {
                     shownName = this.activeGlideRungLabel + " (" + this.activeGlideStepBadge + ")";
                 } else if (!state.prompt().isBlank()) {
                     String kind = state.promptKind().isBlank() ? "" : " (" + state.promptKind() + ")";
@@ -382,10 +382,10 @@ final class LadderPanel extends JPanel {
     }
 
     private void highlightActiveRung() {
-        boolean isStone = PresetStore.isGlideStone(activePresetId);
+        boolean isLadderStone = PresetStore.isLadderGlideStone(activePresetId);
         for (RungPad pad : rungPads) {
             boolean exact = !activePresetId.isBlank() && activePresetId.equals(pad.rung.presetId());
-            boolean viaGlide = isStone && !activeGlideRungLabel.isBlank()
+            boolean viaGlide = isLadderStone && !activeGlideRungLabel.isBlank()
                     && activeGlideRungLabel.equalsIgnoreCase(pad.rung.label());
             pad.setActive(exact || viaGlide);
         }
@@ -430,6 +430,10 @@ final class LadderPanel extends JPanel {
 
     JButton randomPresetButton() {
         return randomPresetBtn;
+    }
+
+    String activePromptLabelText() {
+        return activePromptLabel.getText();
     }
 
     private static String trim(String s, int max) {

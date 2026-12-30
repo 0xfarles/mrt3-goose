@@ -50,6 +50,8 @@ public final class FakeMrtApi implements MrtApi {
     private final EnumMap<MrtKnob, Double> knobs = new EnumMap<>(MrtKnob.class);
     private List<Integer> mulanTokens = List.of(646, 985, 132, 124, 52, 557, 547, 429, 43, 708, 685, 7);
     private final List<String> recordedCalls = new ArrayList<>();
+    private long promptEpoch;
+    private String promptOwner = "";
     private final long startMs = System.currentTimeMillis();
 
     public FakeMrtApi() {
@@ -137,12 +139,20 @@ public final class FakeMrtApi implements MrtApi {
 
     @Override
     public MrtReply prompt(String text) {
+        return prompt(text, "anon");
+    }
+
+    @Override
+    public MrtReply prompt(String text, String owner) {
         synchronized (lock) {
             if (!connected) {
                 return disconnectedReply();
             }
             String clean = text == null ? "" : text.replaceAll("[\\r\\n\\t]+", " ").trim();
-            recordedCalls.add("prompt:" + clean);
+            String resolvedOwner = (owner == null || owner.isBlank()) ? "anon" : owner.trim();
+            promptEpoch++;
+            promptOwner = resolvedOwner;
+            recordedCalls.add("prompt:" + clean + "|owner=" + resolvedOwner);
             this.prompt = clean;
             this.promptKind = clean.isEmpty() ? "" : "text";
             this.promptId = "";
@@ -152,12 +162,36 @@ public final class FakeMrtApi implements MrtApi {
 
     @Override
     public MrtReply selectPreset(String presetId, Set<MrtRole> pinnedRoles) {
+        return selectPreset(presetId, pinnedRoles, false, "anon", null);
+    }
+
+    @Override
+    public MrtReply selectPreset(
+            String presetId,
+            Set<MrtRole> pinnedRoles,
+            boolean keepRoles,
+            String owner,
+            Long ifEpoch) {
         synchronized (lock) {
             if (!connected) {
                 return disconnectedReply();
             }
             String id = presetId == null ? "" : presetId.trim();
-            recordedCalls.add("preset:" + id + (pinnedRoles == null ? "" : "|roles=" + pinnedRoles));
+            String resolvedOwner = (owner == null || owner.isBlank()) ? "anon" : owner.trim();
+            if (ifEpoch != null && ifEpoch.longValue() != promptEpoch) {
+                recordedCalls.add("preset_superseded:" + id + "|if_epoch=" + ifEpoch);
+                return new MrtReply(true, 412, false,
+                        promptOwner.isBlank() ? "superseded" : ("superseded by " + promptOwner),
+                        true, null, currentStateLocked(), "{}", true, promptEpoch, promptOwner);
+            }
+            if (ifEpoch == null) {
+                promptEpoch++;
+                promptOwner = resolvedOwner;
+            }
+            String rolesTag = keepRoles ? "|roles=keep" : (pinnedRoles == null ? "" : "|roles=" + pinnedRoles);
+            recordedCalls.add("preset:" + id + rolesTag
+                    + "|owner=" + resolvedOwner
+                    + (ifEpoch == null ? "" : "|if_epoch=" + ifEpoch));
             MrtPreset known = presetsById.get(id);
             if (rejectUnknownPresets && known == null) {
                 return okReply(Boolean.FALSE);
@@ -165,7 +199,9 @@ public final class FakeMrtApi implements MrtApi {
             this.promptId = id;
             this.promptKind = "preset";
             this.prompt = known != null ? known.title() : id;
-            if (pinnedRoles != null) {
+            if (keepRoles) {
+                // Bridge-resolved keep: leave current roles untouched
+            } else if (pinnedRoles != null) {
                 this.roles = pinnedRoles.isEmpty()
                         ? EnumSet.noneOf(MrtRole.class)
                         : EnumSet.copyOf(pinnedRoles);
@@ -181,6 +217,17 @@ public final class FakeMrtApi implements MrtApi {
             }
             this.mulanTokens = nextTokens;
             return okReply(Boolean.TRUE);
+        }
+    }
+
+    @Override
+    public MrtReply claim(String owner) {
+        synchronized (lock) {
+            String resolvedOwner = (owner == null || owner.isBlank()) ? "anon" : owner.trim();
+            promptEpoch++;
+            promptOwner = resolvedOwner;
+            recordedCalls.add("claim:" + resolvedOwner);
+            return okReply(null);
         }
     }
 
@@ -299,14 +346,17 @@ public final class FakeMrtApi implements MrtApi {
     }
 
     private MrtReply disconnectedReply() {
-        return new MrtReply(true, 409, false, "Hello A2A is not connected (fake)", false, null, null, "{}");
+        return new MrtReply(true, 409, false, "Hello A2A is not connected (fake)", false, null, null, "{}",
+                false, promptEpoch, promptOwner);
     }
 
     private MrtReply okReply(Boolean applied) {
         if (!connected) {
-            return new MrtReply(true, 200, true, null, false, null, null, "{}");
+            return new MrtReply(true, 200, true, null, false, null, null, "{}",
+                    false, promptEpoch, promptOwner);
         }
-        return new MrtReply(true, 200, true, null, true, applied, currentStateLocked(), "{}");
+        return new MrtReply(true, 200, true, null, true, applied, currentStateLocked(), "{}",
+                false, promptEpoch, promptOwner);
     }
 
     private MrtState currentStateLocked() {

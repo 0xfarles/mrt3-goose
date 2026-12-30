@@ -26,6 +26,7 @@ public final class PresetStore {
     private static final Logger LOG = LoggerFactory.getLogger(PresetStore.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     public static final String GLIDE_PREFIX = "glide_";
+    public static final String ROULETTE_MORPH_PREFIX = "glide_roulette_morph_";
 
     private final Path presetsDir;
     private volatile List<PresetLadder> ladders = List.of();
@@ -42,6 +43,16 @@ public final class PresetStore {
 
     public static boolean isGlideStone(String presetId) {
         return presetId != null && presetId.startsWith(GLIDE_PREFIX);
+    }
+
+    /** Returns {@code true} for transient Prompt Roulette SLERP morph slots ({@code glide_roulette_morph_*}). */
+    public static boolean isRouletteMorphSlot(String presetId) {
+        return presetId != null && presetId.startsWith(ROULETTE_MORPH_PREFIX);
+    }
+
+    /** Returns {@code true} for ladder glide stepping stones (excluding Prompt Roulette morph slots). */
+    public static boolean isLadderGlideStone(String presetId) {
+        return isGlideStone(presetId) && !isRouletteMorphSlot(presetId);
     }
 
     public Path presetsDir() {

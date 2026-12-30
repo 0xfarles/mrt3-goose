@@ -37,6 +37,7 @@ class GlideEngineTest {
     @Test
     void rampUpRespectsMinDwellPinsRolesAndResetsOnSecondStart() {
         FakeMrtApi api = new FakeMrtApi();
+        api.roles(EnumSet.of(MrtRole.BASS, MrtRole.DRUMS));
         AtomicReference<Double> clock = new AtomicReference<>(100.0);
         try (MrtDriver driver = new MrtDriver(api, Runnable::run);
                 GlideEngine engine = new GlideEngine(
@@ -58,16 +59,15 @@ class GlideEngineTest {
             driver.awaitIdle();
             assertEquals(callsAfterStart, api.recordedCalls().size());
 
-            // Advance to 10s (midpoint): switches to s2 preserving [BASS, DRUMS]
+            // Advance to 10s (midpoint): switches to s2 with roles=keep preserving [BASS, DRUMS]
             clock.set(110.0);
             engine.tick();
             driver.awaitIdle();
             assertEquals("s2", engine.snapshot().activePresetId());
             String lastCall = api.recordedCalls().get(api.recordedCalls().size() - 1);
             assertTrue(lastCall.contains("preset:s2"));
-            assertTrue(lastCall.contains("BASS"));
-            assertTrue(lastCall.contains("DRUMS"));
-            assertFalse(lastCall.contains("OTHER"));
+            assertTrue(lastCall.contains("roles=keep"), "Expected bridge-resolved roles=keep: " + lastCall);
+            assertEquals(EnumSet.of(MrtRole.BASS, MrtRole.DRUMS), api.status().state().roles());
 
             // Advance to 20s: reaches s4
             clock.set(120.0);
@@ -157,18 +157,27 @@ class GlideEngineTest {
     }
 
     @Test
-    void type2WanderRedrawsPreviewCurveEachCycleAndMissingPresetClearsActiveId() {
+    void type2WanderRedrawsPreviewCurveEachCycleAndMissingPresetKeepsActiveIdWithBoundedRetry() {
         FakeMrtApi api = new FakeMrtApi();
         api.setRejectUnknownPresets(true);
         AtomicReference<Double> clock = new AtomicReference<>(0.0);
         try (MrtDriver driver = new MrtDriver(api, Runnable::run);
                 GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
             engine.setLadder(threeRungLadder());
-            engine.setConfig(new GlideConfig(LfoShape.TYPE2_WANDER, 20.0, 1.0, 0.0, 1.0, true, false, 42L));
+            engine.setConfig(new GlideConfig(LfoShape.TYPE2_WANDER, 20.0, 5.0, 0.0, 1.0, true, false, 42L));
             engine.start();
             driver.awaitIdle();
-            // Because s0 is unknown in strict FakeMrtApi, activePresetId must clear on applied=false
-            assertEquals("", engine.snapshot().activePresetId());
+            // Silent failure 1 / T10: keep activePresetId on applied=false so next tick does NOT hammer bridge
+            assertEquals("s2", engine.snapshot().activePresetId().isEmpty() ? "" : engine.snapshot().activePresetId());
+            assertFalse(engine.snapshot().activePresetId().isBlank());
+            int callsAfterStart = api.recordedCalls().size();
+
+            // Next tick at t=0.2s (< minDwellSec=5.0s) must NOT re-send
+            clock.set(0.2);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals(callsAfterStart, api.recordedCalls().size(),
+                    "applied=false must not re-send on the next tick within minDwellSec (T10)");
 
             double[] cycle0 = engine.snapshot().previewCurve();
             clock.set(21.0);
@@ -424,6 +433,91 @@ class GlideEngineTest {
 
             assertEquals(List.of("s0"), selectCalls,
                     "stop() must drop the waiting coalesced preset dispatch (R4)");
+        }
+    }
+
+    @Test
+    void supersededReplySetsHoldingWithOwnerAndAppliedFalseRetriesAtMostOncePerMinDwell() {
+        // Part A: Superseded reply (T10 / R3 / F4 item 4)
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(0.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(new GlideConfig(LfoShape.RAMP_UP, 20.0, 2.0, 0.0, 1.0, true, false, 1L)
+                    .withSmoothTransitions(false));
+
+            // User start() is a takeover -> stores epoch from bridge
+            engine.start();
+            driver.awaitIdle();
+            assertEquals("s0", engine.snapshot().activePresetId());
+            assertFalse(engine.snapshot().holding());
+
+            // External writer (e.g. Prompt Roulette) takes over the bridge epoch
+            api.selectPreset("roulette_live", null, false, "roulette", null);
+
+            // Tick-driven continuation carries stale if_epoch -> bridge returns 412 superseded
+            clock.set(10.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertTrue(engine.snapshot().holding(), "Superseded reply must set holding=true (T10)");
+            assertEquals("roulette", engine.snapshot().supersededByOwner(),
+                    "Superseded snapshot must expose the new owner");
+            assertFalse(engine.snapshot().activePresetId().isBlank(),
+                    "Superseded reply must keep activePresetId");
+
+            int callsAfterSupersede = api.recordedCalls().size();
+            clock.set(15.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals(callsAfterSupersede, api.recordedCalls().size(),
+                    "Held superseded engine must send nothing further");
+
+            // Resuming clears supersededByOwner and retakes ownership cleanly (5s after hold -> pos 0.75 = s3)
+            engine.setHolding(false);
+            assertEquals("", engine.snapshot().supersededByOwner());
+            clock.set(20.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals("s3", api.status().state().promptId());
+            assertEquals("ladder", api.status().promptOwner());
+        }
+
+        // Part B: applied=false without supersession retries at most once per minDwellSec (T10 / silent failure 1)
+        FakeMrtApi strictApi = new FakeMrtApi();
+        strictApi.setRejectUnknownPresets(true);
+        AtomicReference<Double> clock2 = new AtomicReference<>(0.0);
+        try (MrtDriver driver = new MrtDriver(strictApi, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock2::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(new GlideConfig(LfoShape.RAMP_UP, 100.0, 5.0, 0.0, 1.0, true, false, 1L)
+                    .withSmoothTransitions(false));
+            engine.start();
+            driver.awaitIdle();
+            assertEquals("s0", engine.snapshot().activePresetId());
+            int callsAfterStart = strictApi.recordedCalls().size();
+
+            // Within minDwellSec=5.0s -> ZERO retries across multiple 100ms ticks
+            for (double t = 0.1; t <= 4.5; t += 0.5) {
+                clock2.set(t);
+                engine.tick();
+                driver.awaitIdle();
+            }
+            assertEquals(callsAfterStart, strictApi.recordedCalls().size(),
+                    "Must not retry failed missing stone before minDwellSec");
+
+            // At t=5.5s (>= minDwellSec) -> retries AT MOST ONCE
+            clock2.set(5.5);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals(callsAfterStart + 1, strictApi.recordedCalls().size(),
+                    "Should retry once after minDwellSec elapses");
+
+            // Next tick at t=6.0s (< 5.5 + 5.0) -> must NOT retry again
+            clock2.set(6.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals(callsAfterStart + 1, strictApi.recordedCalls().size());
         }
     }
 }
