@@ -1,8 +1,31 @@
-# mrt3-goose
+<p align="center">
+  <img src="docs/images/hero_mrt3_forge.png" alt="MRT3 Jam Engine: lossless soundboards feeding Magenta RT3 with swappable Goose, Spafford, and Any Band LoRA cartridges exported to 8-bit Apple Silicon MLX" width="100%" />
+</p>
 
-**LoRA fine-tuning pipeline for [Magenta RealTime 3 (MRT3)](https://github.com/magenta/magenta-realtime) to jam live with a real-time AI Goose rhythm section on Apple Silicon.**
+<h1 align="center">MRT3 Jam Engine</h1>
 
-`mrt3-goose` takes raw, lossless live soundboard recordings (FLAC), cleanly isolates electric guitar from bass, drums, keys/synths, and vocals, filters out bleed and stage chatter, pre-tokenizes everything into 25 Hz codec shards, fine-tunes lightweight **~14–28 MB sequential LoRA adapters** (`depth_decoder` + optional light `temporal_ffn`) on MRT3's 2.3B-parameter Audio-to-Audio (A2A) model, and merges + exports a quantized **MLX (`.mlxfn`)** model that drops straight into **Hello A2A** for low-latency live jamming on a Mac.
+<p align="center">
+  <strong>End-to-end LoRA fine-tuning pipeline, Real Loops stem builder, and live control engine for <a href="https://github.com/magenta/magenta-realtime">Magenta RealTime 3 (MRT3)</a> on Apple Silicon.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.12%20%C2%B7%20uv-2dd4bf?style=flat-square&logo=python&logoColor=white" alt="Python 3.12 uv" />
+  <img src="https://img.shields.io/badge/Training-JAX%20%2F%20Flax%20LoRA-a78bfa?style=flat-square" alt="JAX Flax LoRA" />
+  <img src="https://img.shields.io/badge/Inference-Apple%20Silicon%20MLX%20(~30%20ms)-2dd4bf?style=flat-square" alt="Apple Silicon MLX" />
+  <img src="https://img.shields.io/badge/Control%20Surface-Java%2021%20%C2%B7%20FlatLaf-f5b041?style=flat-square&logo=openjdk&logoColor=white" alt="Java 21 Control Surface" />
+  <a href="https://github.com/0xfarles/practice-studio"><img src="https://img.shields.io/badge/Live%20Cockpit-0xfarles%2Fpractice--studio-38bdf8?style=flat-square&logo=github" alt="Companion repo practice-studio" /></a>
+</p>
+
+---
+
+**MRT3 Jam Engine** *(repo: `0xfarles/mrt3-goose`)* takes raw, lossless live soundboard recordings (FLAC), cleanly isolates electric guitar from bass, drums, keys/synths, and vocals, filters out bleed and stage chatter, pre-tokenizes everything into 25 Hz codec shards, fine-tunes lightweight **~14–28 MB swappable band LoRA cartridges** (`depth_decoder` + optional light `temporal_ffn`) on MRT3's 2.3B-parameter Audio-to-Audio (A2A) model, and merges + exports quantized **MLX (`.mlxfn`)** models that drop straight into **Hello A2A** for low-latency live jamming on a Mac.
+
+### Part of a Two-Repo Live Jam System
+
+| Repository | Role |
+| --- | --- |
+| **MRT3 Jam Engine** (`0xfarles/mrt3-goose`, *this repo*) | Two-stage demixing, bidirectional bleed QA, JAX/Flax LoRA SFT forge (`Goose`, `Spafford`, or any band), **Real Loops** Beat-1 stem builder, **10s Audio Prompt Roulette** (+ live 768-d SLERP morphing), and reusable Java `mrt-core` / `mrt-ui` control engine |
+| **[`0xfarles/practice-studio`](https://github.com/0xfarles/practice-studio)** | Unified live desktop guitar cockpit embedding `mrt-ui`, Dual-Bus 48 kHz **Real Loops** playback with live `±15%` BPM stretch & `Ghost Mute`, progression-following **Chords Conveyor** + diatonic H/P embellishments, AI Jam Architect, and Studio Profile Snapshots |
 
 ---
 
@@ -11,26 +34,24 @@
 - **Live jam-band accompaniment on your Mac:** Plug your electric guitar into Hello A2A and play with a responsive AI rhythm section (`bass`, `drums`, `other`/keys, or any subset of the three) that reacts to your phrasing, chord changes, tension/release builds, and tempo feel in real time.
 - **Role-flexible practice & songwriting:** Solo just `drums` to lock in pocket, `bass+drums` to comp chords, or `bass+drums+other` for a full-band Type II jam—while keeping Hello A2A's live `style`, `input_audio`, and `role` guidance knobs responsive.
 - **Swappable era/band adapters (Goose + Spafford):** Each trained LoRA is only ~14–28 MB (`depth_decoder` r32/r64 or `temporal_ffn` r16), so you can maintain separate adapters for different tours/eras or entirely different bands—starting with **Goose** and expanding to **Spafford** (a pure 4-piece guitar/bass/drums/keys quartet mapping 1:1 onto MRT3's four-stem formulation), or adapt the exact same pipeline to *any* live band's lossless soundboards.
-- **10-Second Audio Prompt Roulette for Hello A2A:** Includes a lightweight local web app (`scripts/prompt_roulette.py`) that scans your raw soundboards or guitar-free demixed slices, scores musical jam pockets (`groove`, `build`, `peak`, `quiet`), snaps windows to beat transients, and lets you roll, nudge `±5s`, and save clean 48 kHz stereo WAV prompts straight into a bank for Hello A2A.
-- **MRT3 Live Console & Type-II Prompt Glide (`clients/java/`):** A general-purpose, model-agnostic Java 21 + Swing/FlatLaf live control surface (`com.mrt3:mrt-core` + `com.mrt3:mrt-ui`) that drives unmodified Hello A2A over its `:62422` dev-server hook with **Dynamic Prompt Ladders**, **LFO / Type-II Glide** trajectories, **Blind A/B** model testing, atomic role pinning, and live GPU latency + stereo I/O telemetry.
+- **10-Second Audio Prompt Roulette & Live 768-d SLERP Morphing (`scripts/prompt_roulette.py`):** Scans raw soundboards or guitar-free demixed slices, scores musical jam pockets (`groove`, `build`, `peak`, `quiet`), snaps windows to beat transients, and either exports clean 48 kHz WAV prompts or **smoothly SLERP-morphs 768-d MusicCoCa embeddings straight into live Hello A2A** over the `:62422` bridge.
+- **Real Loops Studio-Harmony Builder (`scripts/build_real_loops_batch.py`, `scripts/fetch_jam_track.py`):** Demixes studio jam tracks into verified 48 kHz `guitar` + `keys` loop bundles (drums & bass stripped, 50 Hz chord-chroma Beat-1 locked) plus optional 10-second guitar-free `accomp_prompt_10s.wav` prompts for [`practice-studio`](https://github.com/0xfarles/practice-studio).
+- **MRT3 Live Console & Dual Polymetric LFOs (`clients/java/`):** Model-agnostic Java 21 + Swing/FlatLaf live control surface (`com.mrt3:mrt-core` + `com.mrt3:mrt-ui`) driving unmodified Hello A2A over `:62422` with **Dynamic Prompt Ladders**, **Dual Polymetric LFOs** (`GlideEngine` + `KnobGlideEngine`), **6 realtime Knob Profiles**, **`Smooth switch`** transitions, **`Groove Lock`**, **Blind A/B**, atomic **`MrtConsoleSnapshot`** save/restore, and live GPU latency telemetry.
 
 ---
 
 ## How the Pipeline Works
 
-```text
-Raw 48 kHz / 44.1 kHz / 96 kHz Live Soundboard FLACs
-  │
-  ▼  1. mrt3-demix        Two-stage RoFormer + Demucs cascade + dereverb (48 kHz stereo PCM)
-  ▼  2. mrt3-qa           Vocal-free 1-4 min slicing, bidirectional bleed QA, worst-5s HTML audit
-  ▼  3. mrt3-tokenize     Frozen 25 Hz SpectroStream + MusicCoCa -> compact .npz shards (7 roles)
-  ▼  4. mrt3-train        Functional JAX/Flax LoRA SFT (8-frame lookahead, depth_decoder -> temporal_ffn)
-  ▼  5. mrt3-export/eval  Merge LoRA -> 8-bit/4-bit .mlxfn for Hello A2A + Gate 4 & Blind A/B ear-eval
-```
+<p align="center">
+  <img src="docs/images/pipeline_architecture.png" alt="5-stage MRT3 Jam Engine fine-tuning pipeline: DEMIX -> BLEED QA -> TOKENIZE -> LORA SFT -> MLX EXPORT" width="100%" />
+</p>
+<p align="center">
+  <em><strong>1.</strong> <code>mrt3-demix</code> (Two-stage RoFormer + Demucs + dereverb) &nbsp;→&nbsp; <strong>2.</strong> <code>mrt3-qa</code> (Vocal-free 1–4 min slicing &amp; bidirectional bleed QA) &nbsp;→&nbsp; <strong>3.</strong> <code>mrt3-tokenize</code> (25 Hz SpectroStream + MusicCoCa shards) &nbsp;→&nbsp; <strong>4.</strong> <code>mrt3-train</code> (JAX/Flax LoRA SFT) &nbsp;→&nbsp; <strong>5.</strong> <code>mrt3-export</code> / <code>mrt3-eval</code> (8-bit/4-bit <code>.mlxfn</code> + Gate 4 ear eval)</em>
+</p>
 
 ### Why the Extra Audio & ML Engineering Matters
 
-Live jam-band soundboards break naive fine-tuning pipelines in subtle ways. `mrt3-goose` enforces strict audio and architecture invariants end-to-end:
+Live jam-band soundboards break naive fine-tuning pipelines in subtle ways. **MRT3 Jam Engine** enforces strict audio and architecture invariants end-to-end:
 
 1. **Two-stage separation instead of single-pass Demucs (`mrt3-demix`):** Single-pass `htdemucs_6s` leaks electric guitar and clav/Rhodes/synth across the 300 Hz–4 kHz midrange. Stage 1 strips vocals, drums, and bass; Stage 2 splits the guitar+keys residual with a multi-model `min_fft` ensemble (`strict_clean_guitar` profile) plus lightweight dereverb to remove stage wash—without destructive post-DSP spectral scrubbing that SpectroStream would memorize as metallic artifacts.
 2. **Bidirectional bleed QA + human-in-the-loop audit (`mrt3-qa`):** Extracts continuous 1–4 minute vocal-free instrumental stretches (minimum 45–60 s so MRT3's 40 s window gets unpadded context), tags energy states (`groove`, `build`, `quiet`, `peak`), and scores **both** `guitar→other` and `other→guitar` midrange STFT magnitude coherence plus silent-region leakage RMS. Buckets slices into `green` / `yellow` / `red` and generates a fast local HTML review UI showing only the single worst 5-second bleed window per slice.
@@ -131,10 +152,22 @@ Hello A2A accepts **10-second audio style prompts** in addition to text prompts.
 uv run python scripts/prompt_roulette.py index --index data/prompt_index.sqlite --demixed-roots data/qa/slices --raw-roots audio/batch_2022 audio/batch1 audio/batch2 --workers 8
 ```
 
-Then launch the local dark-mode roulette UI (`http://127.0.0.1:8765`) to roll diversity-weighted 10-second snippets (`R`), nudge `±5s` (`←`/`→`), dismiss duds (`D`), save clean 48 kHz stereo WAVs (`S`), hit **`⚡ Audition in A2A` (`A`)** to encode the pocket on the fly via `soxr` VHQ MusicCoCa (`roulette_live.json`) and switch the live band immediately over the `:62422` bridge (while **Keep Roles** preserves your active Bass/Drums/Keys toggles so Hello A2A can stay quietly in the background), or click **`🪜 Build Gain Ladder`** to export a calibrated `-12 / -6 / 0 dB` 3-rung gain ladder + 15 SLERP glide stones straight into `a2a_presets/ladders/` for the Java Live Console:
+Then launch the local dark-mode roulette UI (`http://127.0.0.1:8765`, or `:8766` when managed as a headless MusicCoCa sidecar by [`practice-studio`](https://github.com/0xfarles/practice-studio)) to roll diversity-weighted 10-second snippets (`R`), nudge `±5s` (`←`/`→`), dismiss duds (`D`), save clean 48 kHz stereo WAVs (`S`), hit **`⚡ Audition in A2A` (`A`)** to encode the pocket on the fly via `soxr` VHQ MusicCoCa (`roulette_live.json`) and **smoothly 768-d SLERP-morph** into the new band pocket over the `:62422` bridge (resolving the live start embedding via CPU RVQ codebook lookup, preserving active roles via `roles=keep`, and supporting clean cancellation via `/api/cancel_morph` + bridge prompt-epoch arbitration), or click **`🪜 Build Gain Ladder`** to export a calibrated `-12 / -6 / 0 dB` 3-rung gain ladder + 15 SLERP glide stones straight into `a2a_presets/ladders/` for the Java Live Console:
 
 ```bash
 uv run python scripts/prompt_roulette.py serve --index data/prompt_index.sqlite --save-dir data/a2a_prompts --open
+```
+
+### 5. Real Loops Studio-Harmony Builder (for `practice-studio`)
+
+For practicing songs and chord changes with real studio harmony underneath a reacting AI rhythm section, `scripts/build_real_loops_batch.py` converts guitar backing tracks and chord maps into verified 48 kHz / 24-bit stereo `guitar` + `keys` loop bundles (`drums` and `bass` stripped cleanly, sample-exact bar boundaries, and **50 Hz chord-chroma Beat-1 locking**):
+
+```bash
+# Batch-build verified Real Loops bundles from scraped tracks + chord JSONs (resumable, --dry-run supported)
+uv run python scripts/build_real_loops_batch.py --count 25 --out-dir data/real_loops
+
+# Download a YouTube jam track + periodic chord-sheet frames for custom Real Loops & 10s accomp prompt export
+uv run python scripts/fetch_jam_track.py "https://youtu.be/<video_id>" --interval 15
 ```
 
 ---
@@ -150,14 +183,14 @@ In stock Hello A2A, a single audio or text style prompt locks the rhythm section
 Because Hello A2A re-reads user preset JSONs (`~/Documents/Magenta/magenta-rt-v3/a2a_presets/<id>.json`) fresh from disk on every `selectPreset` call with zero model reload, you can steer MRT3's dynamics continuously without modifying Hello A2A's native binary:
 
 1. **Dynamic Prompt Ladders:** `scripts/export_a2a_presets.py` encodes guitar-free (`Accomp Only`) audio windows—either distinct quiet/groove/build/peak pockets from a jam or gain-swept slices of a single pocket—into native 12-token MusicCoCa user presets plus a ladder manifest (`a2a_presets/ladders/*.json`). Jump instantly between energy rungs (`1`–`4`) while **Pin active roles** keeps your Bass/Drums/Keys toggles untouched via atomic bridge dispatch.
-2. **Smooth Stepping Stones & LFO / Type-II Glide:** Alongside discrete rungs, the exporter spherically interpolates (SLERP) between rung embeddings in MusicCoCa space and quantizes 12–15 distinct intermediate stepping-stone presets (`glide_*`). The console's **Glide Engine** traverses those stones on a live trajectory—**Type-II Wander** (a three-harmonic incommensurate wave that evolves organically without sounding mechanically periodic), **Sine**, **Triangle**, **Build (Ramp Up)**, **Release (Ramp Down)**, or **Random Walk**—enforcing configurable minimum dwell time and boundary hysteresis so the band settles naturally into each pocket before moving on. Hit **Hold** anytime to lock onto a great pocket, or nudge `◀` / `▶` manually.
-3. **Model-Agnostic Live Console & Blind A/B:** Built as a general-purpose MRT3 controller (works with Stock MRT3 or any custom `.mlxfn`), featuring one-click **Live Defaults**, **Blind A/B** mode (randomizing two local models behind hidden `Model A` / `Model B` buttons with a `Reveal` toggle for honest ear tests), stereo `IN`/`OUT` peak-hold meters, live Metal GPU `frameMs` + `resyncs` telemetry, and a collapsible **Advanced & Calibration** drawer exposing all 22 Hello A2A parameters plus live MusicCoCa tokens.
+2. **Dual Polymetric LFOs (`GlideEngine` + `KnobGlideEngine`) & `Smooth switch`:** Alongside discrete rungs, the exporter spherically interpolates (SLERP) between rung embeddings in MusicCoCa space and quantizes 12–15 intermediate stepping-stone presets (`glide_*`). **LFO 1 (`GlideEngine`)** traverses those stones on a live trajectory—**Type-II Wander** (three-harmonic incommensurate wave), **Sine**, **Triangle**, **Build**, **Release**, or **Random Walk**—with minimum dwell time, hysteresis, and **`Smooth switch`** ramping; **LFO 2 (`KnobGlideEngine`)** independently modulates realtime creativity/guidance knobs on a coprime period across **6 realtime `batch=1` Knob Profiles**. Hit **Hold** (`G`) or **`Groove Lock` (`L`)** anytime to freeze both LFOs cleanly on a great pocket.
+3. **Model-Agnostic Live Console, Blind A/B & Snapshots:** Works with Stock MRT3 or any custom `.mlxfn`, featuring one-click **Live Defaults**, **Blind A/B** (`B`), stereo `IN`/`OUT` peak-hold meters, live Metal GPU `frameMs` + `resyncs` telemetry, a collapsible **Advanced & Calibration** drawer exposing all 22 Hello A2A parameters + live MusicCoCa tokens, and hardened **`MrtConsoleSnapshot`** save/restore state machines (embedded directly in [`practice-studio`](https://github.com/0xfarles/practice-studio)'s Studio Profile Snapshots while strictly preserving hardware `I/O Offset`).
 
 ### Reusable Two-Module Maven Architecture
 
-`clients/java/` is split cleanly into two Java 21 LTS Maven modules (`mvn clean install` publishes both to `mavenLocal()` so any Java desktop app or music workbench can depend on them directly):
+`clients/java/` is split cleanly into two Java 21 LTS Maven modules (`mvn clean install` publishes both to `mavenLocal()` so any Java desktop app or music workbench—including [`practice-studio`](https://github.com/0xfarles/practice-studio)—can depend on them directly):
 
-- **`com.mrt3:mrt-core` (headless, zero Swing/AWT deps):** Embedded `MrtBridgeServer` (`127.0.0.1:62422`), `MrtApi` / `HttpMrtApi` / `FakeMrtApi`, single-worker `MrtDriver` + `LatestOnly` coalescer, `PresetStore`, deterministic `GlideEngine`, and Phase 2 `TriggerTarget` seams for MIDI footswitches / guitar-to-MIDI reactive control.
+- **`com.mrt3:mrt-core` (headless, zero Swing/AWT deps):** Embedded `MrtBridgeServer` (`127.0.0.1:62422`, with prompt-epoch arbitration), `MrtApi` / `HttpMrtApi` / `FakeMrtApi`, single-worker `MrtDriver` + `LatestOnly` coalescer, `PresetStore`, deterministic `GlideEngine` & `KnobGlideEngine`, `MrtConsoleSnapshot`, and `TriggerTarget` seams for MIDI footswitches / guitar-to-MIDI reactive control.
 - **`com.mrt3:mrt-ui` (Swing + FlatLaf 3.6):** Embeddable `MrtConsolePanel` (`FULL` studio console or `COMPACT` vertical dock) plus `MrtStandaloneApp`.
 
 ```bash
@@ -199,8 +232,10 @@ To embed the panel (or just the headless engine) in another Maven project:
 | `mrt3-train` | Functional JAX/Flax `depth_decoder` / `temporal_decoder` LoRA SFT loop with `remat`, grad accumulation, and val tracking |
 | `mrt3-export` | Merge LoRA adapter into `mrt3_base.safetensors` and run `mrt mlx export` for Apple Silicon |
 | `mrt3-eval` | Batch offline A2A rendering across candidate checkpoints + side-by-side HTML ear-eval player |
-| `scripts/prompt_roulette.py` | Index soundboards/slices and serve the local 10s Hello A2A Audio Prompt Roulette web app |
+| `scripts/prompt_roulette.py` | Index soundboards/slices and serve the local 10s Hello A2A Audio Prompt Roulette web app & 768-d SLERP sidecar |
 | `scripts/export_a2a_presets.py` | Encode `Accomp Only` ladders & SLERP glide stepping stones into Hello A2A `a2a_presets/` |
+| `scripts/build_real_loops_batch.py` | Batch-build verified 48 kHz `guitar` + `keys` Real Loops bundles with 50 Hz chord-chroma Beat-1 lock |
+| `scripts/fetch_jam_track.py` | Download a YouTube jam track + periodic chord-sheet frames for custom Real Loops & 10s accomp prompt export |
 | `scripts/probe_spafford_track.py` | Phase 1 local A/B demix (`standard` vs. `strict_clean_guitar`), bleed QA, and vocal peak-bleed probe |
 | `scripts/curate_spafford_catalog.py` | Cached Bandcamp metadata curator, outlier filter, Jam Guide, and interactive local HTML shopper UI |
 | `scripts/ingest_spafford.py` | SHA-256 deduplicating lossless ingest, Vorbis tag audit, and canonical hardlinking for Spafford FLACs |
@@ -248,9 +283,11 @@ mrt3-goose/
 ├── clients/java/               # Reusable Java 21 Maven modules (mrt-core headless engine + mrt-ui Swing console)
 ├── docs/images/                # README screenshots & visual assets
 ├── scripts/
+│   ├── build_real_loops_batch.py  # Batch 48 kHz guitar+keys Real Loops builder (50 Hz chord-chroma Beat-1 lock)
 │   ├── curate_spafford_catalog.py # Cached Spafford Bandcamp curator & interactive local HTML shopper UI
-│   ├── export_a2a_presets.py   # Export Accomp-Only preset ladders & SLERP glide stones to Hello A2A
-│   ├── ingest_batch_2026.py    # Pure 4-piece Goose Cotter 2026 96k/24-bit ingest & audit
+│   ├── export_a2a_presets.py      # Export Accomp-Only preset ladders & SLERP glide stones to Hello A2A
+│   ├── fetch_jam_track.py         # YouTube hit-list audio + periodic chord-frame extractor for custom Real Loops
+│   ├── ingest_batch_2026.py       # Pure 4-piece Goose Cotter 2026 96k/24-bit ingest & audit
 │   ├── ingest_spafford.py      # SHA-256 deduplicating Spafford lossless ingest & audio quality audit
 │   ├── probe_spafford_track.py # Local A/B demix & bleed QA feasibility probe for new bands/tracks
 │   ├── prompt_roulette.py      # CLI + local web UI for 10s Hello A2A audio prompt roulette
