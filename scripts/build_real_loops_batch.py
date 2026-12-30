@@ -164,10 +164,42 @@ def canonical_section_sort_key(name: str) -> tuple[int, str]:
     return (4, low)
 
 
+def collapse_rle(seq: list[str]) -> list[str]:
+    out: list[str] = []
+    for x in seq:
+        if not out or out[-1] != x:
+            out.append(x)
+    return out
+
+
+def clean_struct_token(tok: str) -> str:
+    return norm_symbol(re.sub(r"\s*\([^)]*\)", "", tok).strip())
+
+
+def lcs_ratio(a: list[str], b: list[str]) -> float:
+    m, n = len(a), len(b)
+    dp = [0] * (n + 1)
+    for x in a:
+        prev = 0
+        for j, y in enumerate(b, 1):
+            cur = dp[j]
+            if x == y:
+                dp[j] = prev + 1
+            elif dp[j - 1] > dp[j]:
+                dp[j] = dp[j - 1]
+            prev = cur
+    return dp[n] / max(m, n, 1)
+
+
 def parse_scrape_plan(d: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract an exact structure-anchored 4/4 multi-section loop plan from a scrape JSON."""
+    """Extract an exact structure-anchored 4/4 multi-section loop plan from a scrape JSON.
+
+    Tier 1: Exact RLE-collapsed match against merged `structure.sections` with beat-relative snapping.
+    Tier 2: Start-chord-locked fuzzy LCS (>= 0.78) fallback when LLM-summarized `structure.sections`
+            differs by 1 turnaround/passing chord from the ground-truth OCR `chords[]` timeline.
+    """
     bpm = float(d.get("bpm") or 0.0)
-    if not (65.0 <= bpm <= 155.0):
+    if not (58.0 <= bpm <= 165.0):
         return None
     raw_chords = d.get("chords") or []
     secs_raw = (d.get("structure") or {}).get("sections") or []
@@ -176,42 +208,53 @@ def parse_scrape_plan(d: dict[str, Any]) -> dict[str, Any] | None:
 
     beat_s = 60.0 / bpm
     bar_s = 4.0 * beat_s
+
+    # Build RLE-merged chord events from ground-truth OCR timeline
     evs: list[dict[str, Any]] = []
     for i in range(len(raw_chords) - 1):
-        dt = float(raw_chords[i + 1]["startSec"]) - float(raw_chords[i]["startSec"])
-        if dt <= 0.15:
+        t0 = float(raw_chords[i]["startSec"])
+        t1 = float(raw_chords[i + 1]["startSec"])
+        if t1 - t0 <= 0.12:
             continue
-        raw_b = dt / beat_s
-        qb = max(1, int(round(raw_b)))
-        evs.append({
-            "startSec": float(raw_chords[i]["startSec"]),
-            "endSec": float(raw_chords[i + 1]["startSec"]),
-            "sym": norm_symbol(str(raw_chords[i]["symbol"])),
-            "beats": qb,
-            "err": abs(raw_b - qb),
-        })
-    if len(evs) < 12:
+        sym = norm_symbol(str(raw_chords[i]["symbol"]))
+        if not CHORD_OK_RE.match(sym):
+            continue
+        if evs and evs[-1]["sym"] == sym and abs(evs[-1]["endSec"] - t0) < 0.05:
+            evs[-1]["endSec"] = t1
+        else:
+            evs.append({"startSec": t0, "endSec": t1, "sym": sym})
+    if len(evs) < 10:
         return None
 
     # Strictly filter out 6/8 and 3/4 meters
-    b_vals = [e["beats"] for e in evs]
+    b_vals = [max(1, int(round((e["endSec"] - e["startSec"]) / beat_s))) for e in evs]
     four_frac = sum(1 for b in b_vals if b in (2, 4, 8, 16)) / len(b_vals)
     six_frac = sum(1 for b in b_vals if b in (3, 6, 12)) / len(b_vals)
     if six_frac > 0.40 and four_frac < 0.40:
         return None
 
+    # Merge consecutive structure.sections with the same normalized name (e.g., two "A Section" halves)
+    merged_secs: list[list[Any]] = []
+    for s in secs_raw:
+        nm = str(s.get("name", "Section")).strip() or "Section"
+        toks = [clean_struct_token(c) for c in str(s.get("chords", "")).split("|") if c.strip()]
+        toks = [t for t in toks if CHORD_OK_RE.match(t)]
+        if not toks:
+            continue
+        if merged_secs and merged_secs[-1][0].lower() == nm.lower():
+            merged_secs[-1][1].extend(toks)
+        else:
+            merged_secs.append([nm, toks])
+
     sec_defs: list[tuple[str, list[str]]] = []
     seen_seqs: set[tuple[str, ...]] = set()
     used_names: set[str] = set()
-    for s in secs_raw:
-        seq = [norm_symbol(c) for c in str(s.get("chords", "")).split("|") if c.strip()]
-        if len(seq) < 2 or any(not CHORD_OK_RE.match(c) for c in seq):
+    for nm, toks in merged_secs:
+        seq = collapse_rle(toks)
+        if len(seq) < 2 or tuple(seq) in seen_seqs:
             continue
-        key = tuple(seq)
-        if key in seen_seqs:
-            continue
-        seen_seqs.add(key)
-        base_name = str(s.get("name", "Section")).strip() or "Section"
+        seen_seqs.add(tuple(seq))
+        base_name = nm
         if base_name.lower() in used_names:
             base_name = ["A Section", "B Section", "C Section", "D Section"][min(len(sec_defs), 3)]
         used_names.add(base_name.lower())
@@ -220,46 +263,71 @@ def parse_scrape_plan(d: dict[str, Any]) -> dict[str, Any] | None:
     if len(sec_defs) < 2:
         return None
 
-    ev_syms = [e["sym"] for e in evs]
+    # Enumerate exact-bar spans from the RLE-merged OCR chord timeline with beat-relative snapping
+    cand_spans: list[dict[str, Any]] = []
+    for i in range(len(evs)):
+        t0 = evs[i]["startSec"]
+        for j in range(i + 2, min(len(evs) + 1, i + 28)):
+            t1 = evs[j - 1]["endSec"]
+            tot_b = int(round((t1 - t0) / beat_s))
+            if tot_b % 4 != 0:
+                continue
+            bars = tot_b // 4
+            if bars not in (4, 8, 12, 16):
+                continue
+            dur_err = abs((t1 - t0) - tot_b * beat_s)
+            if dur_err > 0.40:
+                continue
+            sub = evs[i:j]
+            b_starts = [0] + [int(round((e["startSec"] - t0) / beat_s)) for e in sub[1:]] + [tot_b]
+            if any(b_starts[k + 1] <= b_starts[k] for k in range(len(sub))):
+                continue
+            max_snap_err = max(
+                abs((e["startSec"] - t0) / beat_s - b_starts[k]) for k, e in enumerate(sub)
+            )
+            if max_snap_err > 0.52:
+                continue
+            chords_json = []
+            for k, e in enumerate(sub):
+                cur_b = b_starts[k]
+                chords_json.append({
+                    "bar": cur_b // 4,
+                    "beat": cur_b % 4,
+                    "beats": b_starts[k + 1] - cur_b,
+                    "symbol": e["sym"],
+                })
+            cand_spans.append({
+                "bars": bars,
+                "startSec": t0,
+                "endSec": t1,
+                "max_err": max_snap_err,
+                "dur_err": dur_err,
+                "syms": [e["sym"] for e in sub],
+                "chords": chords_json,
+            })
+
     sec_matches: list[tuple[str, list[dict[str, Any]]]] = []
+    used_tier2 = False
     for name, seq in sec_defs:
-        L = len(seq)
-        hits: list[dict[str, Any]] = []
-        for i in range(0, len(evs) - L + 1):
-            if ev_syms[i : i + L] == seq:
-                sub = evs[i : i + L]
-                tot_b = sum(e["beats"] for e in sub)
-                if tot_b % 4 != 0:
-                    continue
-                bars = tot_b // 4
-                if bars not in (4, 8, 12, 16):
-                    continue
-                max_err = max(e["err"] for e in sub)
-                actual_dur = sub[-1]["endSec"] - sub[0]["startSec"]
-                expected_dur = tot_b * beat_s
-                if max_err <= 0.32 and abs(actual_dur - expected_dur) <= 0.45:
-                    chords_json = []
-                    cur_b = 0
-                    for e in sub:
-                        chords_json.append({
-                            "bar": cur_b // 4,
-                            "beat": cur_b % 4,
-                            "beats": e["beats"],
-                            "symbol": e["sym"],
-                        })
-                        cur_b += e["beats"]
-                    hits.append({
-                        "name": name,
-                        "bars": bars,
-                        "startSec": sub[0]["startSec"],
-                        "endSec": sub[-1]["endSec"],
-                        "max_err": max_err,
-                        "dur_err": abs(actual_dur - expected_dur),
-                        "chords": chords_json,
-                    })
-        if not hits:
-            return None
-        sec_matches.append((name, hits))
+        exact = [dict(sp, name=name) for sp in cand_spans if sp["syms"] == seq]
+        if exact:
+            sec_matches.append((name, exact))
+            continue
+        fuzzy = []
+        for sp in cand_spans:
+            if sp["syms"][0] != seq[0]:
+                continue
+            sim = lcs_ratio(sp["syms"], seq)
+            if sim >= 0.78:
+                fuzzy.append((sim, sp))
+        if fuzzy:
+            best_sim = max(x[0] for x in fuzzy)
+            top = [dict(sp, name=name) for sim, sp in fuzzy if sim >= best_sim - 0.03]
+            sec_matches.append((name, top))
+            used_tier2 = True
+
+    if len(sec_matches) < 2:
+        return None
 
     dur_total = float(d.get("durationSec") or evs[-1]["endSec"])
     best = None
@@ -267,10 +335,12 @@ def parse_scrape_plan(d: dict[str, Any]) -> dict[str, Any] | None:
         ordered = sorted(combo, key=lambda h: h["startSec"])
         if any(ordered[k]["endSec"] > ordered[k + 1]["startSec"] + 0.05 for k in range(len(ordered) - 1)):
             continue
+        if len({tuple(h["syms"]) for h in ordered}) < 2:
+            continue
         t_lo = ordered[0]["startSec"]
         t_hi = ordered[-1]["endSec"]
         span_sec = t_hi - t_lo
-        if t_lo < 15.0 or (dur_total - t_hi) < 8.0 or span_sec > 85.0:
+        if t_lo < 15.0 or (dur_total - t_hi) < 8.0 or span_sec > 110.0:
             continue
         max_grid_err = 0.0
         gap_ok = True
@@ -278,7 +348,7 @@ def parse_scrape_plan(d: dict[str, Any]) -> dict[str, Any] | None:
             off_bars = (h["startSec"] - t_lo) / bar_s
             g_err = abs(off_bars - round(off_bars)) * bar_s
             max_grid_err = max(max_grid_err, g_err)
-            if g_err > 0.25:
+            if g_err > 0.30:
                 gap_ok = False
                 break
         if not gap_ok:
@@ -286,6 +356,7 @@ def parse_scrape_plan(d: dict[str, Any]) -> dict[str, Any] | None:
         gap_sec = span_sec - sum(h["bars"] * bar_s for h in ordered)
         score = (
             len(ordered) * 20.0
+            + (8.0 if not used_tier2 else 0.0)
             - gap_sec * 1.5
             - max_grid_err * 30.0
             - max(h["dur_err"] for h in ordered) * 20.0
