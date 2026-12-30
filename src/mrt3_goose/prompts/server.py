@@ -33,7 +33,9 @@ from mrt3_goose.export.a2a_presets import (
     atomic_write_json,
     build_preset_payload,
     export_gain_ladder_from_slice,
+    l2_normalize,
     prepare_musiccoca_10s_mono_16k,
+    slerp_unit,
     validate_preset_id,
     validate_tokens,
 )
@@ -49,6 +51,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_A2A_BRIDGE_URL = "http://127.0.0.1:62422"
 LIVE_AUDITION_PRESET_ID = "roulette_live"
+MORPH_SLOT_A_ID = "glide_roulette_morph_a"
+MORPH_SLOT_B_ID = "glide_roulette_morph_b"
+DEFAULT_MORPH_SEC = 6.0
+DEFAULT_MORPH_STEPS = 6
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 
@@ -1046,6 +1052,9 @@ class PromptRouletteApp:
         http_get: Callable[[str, float], tuple[int, str]] | None = None,
         verify_poll_delay_sec: float = 0.15,
         verify_max_polls: int = 8,
+        default_smooth_morph: bool = True,
+        default_morph_sec: float = DEFAULT_MORPH_SEC,
+        default_morph_steps: int = DEFAULT_MORPH_STEPS,
     ) -> None:
         self.store = store
         self.save_dir = Path(save_dir)
@@ -1059,17 +1068,123 @@ class PromptRouletteApp:
         self._send_lock = threading.Lock()
         self._verify_poll_delay_sec = max(0.0, float(verify_poll_delay_sec))
         self._verify_max_polls = max(0, int(verify_max_polls))
+        self._default_smooth_morph = bool(default_smooth_morph)
+        self._default_morph_sec = max(0.0, min(30.0, float(default_morph_sec)))
+        self._default_morph_steps = max(2, min(12, int(default_morph_steps)))
+        self._morph_lock = threading.Lock()
+        self._last_live_embedding: np.ndarray | None = None
+        self._last_live_tokens: list[int] | None = None
+        self._morph_gen: int = 0
+        self._morph_cancel: threading.Event | None = None
+        self._morph_thread: threading.Thread | None = None
 
-    def _encode_tokens(self, wav_48k: np.ndarray) -> list[int]:
+    def _encode_embedding_and_tokens(
+        self, wav_48k: np.ndarray
+    ) -> tuple[np.ndarray | None, list[int]]:
         # Always validate/frame input identically to Hello A2A (exact 10 s single clip, B1)
         if self._token_encoder is not None:
-            # Verify 48 kHz stereo contract before handing to test/custom encoder
             prepare_musiccoca_10s_mono_16k(wav_48k)
-            return validate_tokens(self._token_encoder(wav_48k))
-        if isinstance(self._style_encoder, LiveMusicCoCaEncoder):
-            return self._style_encoder.encode_tokens(wav_48k)
-        emb = self._style_encoder.embed_audio(wav_48k)
-        return validate_tokens(self._style_encoder.tokenize(emb))
+            return None, validate_tokens(self._token_encoder(wav_48k))
+        emb = l2_normalize(self._style_encoder.embed_audio(wav_48k))
+        tokens = validate_tokens(self._style_encoder.tokenize(emb))
+        return emb, tokens
+
+    def _encode_tokens(self, wav_48k: np.ndarray) -> list[int]:
+        _, tokens = self._encode_embedding_and_tokens(wav_48k)
+        return tokens
+
+    def cancel_active_morph(self) -> None:
+        """Cancel any in-flight background SLERP prompt morph immediately."""
+        with self._morph_lock:
+            self._morph_gen += 1
+            if self._morph_cancel is not None:
+                self._morph_cancel.set()
+
+    def wait_for_morph(self, timeout: float = 5.0) -> bool:
+        """Wait for any active background SLERP morph thread to finish (for tests/shutdown)."""
+        with self._morph_lock:
+            t = self._morph_thread
+        if t is None:
+            return True
+        t.join(timeout=timeout)
+        return not t.is_alive()
+
+    def _build_slerp_morph_plan(
+        self,
+        emb_from: np.ndarray,
+        tok_from: list[int],
+        emb_to: np.ndarray,
+        tok_to: list[int],
+        *,
+        max_steps: int,
+        compare_k: int = 4,
+    ) -> list[tuple[np.ndarray, list[int]]]:
+        """Compute intermediate SLERP stepping stones in 768-d MusicCoCa space ending at `emb_to`."""
+        if tok_from[:compare_k] == tok_to[:compare_k]:
+            return [(emb_to, tok_to)]
+        intermediates: list[tuple[np.ndarray, list[int]]] = []
+        last_prefix = tok_from[:compare_k]
+        probe_count = max(21, max_steps * 5)
+        for i in range(1, probe_count - 1):
+            alpha = i / float(probe_count - 1)
+            emb = slerp_unit(emb_from, emb_to, alpha)
+            toks = validate_tokens(self._style_encoder.tokenize(emb))
+            prefix = toks[:compare_k]
+            if prefix != last_prefix and prefix != tok_to[:compare_k]:
+                intermediates.append((emb, toks))
+                last_prefix = prefix
+        max_inter = max(0, max_steps - 1)
+        if len(intermediates) > max_inter and max_inter > 0:
+            idxs = np.round(np.linspace(0, len(intermediates) - 1, max_inter)).astype(int)
+            picked: list[tuple[np.ndarray, list[int]]] = []
+            seen: set[int] = set()
+            for idx in idxs.tolist():
+                if idx not in seen:
+                    picked.append(intermediates[idx])
+                    seen.add(idx)
+            intermediates = picked
+        elif max_inter == 0:
+            intermediates = []
+        return [*intermediates, (emb_to, tok_to)]
+
+    def _push_preset_live(
+        self,
+        *,
+        preset_id: str,
+        title: str,
+        tokens: list[int],
+        provenance: dict[str, Any],
+        roles_param: str | None,
+        verify: bool = True,
+    ) -> tuple[bool, bool, str, bool | None, str]:
+        """Atomically write `<preset_id>.json` and push it to Hello A2A via the bridge."""
+        self.presets_dir.mkdir(parents=True, exist_ok=True)
+        preset_path = self.presets_dir / f"{preset_id}.json"
+        payload = build_preset_payload(
+            title=title,
+            tokens=tokens,
+            roles=VALID_ROLES,
+            created=time.time(),
+            provenance=provenance,
+        )
+        atomic_write_json(preset_path, payload)
+
+        params: dict[str, str] = {"id": preset_id}
+        if roles_param is not None:
+            params["roles"] = roles_param
+        url = f"{self.bridge_url}/api/preset?{urlencode(params)}"
+        try:
+            code, body = self._http_get(url, 4.0)
+            reply = json.loads(body) if body else {}
+            delivered = (code == 200) and bool(reply.get("ok", False))
+            if not delivered:
+                return False, False, "", None, str(reply.get("error") or f"HTTP {code}")
+            if not verify:
+                return True, True, preset_id, None, ""
+            verified, applied_id, matched = self._verify_preset_applied(preset_id, tokens, reply)
+            return True, verified, applied_id, matched, ""
+        except Exception as exc:
+            return False, False, "", None, str(exc)
 
     def resolve_saved_path(self, raw_name: str) -> Path | None:
         name = Path(unquote(raw_name)).name
@@ -1264,8 +1379,17 @@ class PromptRouletteApp:
         saved_filename: str = "",
         keep_preset: bool = False,
         pin_roles: bool = True,
+        smooth_morph: bool | None = None,
+        morph_sec: float | None = None,
+        morph_steps: int | None = None,
     ) -> dict[str, Any]:
-        """Encode exact 10 s float mix -> write `a2a_presets/<id>.json` -> push & verify live."""
+        """Encode exact 10 s float mix -> write `a2a_presets/<id>.json` -> push & verify live.
+
+        When `smooth_morph` is enabled (default True) and a previous live embedding is cached,
+        smoothly steps across unique `k=4` SLERP stepping stones in 768-dim MusicCoCa space
+        over `morph_sec` seconds (cancelling cleanly if another selection arrives mid-glide).
+        """
+        self.cancel_active_morph()
         with self._send_lock:
             provenance: dict[str, Any]
             if saved_filename.strip():
@@ -1333,7 +1457,7 @@ class PromptRouletteApp:
                     "resampler": "soxr_vhq_16k",
                 }
 
-            tokens = self._encode_tokens(audio)
+            target_emb, tokens = self._encode_embedding_and_tokens(audio)
 
             self.presets_dir.mkdir(parents=True, exist_ok=True)
             preset_path = self.presets_dir / f"{preset_id}.json"
@@ -1352,28 +1476,151 @@ class PromptRouletteApp:
             applied_prompt_id = ""
             tokens_matched: bool | None = None
             bridge_error = ""
+            morphing = False
+            morph_step_count = 1
+
+            use_morph = self._default_smooth_morph if smooth_morph is None else bool(smooth_morph)
+            use_morph_sec = (
+                self._default_morph_sec
+                if morph_sec is None
+                else max(0.0, min(30.0, float(morph_sec)))
+            )
+            use_morph_steps = (
+                self._default_morph_steps
+                if morph_steps is None
+                else max(2, min(12, int(morph_steps)))
+            )
+
+            with self._morph_lock:
+                prev_emb = self._last_live_embedding
+                prev_toks = self._last_live_tokens
 
             if status["reachable"] and status["connected"]:
-                params: dict[str, str] = {"id": preset_id}
+                roles_param: str | None = None
                 if pin_roles:
                     active_roles = status["roles"]
-                    params["roles"] = ",".join(active_roles) if active_roles else "auto"
-                url = f"{self.bridge_url}/api/preset?{urlencode(params)}"
-                try:
-                    code, body = self._http_get(url, 4.0)
-                    reply = json.loads(body) if body else {}
-                    delivered = (code == 200) and bool(reply.get("ok", False))
-                    if not delivered:
-                        bridge_error = str(reply.get("error") or f"HTTP {code}")
-                    else:
-                        verified_applied, applied_prompt_id, tokens_matched = (
-                            self._verify_preset_applied(preset_id, tokens, reply)
+                    roles_param = ",".join(active_roles) if active_roles else "auto"
+
+                plan: list[tuple[np.ndarray, list[int]]] = []
+                if (
+                    use_morph
+                    and use_morph_sec > 0.0
+                    and target_emb is not None
+                    and prev_emb is not None
+                    and prev_toks is not None
+                ):
+                    plan = self._build_slerp_morph_plan(
+                        prev_emb,
+                        prev_toks,
+                        target_emb,
+                        tokens,
+                        max_steps=use_morph_steps,
+                    )
+
+                if len(plan) >= 2:
+                    # Push first intermediate SLERP stone immediately, then glide remaining stones in background
+                    first_emb, first_toks = plan[0]
+                    total_steps = len(plan)
+                    first_title = f"Gliding -> {title} (1/{total_steps})"
+                    delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
+                        self._push_preset_live(
+                            preset_id=MORPH_SLOT_A_ID,
+                            title=first_title,
+                            tokens=first_toks,
+                            provenance={**provenance, "morph_step": 1, "morph_total": total_steps},
+                            roles_param=roles_param,
+                            verify=True,
                         )
-                except Exception as exc:
-                    bridge_error = str(exc)
+                    )
+                    if delivered and verified_applied:
+                        morphing = True
+                        morph_step_count = total_steps
+                        cancel_ev = threading.Event()
+                        with self._morph_lock:
+                            self._last_live_embedding = first_emb
+                            self._last_live_tokens = first_toks
+                            self._morph_gen += 1
+                            my_gen = self._morph_gen
+                            self._morph_cancel = cancel_ev
+
+                        remaining = plan[1:]
+                        step_delay = use_morph_sec / float(total_steps)
+
+                        def _run_morph() -> None:
+                            for idx_off, (s_emb, s_toks) in enumerate(remaining, start=2):
+                                if cancel_ev.wait(step_delay):
+                                    return
+                                with self._morph_lock:
+                                    if self._morph_gen != my_gen:
+                                        return
+                                is_final = idx_off == total_steps
+                                if is_final:
+                                    slot_id = preset_id
+                                    step_title = title
+                                    step_prov = provenance
+                                else:
+                                    slot_id = (
+                                        MORPH_SLOT_B_ID if (idx_off % 2 == 0) else MORPH_SLOT_A_ID
+                                    )
+                                    step_title = f"Gliding -> {title} ({idx_off}/{total_steps})"
+                                    step_prov = {
+                                        **provenance,
+                                        "morph_step": idx_off,
+                                        "morph_total": total_steps,
+                                    }
+                                ok_d, _, _, _, err = self._push_preset_live(
+                                    preset_id=slot_id,
+                                    title=step_title,
+                                    tokens=s_toks,
+                                    provenance=step_prov,
+                                    roles_param=roles_param,
+                                    verify=False,
+                                )
+                                if not ok_d:
+                                    logger.warning(
+                                        "SLERP prompt morph step %d/%d failed: %s",
+                                        idx_off,
+                                        total_steps,
+                                        err,
+                                    )
+                                    return
+                                with self._morph_lock:
+                                    if self._morph_gen != my_gen:
+                                        return
+                                    self._last_live_embedding = s_emb
+                                    self._last_live_tokens = s_toks
+
+                        worker = threading.Thread(
+                            target=_run_morph,
+                            name="mrt-prompt-slerp-morph",
+                            daemon=True,
+                        )
+                        with self._morph_lock:
+                            self._morph_thread = worker
+                        worker.start()
+                else:
+                    delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
+                        self._push_preset_live(
+                            preset_id=preset_id,
+                            title=title,
+                            tokens=tokens,
+                            provenance=provenance,
+                            roles_param=roles_param,
+                            verify=True,
+                        )
+                    )
+                    if delivered and verified_applied and target_emb is not None:
+                        with self._morph_lock:
+                            self._last_live_embedding = target_emb
+                            self._last_live_tokens = tokens
 
             sent_live = bool(delivered and verified_applied)
-            if sent_live:
+            if sent_live and morphing:
+                msg = (
+                    f"⚡ Gliding in Hello A2A ({morph_step_count} SLERP stones / "
+                    f"{use_morph_sec:.0f}s) — {title}"
+                )
+            elif sent_live:
                 slot_note = "live slot" if preset_id == LIVE_AUDITION_PRESET_ID else preset_id
                 msg = f"⚡ Live in Hello A2A (verified: {slot_note}) — {title}"
             elif delivered and not verified_applied:
@@ -1401,6 +1648,8 @@ class PromptRouletteApp:
                 "applied_prompt_id": applied_prompt_id,
                 "tokens_matched": tokens_matched,
                 "sent_live": sent_live,
+                "morphing": morphing,
+                "morph_steps": morph_step_count,
                 "bridge_connected": bool(status["connected"]),
                 "message": msg,
             }
@@ -1699,6 +1948,15 @@ class _PromptRouletteHandler(BaseHTTPRequestHandler):
                     saved_filename=str(body.get("saved_filename", "")),
                     keep_preset=bool(body.get("keep_preset", False)),
                     pin_roles=bool(body.get("pin_roles", True)),
+                    smooth_morph=(
+                        None if "smooth_morph" not in body else bool(body.get("smooth_morph"))
+                    ),
+                    morph_sec=(
+                        None if "morph_sec" not in body else float(body["morph_sec"])
+                    ),
+                    morph_steps=(
+                        None if "morph_steps" not in body else int(body["morph_steps"])
+                    ),
                 )
             except KeyError as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)

@@ -19,6 +19,8 @@ from mrt3_goose.export.a2a_presets import (
 from mrt3_goose.prompts.index_store import PromptIndexStore
 from mrt3_goose.prompts.server import (
     LIVE_AUDITION_PRESET_ID,
+    MORPH_SLOT_A_ID,
+    MORPH_SLOT_B_ID,
     PromptRouletteApp,
     _PromptRouletteHandler,
     prune_roulette_presets,
@@ -509,3 +511,115 @@ def test_demixed_e2e_send_verification_gain_ladder_and_http_guards(tmp_path: Pat
 
     assert app.delete_saved(saved1["filename"]) == saved1["filename"]
     assert app.delete_saved(saved2["filename"]) == saved2["filename"]
+
+
+def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
+    """Selecting a second audio prompt smoothly glides across SLERP stepping stones."""
+    quiet_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_01_quiet_jam__s001"
+    loud_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_02_peak_jam__s001"
+    sr = TARGET_SAMPLE_RATE
+    t = np.arange(14 * sr, dtype=np.float64) / float(sr)
+    for sdir, amp in ((quiet_dir, 0.04), (loud_dir, 0.45)):
+        sig = (amp * np.sin(2.0 * np.pi * 110.0 * t))[:, None]
+        stereo = np.repeat(sig, 2, axis=1).astype(np.float32)
+        write_pcm_48k(sdir / "drums.wav", stereo, subtype="PCM_16")
+        write_pcm_48k(sdir / "bass.wav", stereo * 0.5, subtype="PCM_16")
+        write_pcm_48k(sdir / "other.wav", stereo * 0.25, subtype="PCM_16")
+
+    db_path = tmp_path / "morph_index.sqlite"
+    store = PromptIndexStore(db_path)
+    store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    tracks = {tr["song"]: tr["track_id"] for tr in store.get_summary().get("tracks", [])}
+    if not tracks:
+        with store._connect() as conn:
+            tracks = {
+                str(r[1]): str(r[0])
+                for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
+            }
+    quiet_id = next(tid for name, tid in tracks.items() if "Quiet" in name)
+    loud_id = next(tid for name, tid in tracks.items() if "Peak" in name)
+
+    presets_dir = tmp_path / "a2a_presets"
+    pushed_events: list[tuple[str, list[int]]] = []
+
+    def morph_http_get(url: str, timeout: float) -> tuple[int, str]:
+        if url.endswith("/api/status"):
+            last_id = pushed_events[-1][0] if pushed_events else ""
+            last_toks = pushed_events[-1][1] if pushed_events else []
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "model": "mrt3_spafford26_depth_r64_drop0_s0400_b8",
+                            "roles": ["bass", "drums", "other"],
+                            "promptId": last_id,
+                            "mulanTokens": last_toks,
+                        },
+                    }
+                ),
+            )
+        # Extract preset id and read its freshly written JSON tokens from disk
+        pid = url.split("id=")[1].split("&")[0]
+        toks = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))["tokens"]
+        pushed_events.append((pid, toks))
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {"promptId": pid, "mulanTokens": toks},
+                }
+            ),
+        )
+
+    app = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved",
+        presets_dir=presets_dir,
+        style_encoder=_FakeStyleEncoder(),
+        http_get=morph_http_get,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
+        default_smooth_morph=True,
+        default_morph_sec=0.08,
+        default_morph_steps=5,
+    )
+
+    # 1st send: no prior embedding -> pushes directly to roulette_live and caches emb_A
+    r1 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    assert r1["sent_live"] is True
+    assert r1["morphing"] is False
+    assert pushed_events[-1][0] == LIVE_AUDITION_PRESET_ID
+    tok_quiet = r1["tokens"]
+
+    # 2nd send: smoothly glides via hidden glide_roulette_morph_a/b stones -> roulette_live!
+    r2 = app.send_to_a2a(track_id=loud_id, start_sec=0.0)
+    assert r2["sent_live"] is True
+    assert r2["morphing"] is True
+    assert r2["morph_steps"] >= 3
+    assert app.wait_for_morph(timeout=3.0) is True
+
+    morph_seq = pushed_events[1:]
+    assert len(morph_seq) == r2["morph_steps"]
+    assert morph_seq[0][0] == MORPH_SLOT_A_ID
+    assert morph_seq[-1][0] == LIVE_AUDITION_PRESET_ID
+    assert morph_seq[-1][1] == r2["tokens"]
+    # Intermediate morph slots strictly use glide_* prefix (hidden from saved preset dropdown)
+    for pid, _ in morph_seq[:-1]:
+        assert pid in (MORPH_SLOT_A_ID, MORPH_SLOT_B_ID)
+    # Token 0 progresses strictly monotonically from quiet -> loud across SLERP stones
+    t0_path = [tok_quiet[0], *[toks[0] for _, toks in morph_seq]]
+    assert all(a < b for a, b in zip(t0_path[:-1], t0_path[1:], strict=True)), f"Non-monotonic SLERP: {t0_path}"
+
+    # 3rd send with smooth_morph=False snaps directly in 1 call
+    before_instant = len(pushed_events)
+    r3 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0, smooth_morph=False)
+    assert r3["morphing"] is False
+    assert len(pushed_events) == before_instant + 1
+    assert pushed_events[-1][0] == LIVE_AUDITION_PRESET_ID
+    assert pushed_events[-1][1] == tok_quiet
