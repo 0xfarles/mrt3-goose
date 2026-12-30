@@ -339,18 +339,18 @@ class KnobGlideEngineTest {
             // Hold LFO, run non-stopping overlay morph (Groove Lock), verify phase preserved + callback fires
             engine.setHolding(true);
             double heldPhase = engine.snapshot().phase();
-            var completed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            var completed = new java.util.concurrent.atomic.AtomicReference<Boolean>();
             engine.transitionTo(MrtProfiles.GROOVE_LOCK_KNOBS, EnumSet.allOf(MrtRole.class), false,
-                    () -> completed.set(true));
+                    completed::set);
             assertTrue(engine.snapshot().running());
             assertTrue(engine.snapshot().holding());
             assertTrue(engine.snapshot().transitioning());
-            assertFalse(completed.get());
+            assertNull(completed.get());
 
             clock.set(27.5);
             engine.tick();
             driver.awaitIdle();
-            assertTrue(completed.get());
+            assertEquals(Boolean.TRUE, completed.get());
             assertFalse(engine.snapshot().transitioning());
             assertEquals(heldPhase, engine.snapshot().phase(), 1e-6);
             assertEquals(0.68, api.status().state().knobs().get(MrtKnob.TEMPERATURE), 1e-4);
@@ -532,5 +532,71 @@ class KnobGlideEngineTest {
         assertEquals(2.0, MrtProfiles.interpolateKnobMaps(startK, endK, 0.70, 4.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
         assertEquals(2.0, MrtProfiles.interpolateKnobMaps(startK, endK, 0.31, 2.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
         assertEquals(4.0, MrtProfiles.interpolateKnobMaps(startK, endK, 0.30, 2.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+    }
+
+    @Test
+    void transitionToReportsOutcomeExactlyOnceOnCompletionSupersessionAndCancellation() {
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(100.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                KnobGlideEngine engine = new KnobGlideEngine(driver, clock::get, Runnable::run)) {
+            // Seed live Temp = 1.18
+            driver.submit(a -> a.knobs(java.util.Map.of(MrtKnob.TEMPERATURE, 1.18)));
+            driver.awaitIdle();
+            engine.setConfig(KnobGlideConfig.DEFAULT.withMinUpdateSec(0.5).withTransitionSec(6.0));
+
+            // 1. Superseded by another transitionTo -> first gets [false] outside lock, second gets [true]
+            var firstOutcomes = new java.util.ArrayList<Boolean>();
+            var secondOutcomes = new java.util.ArrayList<Boolean>();
+            engine.transitionTo(java.util.Map.of(MrtKnob.TEMPERATURE, 0.90), null, false, ok -> {
+                assertFalse(Thread.holdsLock(engine), "Callback must run outside engine lock");
+                firstOutcomes.add(ok);
+            });
+            assertTrue(engine.snapshot().transitioning());
+            assertTrue(firstOutcomes.isEmpty());
+
+            clock.set(101.0);
+            engine.transitionTo(java.util.Map.of(MrtKnob.TEMPERATURE, 1.00), null, false, secondOutcomes::add);
+            assertEquals(java.util.List.of(false), firstOutcomes,
+                    "Superseded ramp must invoke callback exactly once with false");
+            assertTrue(secondOutcomes.isEmpty());
+
+            clock.set(108.0);
+            engine.tick();
+            driver.awaitIdle();
+            assertEquals(java.util.List.of(false), firstOutcomes);
+            assertEquals(java.util.List.of(true), secondOutcomes);
+
+            // 2. Cancelled by stop(), notifyManualKnobEdit(), setDirectPosition(), nudge(), start(), resetHome()
+            java.util.List<Runnable> cancellers = java.util.List.of(
+                    engine::stop,
+                    () -> engine.notifyManualKnobEdit(MrtKnob.TEMPERATURE, 1.05),
+                    () -> engine.setDirectPosition(0.5),
+                    () -> engine.nudge(0.1),
+                    engine::start,
+                    engine::resetHome);
+            for (int i = 0; i < cancellers.size(); i++) {
+                double target = (i % 2 == 0) ? 0.70 : 1.25;
+                var outcomes = new java.util.ArrayList<Boolean>();
+                clock.set(200.0 + i * 10.0);
+                engine.transitionTo(java.util.Map.of(MrtKnob.TEMPERATURE, target), null, false, true, 6.0, ok -> {
+                    assertFalse(Thread.holdsLock(engine), "Cancel callback must run outside engine lock");
+                    outcomes.add(ok);
+                });
+                assertTrue(engine.snapshot().transitioning(), "Expected active ramp before cancel #" + i);
+                cancellers.get(i).run();
+                assertEquals(java.util.List.of(false), outcomes,
+                        "Cancelled ramp #" + i + " must report false exactly once");
+                // Advancing past original ramp end must never re-invoke the callback
+                clock.set(200.0 + i * 10.0 + 8.0);
+                engine.tick();
+                assertEquals(java.util.List.of(false), outcomes);
+            }
+
+            // 3. Immediate snap (smooth=false) reports [true] exactly once
+            var snapOutcomes = new java.util.ArrayList<Boolean>();
+            engine.transitionTo(java.util.Map.of(MrtKnob.TEMPERATURE, 0.95), null, false, false, 0.0, snapOutcomes::add);
+            assertEquals(java.util.List.of(true), snapOutcomes);
+        }
     }
 }

@@ -335,7 +335,9 @@ class MrtConsolePanelTest {
                 driver.awaitIdle();
                 flushEdt();
 
-                // Seed live Style Strength = 1.40 and Smooth switch ON (6.0s -> 2.1s dip + 3.9s bloom)
+                // Seed live Style Strength = 1.40, Smooth switch ON, and opt in to Style dip
+                assertFalse(panel.isPresetStyleDipEnabled(), "Style Strength dip must default to OFF");
+                panel.setPresetStyleDipEnabled(true);
                 assertEquals(0.4, MrtConsolePanel.PRESET_DIP_STYLE_FLOOR, 1e-9);
                 assertEquals(
                         MrtKnob.STYLE_STRENGTH.atStep(
@@ -509,6 +511,123 @@ class MrtConsolePanelTest {
                         "Hardware I/O Offset must NEVER be overwritten by restored snapshot");
             } finally {
                 p2.close();
+                flushEdt();
+            }
+        }
+    }
+
+    @Test
+    void grooveLockReleaseInterruptedByManualEditStillUnHoldsLfos(@TempDir Path emptyPresets) throws Exception {
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(100.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, clock::get, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, clock::get, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                // Seed live knobs far from Groove Lock (Temp 1.18) with Smooth switch ON (6 s ramp)
+                driver.submit(a -> a.knobs(java.util.Map.of(
+                        MrtKnob.TEMPERATURE, 1.18,
+                        MrtKnob.TOP_K, 70.0,
+                        MrtKnob.COHERENCE, 0.92,
+                        MrtKnob.STYLE_RESOLUTION, 2.0,
+                        MrtKnob.ROLE_STRENGTH, 1.20)));
+                driver.awaitIdle();
+                flushEdt();
+
+                // Start both LFOs
+                SwingUtilities.invokeAndWait(() -> {
+                    glide.start();
+                    knobGlide.start();
+                });
+                driver.awaitIdle();
+                flushEdt();
+                assertTrue(glide.snapshot().running() && !glide.snapshot().holding());
+                assertTrue(knobGlide.snapshot().running() && !knobGlide.snapshot().holding());
+
+                // Engage Groove Lock -> holds both LFOs and starts smooth engage ramp
+                SwingUtilities.invokeAndWait(() -> panel.knobDeck().grooveLockButton().doClick());
+                driver.awaitIdle();
+                flushEdt();
+                assertTrue(panel.isGrooveLockActive());
+                assertTrue(glide.snapshot().holding());
+                assertTrue(knobGlide.snapshot().holding());
+
+                // Finish engage ramp
+                clock.set(107.0);
+                knobGlide.tick();
+                driver.awaitIdle();
+                flushEdt();
+
+                // Release Groove Lock -> starts smooth release ramp while LFOs wait to un-hold
+                SwingUtilities.invokeAndWait(() -> panel.knobDeck().grooveLockButton().doClick());
+                flushEdt();
+                assertFalse(panel.isGrooveLockActive());
+                assertTrue(knobGlide.snapshot().transitioning());
+
+                // Interrupt the release ramp mid-way with a manual knob edit (R11)
+                clock.set(109.0);
+                knobGlide.notifyManualKnobEdit(MrtKnob.TEMPERATURE, 1.10);
+                flushEdt();
+
+                assertFalse(knobGlide.snapshot().transitioning());
+                assertFalse(glide.snapshot().holding(),
+                        "Interrupted Groove Lock release must still un-hold Prompt Glide LFO (R11)");
+                assertFalse(knobGlide.snapshot().holding(),
+                        "Interrupted Groove Lock release must still un-hold Knob Glide LFO (R11)");
+            } finally {
+                panel.close();
+                flushEdt();
+            }
+        }
+    }
+
+    @Test
+    void presetClickWithSmoothSwitchOnDispatchesDirectlyByDefault(@TempDir Path emptyPresets) throws Exception {
+        FakeMrtApi api = new FakeMrtApi();
+        AtomicReference<Double> clock = new AtomicReference<>(100.0);
+        try (MrtDriver driver = new MrtDriver(api, Runnable::run);
+                GlideEngine glide = new GlideEngine(driver, () -> null, clock::get, Runnable::run);
+                KnobGlideEngine knobGlide = new KnobGlideEngine(driver, clock::get, Runnable::run)) {
+            PresetStore store = new PresetStore(emptyPresets);
+            AtomicReference<MrtConsolePanel> ref = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> ref.set(new MrtConsolePanel(
+                    driver, store, glide, knobGlide, MrtConsolePanel.LayoutMode.COMPACT, "", true)));
+            MrtConsolePanel panel = ref.get();
+            try {
+                driver.submit(MrtApi::status);
+                driver.awaitIdle();
+                flushEdt();
+
+                driver.submit(a -> a.knobs(java.util.Map.of(MrtKnob.STYLE_STRENGTH, 1.40)));
+                driver.awaitIdle();
+                flushEdt();
+                String beforePreset = api.status().state().promptId();
+                assertTrue(glide.config().smoothTransitions());
+                assertFalse(panel.isPresetStyleDipEnabled());
+
+                // With dip off by default, clicking preset dispatches directly with no Style dip ramp
+                SwingUtilities.invokeAndWait(() -> panel.ladderPanel().randomPresetButton().doClick());
+                driver.awaitIdle();
+                flushEdt();
+
+                String afterPreset = api.status().state().promptId();
+                assertFalse(afterPreset.isBlank());
+                assertFalse(afterPreset.equals(beforePreset),
+                        "Preset click with dip off by default must dispatch immediately");
+                assertFalse(knobGlide.snapshot().transitioning(),
+                        "Preset click with dip off by default must not start a Style Strength dip");
+                assertEquals(1.40, api.status().state().knobs().get(MrtKnob.STYLE_STRENGTH), 1e-4);
+            } finally {
+                panel.close();
                 flushEdt();
             }
         }

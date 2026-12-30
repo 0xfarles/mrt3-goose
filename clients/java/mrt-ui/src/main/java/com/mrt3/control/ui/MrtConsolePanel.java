@@ -111,6 +111,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
     private PendingBridgeRestore pendingRestore;
     private int presetTransitionGen;
     private Double presetDipRestoreStyle;
+    private volatile boolean presetStyleDipEnabled;
     private String actionMessage = "";
     private boolean closed;
 
@@ -535,7 +536,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 grooveLockRestore = null;
                 knobDeck.setGrooveLockSelected(false);
                 if (restore != null) {
-                    Runnable resumeLfas = () -> runOnEdt(() -> {
+                    Consumer<Boolean> resumeLfos = completed -> runOnEdt(() -> {
                         if (!closed && grooveLockRestore == null) {
                             if (restore.heldPromptGlide()) {
                                 glideEngine.setHolding(false);
@@ -545,7 +546,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                             }
                         }
                     });
-                    knobGlideEngine.transitionTo(restore.knobs(), restore.roles(), false, resumeLfas);
+                    knobGlideEngine.transitionTo(restore.knobs(), restore.roles(), false, resumeLfos);
                 }
             }
         });
@@ -650,6 +651,19 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
 
     static final double PRESET_DIP_STYLE_FLOOR = 0.4;
 
+    /**
+     * Returns whether console preset clicks dip Style Strength before swapping
+     * when Smooth switch is enabled. Defaults to {@code false}.
+     */
+    public boolean isPresetStyleDipEnabled() {
+        return presetStyleDipEnabled;
+    }
+
+    /** Enables or disables the Style Strength dip around console preset clicks. */
+    public void setPresetStyleDipEnabled(boolean enabled) {
+        this.presetStyleDipEnabled = enabled;
+    }
+
     private void onPresetSelected(String presetId) {
         glideEngine.stop();
         Set<MrtRole> pinned = ladderPanel.isPinRolesSelected() ? knobDeck.activeRoles() : null;
@@ -663,7 +677,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                         ? st.knobs().get(MrtKnob.STYLE_STRENGTH)
                         : MrtProfiles.LIVE_CALIBRATED.get(MrtKnob.STYLE_STRENGTH));
 
-        if (!smooth || st == null || liveStyle <= PRESET_DIP_STYLE_FLOOR + 0.10) {
+        if (!presetStyleDipEnabled || !smooth || st == null || liveStyle <= PRESET_DIP_STYLE_FLOOR + 0.10) {
             presetTransitionGen++;
             presetDipRestoreStyle = null;
             dispatchPresetNow(presetId, pinned, null);
@@ -682,8 +696,8 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
                 false,
                 true,
                 dipSec,
-                () -> runOnEdt(() -> {
-                    if (closed || presetTransitionGen != myGen) {
+                completed -> runOnEdt(() -> {
+                    if (!Boolean.TRUE.equals(completed) || closed || presetTransitionGen != myGen) {
                         return;
                     }
                     dispatchPresetNow(presetId, pinned, () -> runOnEdt(() -> {

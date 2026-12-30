@@ -111,7 +111,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
     private boolean targetMorphRolesSent;
     private double targetMorphStartSec;
     private double targetMorphEndSec;
-    private Runnable targetMorphOnComplete;
+    private Consumer<Boolean> targetMorphOnComplete;
 
     private double pendingPosTarget = Double.NaN;
     private ScheduledFuture<?> posFlushTask;
@@ -222,7 +222,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             return;
         }
         KnobDispatch dispatch = null;
-        Runnable completed = null;
+        Consumer<Boolean> completed = null;
         KnobGlideSnapshot snap;
         synchronized (this) {
             boolean shapeChanged = nextConfig.shape() != this.config.shape()
@@ -261,7 +261,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             snap = snapshotLocked();
         }
         dispatchOutsideLock(dispatch);
-        runSafely(completed);
+        runSafely(completed, true);
         deliverSnapshot(snap);
     }
 
@@ -271,13 +271,14 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
 
     public void start() {
         KnobDispatch dispatch;
+        Consumer<Boolean> cancelled;
         KnobGlideSnapshot snap;
         synchronized (this) {
             double now = clockSeconds.getAsDouble();
             Map<MrtKnob, Double> prevKnobs = captureLiveKnobsLocked(true);
             boolean hasPrevState = !lastSentKnobs.isEmpty() || targetMorphActive || hasDriverKnobsLocked();
             double prevPos = this.normalizedPos;
-            clearTargetMorphLocked();
+            cancelled = clearTargetMorphLocked();
             if (config.shape().isOneShotRamp()) {
                 this.elapsedSec = 0.0;
                 this.phase = 0.0;
@@ -309,18 +310,20 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             }
             snap = snapshotLocked();
         }
+        runSafely(cancelled, false);
         dispatchOutsideLock(dispatch);
         deliverSnapshot(snap);
     }
 
     public void stop() {
+        Consumer<Boolean> cancelled;
         KnobGlideSnapshot snap;
         synchronized (this) {
             this.running = false;
             this.holding = false;
             this.manualOverrideActive = false;
             this.lfoMorphActive = false;
-            clearTargetMorphLocked();
+            cancelled = clearTargetMorphLocked();
             this.lastTickSec = Double.NaN;
             cancelTickLocked();
             snap = snapshotLocked();
@@ -334,6 +337,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
                 forgetDroppedLocked(dropped, null);
             }
         }
+        runSafely(cancelled, false);
         deliverSnapshot(snap);
     }
 
@@ -365,11 +369,12 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
 
     public void resetHome() {
         KnobDispatch dispatch;
+        Consumer<Boolean> cancelled;
         KnobGlideSnapshot snap;
         synchronized (this) {
             Map<MrtKnob, Double> prevKnobs = captureLiveKnobsLocked(false);
             double prevPos = this.normalizedPos;
-            clearTargetMorphLocked();
+            cancelled = clearTargetMorphLocked();
             this.elapsedSec = 0.0;
             this.phase = 0.0;
             this.previewCycle = 0;
@@ -395,6 +400,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             }
             snap = snapshotLocked();
         }
+        runSafely(cancelled, false);
         dispatchOutsideLock(dispatch);
         deliverSnapshot(snap);
     }
@@ -402,6 +408,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
     /** Manually nudges normalized morph position by {@code delta} and dispatches immediately. */
     public void nudge(double delta) {
         KnobDispatch dispatch;
+        Consumer<Boolean> cancelled;
         KnobGlideSnapshot snap;
         synchronized (this) {
             double nextPos = clamp01(this.normalizedPos + delta);
@@ -410,13 +417,14 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             this.walkPos = nextPos;
             this.pendingPosTarget = Double.NaN;
             this.lfoMorphActive = false;
-            clearTargetMorphLocked();
+            cancelled = clearTargetMorphLocked();
             if (running) {
                 engageManualOverrideLocked(now, nextPos);
             }
             dispatch = applyPositionLocked(nextPos, now, true);
             snap = snapshotLocked();
         }
+        runSafely(cancelled, false);
         dispatchOutsideLock(dispatch);
         deliverSnapshot(snap);
     }
@@ -446,7 +454,8 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
      * When {@link KnobGlideConfig#smoothTransitions()} is enabled and live knobs
      * differ from {@code targetKnobs}, smoothly glides every continuous knob on a
      * timer over {@link KnobGlideConfig#transitionSec()} (e.g. {@code Temp 1.10 -> 1.00}),
-     * invoking {@code onComplete} once landed. When disabled, applies immediately.
+     * invoking {@code onComplete} exactly once with {@code true} when the target is
+     * reached or {@code false} if superseded or cancelled. When disabled, applies immediately.
      *
      * @param stopLfo {@code true} to stop any running LFO (profiles / live defaults);
      *                {@code false} to preserve a held LFO phase (Groove Lock).
@@ -455,7 +464,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             Map<MrtKnob, Double> targetKnobs,
             Set<MrtRole> targetRoles,
             boolean stopLfo,
-            Runnable onComplete) {
+            Consumer<Boolean> onComplete) {
         KnobGlideConfig cfg = config();
         transitionTo(targetKnobs, targetRoles, stopLfo, cfg.smoothTransitions(), cfg.transitionSec(), onComplete);
     }
@@ -463,6 +472,8 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
     /**
      * Full overload allowing callers (e.g. preset Style-Strength dip/bloom) to
      * specify explicit smoothing and duration independently of {@link KnobGlideConfig}.
+     * {@code onComplete}, if non-null, is invoked exactly once outside the lock with
+     * {@code true} on arrival or {@code false} when superseded or cancelled.
      */
     public void transitionTo(
             Map<MrtKnob, Double> targetKnobs,
@@ -470,13 +481,14 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             boolean stopLfo,
             boolean smooth,
             double durationSec,
-            Runnable onComplete) {
+            Consumer<Boolean> onComplete) {
         if ((targetKnobs == null || targetKnobs.isEmpty()) && targetRoles == null) {
-            runSafely(onComplete);
+            runSafely(onComplete, true);
             return;
         }
         KnobDispatch dispatch = null;
-        Runnable immediateComplete = null;
+        Consumer<Boolean> superseded;
+        Consumer<Boolean> immediateComplete = null;
         KnobGlideSnapshot snap;
         synchronized (this) {
             double now = clockSeconds.getAsDouble();
@@ -491,7 +503,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
                 this.lastTickSec = Double.NaN;
             }
             this.lfoMorphActive = false;
-            clearTargetMorphLocked();
+            superseded = clearTargetMorphLocked();
 
             EnumMap<MrtKnob, Double> cleanTargets = new EnumMap<>(MrtKnob.class);
             if (targetKnobs != null) {
@@ -563,8 +575,9 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             }
             snap = snapshotLocked();
         }
+        runSafely(superseded, false);
         dispatchOutsideLock(dispatch);
-        runSafely(immediateComplete);
+        runSafely(immediateComplete, true);
         deliverSnapshot(snap);
     }
 
@@ -574,6 +587,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
      * for {@value #MANUAL_HOLD_SEC} s so the player's hand is never fought.
      */
     public void notifyManualKnobEdit(MrtKnob knob, double value) {
+        Consumer<Boolean> cancelled = null;
         KnobGlideSnapshot snap = null;
         synchronized (this) {
             if (knob != null && Double.isFinite(value)) {
@@ -587,7 +601,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
                 currentKnobs = Collections.unmodifiableMap(updated);
             }
             if (targetMorphActive) {
-                clearTargetMorphLocked();
+                cancelled = clearTargetMorphLocked();
                 if (!running) {
                     cancelTickLocked();
                 }
@@ -608,6 +622,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
                 forgetDroppedLocked(dropped, knob);
             }
         }
+        runSafely(cancelled, false);
         deliverSnapshot(snap);
     }
 
@@ -618,7 +633,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
      */
     public void tick() {
         KnobDispatch dispatch = null;
-        Runnable completed = null;
+        Consumer<Boolean> completed = null;
         KnobGlideSnapshot snap = null;
         synchronized (this) {
             double now = clockSeconds.getAsDouble();
@@ -673,7 +688,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             }
         }
         dispatchOutsideLock(dispatch);
-        runSafely(completed);
+        runSafely(completed, true);
         if (snap != null) {
             deliverSnapshot(snap);
         }
@@ -723,6 +738,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
     /** Directly sets the morph position {@code [0, 1]} (e.g., Fractal expression pedal). */
     public void setDirectPosition(double pos) {
         KnobDispatch dispatch = null;
+        Consumer<Boolean> cancelled;
         KnobGlideSnapshot snap;
         synchronized (this) {
             double clamped = clamp01(pos);
@@ -730,7 +746,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             this.normalizedPos = clamped;
             this.walkPos = clamped;
             this.lfoMorphActive = false;
-            clearTargetMorphLocked();
+            cancelled = clearTargetMorphLocked();
             if (running) {
                 engageManualOverrideLocked(now, clamped);
             }
@@ -751,6 +767,7 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             }
             snap = snapshotLocked();
         }
+        runSafely(cancelled, false);
         dispatchOutsideLock(dispatch);
         deliverSnapshot(snap);
     }
@@ -801,13 +818,15 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
         this.lfoMorphEndSec = nowSec + Math.max(0.5, durationSec);
     }
 
-    private void clearTargetMorphLocked() {
+    private Consumer<Boolean> clearTargetMorphLocked() {
+        Consumer<Boolean> pending = this.targetMorphOnComplete;
         this.targetMorphActive = false;
         this.targetMorphStartKnobs = null;
         this.targetMorphEndKnobs = null;
         this.targetMorphRoles = null;
         this.targetMorphRolesSent = true;
         this.targetMorphOnComplete = null;
+        return pending;
     }
 
     private void forgetDroppedLocked(KnobDispatch dropped, MrtKnob preserveKnob) {
@@ -832,8 +851,8 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
         }
     }
 
-    private Runnable consumeTargetMorphCallbackLocked() {
-        Runnable cb = this.targetMorphOnComplete;
+    private Consumer<Boolean> consumeTargetMorphCallbackLocked() {
+        Consumer<Boolean> cb = this.targetMorphOnComplete;
         this.targetMorphOnComplete = null;
         return cb;
     }
@@ -1094,12 +1113,12 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
                 roleDelta);
     }
 
-    private static void runSafely(Runnable task) {
+    private static void runSafely(Consumer<Boolean> task, boolean completed) {
         if (task == null) {
             return;
         }
         try {
-            task.run();
+            task.accept(completed);
         } catch (RuntimeException e) {
             LOG.warn("KnobGlideEngine transition completion callback threw", e);
         }
