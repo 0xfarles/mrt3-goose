@@ -336,6 +336,12 @@ class MrtConsolePanelTest {
                 flushEdt();
 
                 // Seed live Style Strength = 1.40 and Smooth switch ON (6.0s -> 2.1s dip + 3.9s bloom)
+                assertEquals(0.4, MrtConsolePanel.PRESET_DIP_STYLE_FLOOR, 1e-9);
+                assertEquals(
+                        MrtKnob.STYLE_STRENGTH.atStep(
+                                MrtKnob.STYLE_STRENGTH.toStep(MrtConsolePanel.PRESET_DIP_STYLE_FLOOR)),
+                        MrtConsolePanel.PRESET_DIP_STYLE_FLOOR,
+                        1e-9);
                 driver.submit(a -> a.knobs(java.util.Map.of(MrtKnob.STYLE_STRENGTH, 1.40)));
                 driver.awaitIdle();
                 flushEdt();

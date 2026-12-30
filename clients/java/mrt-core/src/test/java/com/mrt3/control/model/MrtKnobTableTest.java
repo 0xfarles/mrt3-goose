@@ -93,4 +93,38 @@ class MrtKnobTableTest {
             assertTrue(step >= 0 && step <= knob.steps());
         }
     }
+
+    @Test
+    void guidanceKnobStepsMatchModelBinsAndAllProfileValuesAreBinCentres() {
+        assertEquals(0.2, MrtKnob.STYLE_STRENGTH.step(), 1e-9);
+        assertEquals(0.2, MrtKnob.ROLE_STRENGTH.step(), 1e-9);
+        assertEquals(0.1, MrtKnob.INPUT_STRENGTH.step(), 1e-9);
+
+        assertEquals(1.0, MrtProfiles.TYPE2_SPACE.knobs().get(MrtKnob.STYLE_STRENGTH), 1e-9);
+        assertEquals(1.6, MrtProfiles.BAND_LEADS.knobs().get(MrtKnob.STYLE_STRENGTH), 1e-9);
+        assertEquals(1.4, MrtProfiles.DYNAMIC_JAM.knobs().get(MrtKnob.ROLE_STRENGTH), 1e-9);
+
+        MrtKnob[] binned = {MrtKnob.STYLE_STRENGTH, MrtKnob.ROLE_STRENGTH, MrtKnob.INPUT_STRENGTH};
+        for (MrtProfile profile : MrtProfiles.LIVE_PROFILES) {
+            for (MrtKnob k : binned) {
+                Double val = profile.knobs().get(k);
+                if (val != null) {
+                    assertEquals(k.atStep(k.toStep(val)), val, 1e-9,
+                            profile.id() + " " + k + "=" + val + " must sit on a model bin centre");
+                }
+            }
+        }
+        for (var map : java.util.List.of(
+                MrtProfiles.GROOVE_LOCK_KNOBS,
+                MrtProfiles.LIVE_CALIBRATED,
+                MrtProfiles.STOCK_REFERENCE)) {
+            for (MrtKnob k : binned) {
+                Double val = map.get(k);
+                if (val != null) {
+                    assertEquals(k.atStep(k.toStep(val)), val, 1e-9,
+                            "Preset map " + k + "=" + val + " must sit on a model bin centre");
+                }
+            }
+        }
+    }
 }

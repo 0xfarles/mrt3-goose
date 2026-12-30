@@ -648,7 +648,7 @@ public final class MrtConsolePanel extends JPanel implements AutoCloseable {
         return ladderPanel.triggerRandomPrompt();
     }
 
-    private static final double PRESET_DIP_STYLE_FLOOR = 0.35;
+    static final double PRESET_DIP_STYLE_FLOOR = 0.4;
 
     private void onPresetSelected(String presetId) {
         glideEngine.stop();

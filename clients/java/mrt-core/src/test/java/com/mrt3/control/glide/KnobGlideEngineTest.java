@@ -362,4 +362,175 @@ class KnobGlideEngineTest {
             assertFalse(engine.snapshot().transitioning());
         }
     }
+
+    @Test
+    void stopAndManualEditDropWaitingCoalescedDispatchAndForgetDroppedKnobs() throws Exception {
+        // Part A: stop() drops waiting dispatch and removes dropped knobs from lastSentKnobs (R4)
+        {
+            FakeMrtApi delegate = new FakeMrtApi();
+            var firstEntered = new java.util.concurrent.CountDownLatch(1);
+            var releaseFirst = new java.util.concurrent.CountDownLatch(1);
+            var knobCalls = new java.util.concurrent.CopyOnWriteArrayList<java.util.Map<MrtKnob, Double>>();
+            MrtApi blockingApi = new MrtApi() {
+                @Override public MrtReply status() { return delegate.status(); }
+                @Override public MrtReply play() { return delegate.play(); }
+                @Override public MrtReply stop() { return delegate.stop(); }
+                @Override public MrtReply resetModel() { return delegate.resetModel(); }
+                @Override public MrtReply selectModel(String name) { return delegate.selectModel(name); }
+                @Override public MrtReply prompt(String text) { return delegate.prompt(text); }
+                @Override public MrtReply selectPreset(String id, Set<MrtRole> r) { return delegate.selectPreset(id, r); }
+                @Override public MrtReply roles(Set<MrtRole> roles) { return delegate.roles(roles); }
+                @Override public MrtReply rawMessage(String jsonObject) { return delegate.rawMessage(jsonObject); }
+                @Override
+                public MrtReply knobs(java.util.Map<MrtKnob, Double> values) {
+                    knobCalls.add(java.util.Map.copyOf(values));
+                    if (knobCalls.size() == 1) {
+                        firstEntered.countDown();
+                        try {
+                            releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return delegate.knobs(values);
+                }
+            };
+
+            AtomicReference<Double> clock = new AtomicReference<>(100.0);
+            try (MrtDriver driver = new MrtDriver(blockingApi, Runnable::run);
+                    KnobGlideEngine engine = new KnobGlideEngine(driver, clock::get, Runnable::run)) {
+                engine.setEndpoints(MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE);
+                engine.setConfig(new KnobGlideConfig(LfoShape.RAMP_UP, 20.0, 0.5, 0.0, 1.0, false, 1L)
+                        .withSmoothTransitions(false));
+
+                engine.start();
+                assertTrue(firstEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+                // Buffer a waiting dispatch at pos=0.5 (Temp 1.05, Top-K 45)
+                clock.set(110.0);
+                engine.tick();
+
+                engine.stop();
+                releaseFirst.countDown();
+                driver.awaitIdle();
+                driver.awaitIdle();
+
+                assertEquals(1, knobCalls.size(),
+                        "stop() must drop the waiting coalesced knob dispatch (R4)");
+
+                // Now setDirectPosition(0.5) uses diff-only (forceAll=false); because dropped knobs
+                // were removed from lastSentKnobs, Temp=1.05 and Top-K=45 MUST now be sent.
+                clock.set(111.0);
+                engine.setDirectPosition(0.5);
+                driver.awaitIdle();
+                assertEquals(2, knobCalls.size(),
+                        "Engine must forget dropped knobs from lastSentKnobs so later diff still sends them");
+                assertEquals(1.05, knobCalls.get(1).get(MrtKnob.TEMPERATURE), 1e-4);
+                assertEquals(45.0, knobCalls.get(1).get(MrtKnob.TOP_K), 1e-4);
+            }
+        }
+
+        // Part B: notifyManualKnobEdit drops waiting dispatch, preserves edited knob, forgets others (R10)
+        {
+            FakeMrtApi delegate = new FakeMrtApi();
+            var firstEntered = new java.util.concurrent.CountDownLatch(1);
+            var releaseFirst = new java.util.concurrent.CountDownLatch(1);
+            var knobCalls = new java.util.concurrent.CopyOnWriteArrayList<java.util.Map<MrtKnob, Double>>();
+            MrtApi blockingApi = new MrtApi() {
+                @Override public MrtReply status() { return delegate.status(); }
+                @Override public MrtReply play() { return delegate.play(); }
+                @Override public MrtReply stop() { return delegate.stop(); }
+                @Override public MrtReply resetModel() { return delegate.resetModel(); }
+                @Override public MrtReply selectModel(String name) { return delegate.selectModel(name); }
+                @Override public MrtReply prompt(String text) { return delegate.prompt(text); }
+                @Override public MrtReply selectPreset(String id, Set<MrtRole> r) { return delegate.selectPreset(id, r); }
+                @Override public MrtReply roles(Set<MrtRole> roles) { return delegate.roles(roles); }
+                @Override public MrtReply rawMessage(String jsonObject) { return delegate.rawMessage(jsonObject); }
+                @Override
+                public MrtReply knobs(java.util.Map<MrtKnob, Double> values) {
+                    knobCalls.add(java.util.Map.copyOf(values));
+                    if (knobCalls.size() == 1) {
+                        firstEntered.countDown();
+                        try {
+                            releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return delegate.knobs(values);
+                }
+            };
+
+            AtomicReference<Double> clock = new AtomicReference<>(100.0);
+            try (MrtDriver driver = new MrtDriver(blockingApi, Runnable::run);
+                    KnobGlideEngine engine = new KnobGlideEngine(driver, clock::get, Runnable::run)) {
+                engine.setEndpoints(MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE);
+                engine.setConfig(new KnobGlideConfig(LfoShape.RAMP_UP, 20.0, 0.5, 0.0, 1.0, false, 1L)
+                        .withSmoothTransitions(false));
+
+                engine.start();
+                assertTrue(firstEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+                // Buffer a waiting dispatch at pos=0.5 (Temp 1.05, Top-K 45)
+                clock.set(110.0);
+                engine.tick();
+
+                // User drags Temperature manually while dispatch 1 is still in flight
+                engine.notifyManualKnobEdit(MrtKnob.TEMPERATURE, 1.25);
+                releaseFirst.countDown();
+                driver.awaitIdle();
+                driver.awaitIdle();
+
+                assertEquals(1, knobCalls.size(),
+                        "notifyManualKnobEdit must drop stale waiting LFO dispatch (R10)");
+
+                // Later diff to pos=0.5 must still deliver Top-K=45 (forgotten when dropped)
+                clock.set(111.0);
+                engine.setDirectPosition(0.5);
+                driver.awaitIdle();
+                assertEquals(2, knobCalls.size());
+                assertEquals(45.0, knobCalls.get(1).get(MrtKnob.TOP_K), 1e-4);
+            }
+        }
+    }
+
+    @Test
+    void creativityLfoDiscreteThresholdsAreStaggered() {
+        Set<MrtRole> allRoles = EnumSet.allOf(MrtRole.class);
+        Set<MrtRole> autoRoles = Set.of();
+
+        // Going up from Tight Pocket (k=4, B+D+K) -> Type-II Space (k=2, Auto):
+        // roles flip at 0.60, style depth flips at 0.70 (never on the same tick)
+        assertEquals(allRoles, MrtProfiles.resolveInterpolatedRoles(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.59, allRoles));
+        assertEquals(autoRoles, MrtProfiles.resolveInterpolatedRoles(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.60, allRoles));
+        assertEquals(4.0, MrtProfiles.interpolateKnobs(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.60, 4.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+        assertEquals(4.0, MrtProfiles.interpolateKnobs(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.69, 4.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+        assertEquals(2.0, MrtProfiles.interpolateKnobs(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.70, 4.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+
+        // Going down from Type-II Space (k=2, Auto) -> Tight Pocket (k=4, B+D+K):
+        // roles flip at 0.40, style depth flips at 0.30
+        assertEquals(autoRoles, MrtProfiles.resolveInterpolatedRoles(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.41, autoRoles));
+        assertEquals(allRoles, MrtProfiles.resolveInterpolatedRoles(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.40, autoRoles));
+        assertEquals(2.0, MrtProfiles.interpolateKnobs(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.40, 2.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+        assertEquals(2.0, MrtProfiles.interpolateKnobs(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.31, 2.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+        assertEquals(4.0, MrtProfiles.interpolateKnobs(
+                MrtProfiles.TIGHT_POCKET, MrtProfiles.TYPE2_SPACE, 0.30, 2.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+
+        // interpolateKnobMaps also uses [0.30, 0.70] for STYLE_RESOLUTION
+        var startK = java.util.Map.of(MrtKnob.STYLE_RESOLUTION, 4.0);
+        var endK = java.util.Map.of(MrtKnob.STYLE_RESOLUTION, 2.0);
+        assertEquals(4.0, MrtProfiles.interpolateKnobMaps(startK, endK, 0.69, 4.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+        assertEquals(2.0, MrtProfiles.interpolateKnobMaps(startK, endK, 0.70, 4.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+        assertEquals(2.0, MrtProfiles.interpolateKnobMaps(startK, endK, 0.31, 2.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+        assertEquals(4.0, MrtProfiles.interpolateKnobMaps(startK, endK, 0.30, 2.0).get(MrtKnob.STYLE_RESOLUTION), 1e-9);
+    }
 }

@@ -332,4 +332,98 @@ class GlideEngineTest {
             assertEquals(4, engine.snapshot().activeStepIndex());
         }
     }
+
+    @Test
+    void stopDropsWaitingCoalescedDispatch() throws Exception {
+        FakeMrtApi delegate = new FakeMrtApi();
+        var firstEntered = new java.util.concurrent.CountDownLatch(1);
+        var releaseFirst = new java.util.concurrent.CountDownLatch(1);
+        var selectCalls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        com.mrt3.control.api.MrtApi blockingApi = new com.mrt3.control.api.MrtApi() {
+            @Override
+            public com.mrt3.control.model.MrtReply status() {
+                return delegate.status();
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply play() {
+                return delegate.play();
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply stop() {
+                return delegate.stop();
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply resetModel() {
+                return delegate.resetModel();
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply selectModel(String name) {
+                return delegate.selectModel(name);
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply prompt(String text) {
+                return delegate.prompt(text);
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply selectPreset(
+                    String presetId, java.util.Set<MrtRole> pinnedRoles) {
+                selectCalls.add(presetId);
+                if (selectCalls.size() == 1) {
+                    firstEntered.countDown();
+                    try {
+                        releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return delegate.selectPreset(presetId, pinnedRoles);
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply roles(java.util.Set<MrtRole> roles) {
+                return delegate.roles(roles);
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply knobs(java.util.Map<com.mrt3.control.model.MrtKnob, Double> values) {
+                return delegate.knobs(values);
+            }
+
+            @Override
+            public com.mrt3.control.model.MrtReply rawMessage(String jsonObject) {
+                return delegate.rawMessage(jsonObject);
+            }
+        };
+
+        AtomicReference<Double> clock = new AtomicReference<>(0.0);
+        try (MrtDriver driver = new MrtDriver(blockingApi, Runnable::run);
+                GlideEngine engine = new GlideEngine(driver, () -> null, clock::get, Runnable::run)) {
+            engine.setLadder(threeRungLadder());
+            engine.setConfig(new GlideConfig(LfoShape.RAMP_UP, 20.0, 0.5, 0.0, 1.0, true, false, 1L)
+                    .withSmoothTransitions(false));
+
+            // 1st dispatch ("s0") enters driver thread and blocks
+            engine.start();
+            assertTrue(firstEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+            // 2nd dispatch ("s2") is queued as coalescer's waiting item while s0 is in flight
+            clock.set(10.0);
+            engine.tick();
+
+            // stop() must drop the waiting "s2" before "s0" finishes
+            engine.stop();
+            releaseFirst.countDown();
+            driver.awaitIdle();
+            driver.awaitIdle();
+
+            assertEquals(List.of("s0"), selectCalls,
+                    "stop() must drop the waiting coalesced preset dispatch (R4)");
+        }
+    }
 }

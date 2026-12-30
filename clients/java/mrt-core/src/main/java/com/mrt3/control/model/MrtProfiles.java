@@ -34,11 +34,11 @@ public final class MrtProfiles {
 
     /**
      * Sticky "Groove Lock" knob overlay: lowers stochastic sampling
-     * ({@code Temp 0.68}, {@code Top-K 10}) at full self-memory
-     * ({@code Coherence 1.00}, {@code k=6}, {@code Role 3.6}) so Hello A2A
-     * clings tightly to the groove already playing in its 40s KV cache without
-     * collapsing into greedy-argmax codec drones. Leaves input/style/output
-     * gain balance untouched.
+     * ({@code Temp 0.68}, {@code Top-K 10}) at full self-attention
+     * ({@code Coherence 1.00}, {@code k=6}, {@code Role 3.6}) across the
+     * encoder and temporal decoder's 50-frame (2.0 s) per-layer attention
+     * windows (the 6-layer depth decoder keeps no state between frames).
+     * Leaves input/style/output gain balance untouched.
      */
     public static final Map<MrtKnob, Double> GROOVE_LOCK_KNOBS = buildProfileMap(map -> {
         map.put(MrtKnob.TEMPERATURE, 0.68);
@@ -102,17 +102,17 @@ public final class MrtProfiles {
     public static final MrtProfile DYNAMIC_JAM = namedProfile(
             "dynamic_jam", "Dynamic Jam", "Dynamic",
             "Breathing drop-ins & organic builds",
-            1.06, 45.0, 0.97, 1.10, 0.0, 1.20, 4.0, 1.50, Set.of());
+            1.06, 45.0, 0.97, 1.10, 0.0, 1.20, 4.0, 1.40, Set.of());
 
     public static final MrtProfile TYPE2_SPACE = namedProfile(
             "type2_space", "Type-II Space", "Type-II",
             "Exploratory, mutating, cosmic jam space",
-            1.18, 70.0, 0.92, 0.90, -3.0, 0.90, 2.0, 1.20, Set.of());
+            1.18, 70.0, 0.92, 0.90, -3.0, 1.00, 2.0, 1.20, Set.of());
 
     public static final MrtProfile BAND_LEADS = namedProfile(
             "band_leads", "Band Leads", "Band",
             "Keys & drums take risks; you react",
-            1.12, 55.0, 0.95, 0.70, -4.0, 1.50, 4.0, 2.00, Set.of());
+            1.12, 55.0, 0.95, 0.70, -4.0, 1.60, 4.0, 2.00, Set.of());
 
     public static final MrtProfile PEAK_SHRED = namedProfile(
             "peak_shred", "Peak / Shred", "Peak",
@@ -189,8 +189,9 @@ public final class MrtProfiles {
      * onto each {@link MrtKnob}'s native step grid.
      *
      * <p>Discrete {@link MrtKnob#STYLE_RESOLUTION} uses hysteresis across
-     * {@code [0.35, 0.65]} around {@code currentStyleDepth} (when provided) so
-     * it never chatters rapidly at the midpoint.
+     * {@code [0.30, 0.70]} around {@code currentStyleDepth} (when provided),
+     * staggered against role hysteresis {@code [0.40, 0.60]} so both discrete
+     * switches never land on the same tick.
      */
     public static Map<MrtKnob, Double> interpolateKnobs(
             MrtProfile from,
@@ -220,9 +221,9 @@ public final class MrtProfiles {
             double chosenK;
             if (Math.abs(ka - kb) < 0.5) {
                 chosenK = ka;
-            } else if (u >= 0.65) {
+            } else if (u >= 0.70) {
                 chosenK = kb;
-            } else if (u <= 0.35) {
+            } else if (u <= 0.30) {
                 chosenK = ka;
             } else if (currentStyleDepth != null && Double.isFinite(currentStyleDepth)) {
                 chosenK = currentStyleDepth;
@@ -238,7 +239,7 @@ public final class MrtProfiles {
      * Smoothly interpolates arbitrary starting knob values toward a target knob
      * map at progress {@code t in [0, 1]}, quantizing every continuous knob onto
      * its native step grid. Discrete {@link MrtKnob#STYLE_RESOLUTION} uses
-     * {@code [0.35, 0.65]} hysteresis and boolean toggles apply their target
+     * {@code [0.30, 0.70]} hysteresis and boolean toggles apply their target
      * value immediately (never blended).
      */
     public static Map<MrtKnob, Double> interpolateKnobMaps(
@@ -266,9 +267,9 @@ public final class MrtProfiles {
                 double chosenK;
                 if (a == null || !Double.isFinite(a) || Math.abs(a - b) < 0.5) {
                     chosenK = b;
-                } else if (u >= 0.65) {
+                } else if (u >= 0.70) {
                     chosenK = b;
-                } else if (u <= 0.35) {
+                } else if (u <= 0.30) {
                     chosenK = a;
                 } else if (currentStyleDepth != null && Double.isFinite(currentStyleDepth)) {
                     chosenK = currentStyleDepth;
@@ -289,8 +290,9 @@ public final class MrtProfiles {
     }
 
     /**
-     * Resolves endpoint roles with hysteresis across {@code [0.35, 0.65]} so
-     * {@code B+D+K <-> Auto} never flaps around the midpoint of a glide.
+     * Resolves endpoint roles with hysteresis across {@code [0.40, 0.60]} so
+     * {@code B+D+K <-> Auto} never flaps around the midpoint of a glide and is
+     * staggered against style depth hysteresis {@code [0.30, 0.70]}.
      * Returns {@code null} when roles should remain untouched.
      */
     public static Set<MrtRole> resolveInterpolatedRoles(
@@ -313,10 +315,10 @@ public final class MrtProfiles {
             return ra;
         }
         double u = Math.max(0.0, Math.min(1.0, t));
-        if (u >= 0.65) {
+        if (u >= 0.60) {
             return rb;
         }
-        if (u <= 0.35) {
+        if (u <= 0.40) {
             return ra;
         }
         if (currentRoles != null && (currentRoles.equals(ra) || currentRoles.equals(rb))) {

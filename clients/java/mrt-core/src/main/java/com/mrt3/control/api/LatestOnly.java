@@ -61,4 +61,11 @@ public final class LatestOnly<T> {
     public void dropWaiting() {
         waiting = null;
     }
+
+    /** Drops and returns the waiting coalesced value, or {@code null} if none was waiting. */
+    public T takeWaiting() {
+        T dropped = waiting;
+        waiting = null;
+        return dropped;
+    }
 }

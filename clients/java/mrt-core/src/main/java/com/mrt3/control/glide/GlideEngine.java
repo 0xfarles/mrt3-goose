@@ -270,6 +270,9 @@ public final class GlideEngine implements TriggerTarget, AutoCloseable {
             cancelTickLocked();
             snap = snapshotLocked();
         }
+        synchronized (dispatchLock) {
+            presetCoalescer.dropWaiting();
+        }
         deliverSnapshot(snap);
     }
 

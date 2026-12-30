@@ -17,9 +17,9 @@ import java.util.Locale;
 public enum MrtKnob {
 
     // ---- Primary live-jam performance knobs ----
-    INPUT_STRENGTH("input_strength", "Input Strength", 49, null, 0.0, 2.0, 0.01, true, "", Group.PRIMARY),
-    STYLE_STRENGTH("style_strength", "Style Strength", 3, null, -1.0, 4.0, 0.01, true, "", Group.PRIMARY),
-    ROLE_STRENGTH("role_strength", "Role Strength", 50, null, -1.0, 4.0, 0.01, true, "", Group.PRIMARY),
+    INPUT_STRENGTH("input_strength", "Input Strength", 49, null, 0.0, 2.0, 0.1, true, "", Group.PRIMARY),
+    STYLE_STRENGTH("style_strength", "Style Strength", 3, null, -1.0, 4.0, 0.2, true, "", Group.PRIMARY),
+    ROLE_STRENGTH("role_strength", "Role Strength", 50, null, -1.0, 4.0, 0.2, true, "", Group.PRIMARY),
     COHERENCE("coherence", "Coherence", 56, null, 0.8, 1.0, 0.001, true, "", Group.PRIMARY),
     MIRROR("mirror", "Mirror", -1, "setMirror", 0.0, 1.0, 0.01, false, "", Group.PRIMARY),
     OUTPUT_GAIN_DB("output_gain_db", "Output Gain", 68, null, -24.0, 24.0, 0.5, true, " dB", Group.PRIMARY),

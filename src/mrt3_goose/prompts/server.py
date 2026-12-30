@@ -55,6 +55,7 @@ MORPH_SLOT_A_ID = "glide_roulette_morph_a"
 MORPH_SLOT_B_ID = "glide_roulette_morph_b"
 DEFAULT_MORPH_SEC = 6.0
 DEFAULT_MORPH_STEPS = 6
+PUSH_TIMEOUT_SEC = 6.5
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 
@@ -1077,6 +1078,14 @@ class PromptRouletteApp:
         self._morph_gen: int = 0
         self._morph_cancel: threading.Event | None = None
         self._morph_thread: threading.Thread | None = None
+        self._push_seq: int = 0
+        self._morph_state: dict[str, Any] = {
+            "state": "idle",
+            "step": 0,
+            "total": 0,
+            "target_preset_id": "",
+            "error": "",
+        }
 
     def _encode_embedding_and_tokens(
         self, wav_48k: np.ndarray
@@ -1093,12 +1102,25 @@ class PromptRouletteApp:
         _, tokens = self._encode_embedding_and_tokens(wav_48k)
         return tokens
 
+    def morph_status(self) -> dict[str, Any]:
+        """Return a snapshot of the current/last background SLERP morph state."""
+        with self._morph_lock:
+            return dict(self._morph_state)
+
+    def _unique_push_title(self, base_title: str) -> str:
+        with self._morph_lock:
+            self._push_seq += 1
+            seq = self._push_seq
+        return f"{base_title} [#{seq}]"
+
     def cancel_active_morph(self) -> None:
         """Cancel any in-flight background SLERP prompt morph immediately."""
         with self._morph_lock:
             self._morph_gen += 1
             if self._morph_cancel is not None:
                 self._morph_cancel.set()
+            if self._morph_state.get("state") == "running":
+                self._morph_state = {**self._morph_state, "state": "cancelled"}
 
     def wait_for_morph(self, timeout: float = 5.0) -> bool:
         """Wait for any active background SLERP morph thread to finish (for tests/shutdown)."""
@@ -1160,8 +1182,9 @@ class PromptRouletteApp:
         """Atomically write `<preset_id>.json` and push it to Hello A2A via the bridge."""
         self.presets_dir.mkdir(parents=True, exist_ok=True)
         preset_path = self.presets_dir / f"{preset_id}.json"
+        unique_title = self._unique_push_title(title)
         payload = build_preset_payload(
-            title=title,
+            title=unique_title,
             tokens=tokens,
             roles=VALID_ROLES,
             created=time.time(),
@@ -1174,14 +1197,16 @@ class PromptRouletteApp:
             params["roles"] = roles_param
         url = f"{self.bridge_url}/api/preset?{urlencode(params)}"
         try:
-            code, body = self._http_get(url, 4.0)
+            code, body = self._http_get(url, PUSH_TIMEOUT_SEC)
             reply = json.loads(body) if body else {}
             delivered = (code == 200) and bool(reply.get("ok", False))
             if not delivered:
                 return False, False, "", None, str(reply.get("error") or f"HTTP {code}")
             if not verify:
                 return True, True, preset_id, None, ""
-            verified, applied_id, matched = self._verify_preset_applied(preset_id, tokens, reply)
+            verified, applied_id, matched = self._verify_preset_applied(
+                preset_id, tokens, reply, expected_title=unique_title
+            )
             return True, verified, applied_id, matched, ""
         except Exception as exc:
             return False, False, "", None, str(exc)
@@ -1325,28 +1350,60 @@ class PromptRouletteApp:
                 "mulan_tokens": None,
             }
 
+    @staticmethod
+    def _tokens_match_prefix(mtoks: Any, written_tokens: list[int]) -> bool | None:
+        if not isinstance(mtoks, list):
+            return None
+        k_live = 0
+        for x in mtoks:
+            try:
+                val = int(x)
+            except (TypeError, ValueError):
+                break
+            if val < 0:
+                break
+            k_live += 1
+        if k_live == 0:
+            return False
+        n = min(3, k_live, len(written_tokens))
+        if n == 0:
+            return False
+        try:
+            return [int(x) for x in mtoks[:n]] == [int(x) for x in written_tokens[:n]]
+        except (TypeError, ValueError):
+            return None
+
     def _verify_preset_applied(
-        self, preset_id: str, written_tokens: list[int], initial_reply: dict[str, Any]
+        self,
+        preset_id: str,
+        written_tokens: list[int],
+        initial_reply: dict[str, Any],
+        *,
+        expected_title: str = "",
     ) -> tuple[bool, str, bool | None]:
-        """Confirm Hello A2A actually loaded `preset_id` by checking `state.promptId` (B2)."""
+        """Confirm Hello A2A loaded `preset_id` via id, unique title, and first 3 tokens."""
 
         def _check_state(state: dict[str, Any]) -> tuple[bool, str, bool | None]:
             pid = str(state.get("promptId") or "")
-            mtoks = state.get("mulanTokens")
-            tok_match: bool | None = None
-            if isinstance(mtoks, list) and len(mtoks) >= 4:
-                try:
-                    tok_match = [int(x) for x in mtoks[:4]] == written_tokens[:4]
-                except (TypeError, ValueError):
-                    tok_match = None
-            return pid == preset_id, pid, tok_match
+            reported_prompt = str(state.get("prompt") or "")
+            tok_match = self._tokens_match_prefix(state.get("mulanTokens"), written_tokens)
+            title_ok = (
+                (not expected_title)
+                or (not reported_prompt)
+                or (reported_prompt == expected_title)
+            )
+            verified = (pid == preset_id) and title_ok and (tok_match is not False)
+            return verified, pid, tok_match
 
         init_state = initial_reply.get("state")
         last_pid = ""
+        last_tok_match: bool | None = None
         if isinstance(init_state, dict):
             matched, last_pid, tok_match = _check_state(init_state)
+            if tok_match is not None:
+                last_tok_match = tok_match
             if matched:
-                return True, last_pid, tok_match
+                return True, last_pid, last_tok_match
 
         for _ in range(self._verify_max_polls):
             if self._verify_poll_delay_sec > 0.0:
@@ -1354,18 +1411,19 @@ class PromptRouletteApp:
             st = self.bridge_status()
             if not st["reachable"] or not st["connected"]:
                 break
-            last_pid = st["prompt_id"]
-            if last_pid == preset_id:
-                tok_match = None
-                mtoks = st.get("mulan_tokens")
-                if isinstance(mtoks, list) and len(mtoks) >= 4:
-                    try:
-                        tok_match = [int(x) for x in mtoks[:4]] == written_tokens[:4]
-                    except (TypeError, ValueError):
-                        tok_match = None
-                return True, last_pid, tok_match
+            matched, last_pid, tok_match = _check_state(
+                {
+                    "promptId": st["prompt_id"],
+                    "prompt": st["prompt"],
+                    "mulanTokens": st.get("mulan_tokens"),
+                }
+            )
+            if tok_match is not None:
+                last_tok_match = tok_match
+            if matched:
+                return True, last_pid, last_tok_match
 
-        return False, last_pid, None
+        return False, last_pid, last_tok_match
 
     def send_to_a2a(
         self,
@@ -1532,7 +1590,7 @@ class PromptRouletteApp:
                             verify=True,
                         )
                     )
-                    if delivered and verified_applied:
+                    if delivered and verified_applied and tokens_matched is not False:
                         morphing = True
                         morph_step_count = total_steps
                         cancel_ev = threading.Event()
@@ -1542,6 +1600,13 @@ class PromptRouletteApp:
                             self._morph_gen += 1
                             my_gen = self._morph_gen
                             self._morph_cancel = cancel_ev
+                            self._morph_state = {
+                                "state": "running",
+                                "step": 1,
+                                "total": total_steps,
+                                "target_preset_id": preset_id,
+                                "error": "",
+                            }
 
                         remaining = plan[1:]
                         step_delay = use_morph_sec / float(total_steps)
@@ -1578,17 +1643,49 @@ class PromptRouletteApp:
                                 )
                                 if not ok_d:
                                     logger.warning(
-                                        "SLERP prompt morph step %d/%d failed: %s",
+                                        "SLERP prompt morph step %d/%d failed: %s; falling back to final target",
                                         idx_off,
                                         total_steps,
                                         err,
                                     )
+                                    should_fallback = False
+                                    with self._morph_lock:
+                                        if self._morph_gen == my_gen:
+                                            self._morph_state = {
+                                                "state": "failed",
+                                                "step": idx_off,
+                                                "total": total_steps,
+                                                "target_preset_id": preset_id,
+                                                "error": err or f"step {idx_off} failed",
+                                            }
+                                            should_fallback = True
+                                    if should_fallback:
+                                        fb_ok, _, _, _, _ = self._push_preset_live(
+                                            preset_id=preset_id,
+                                            title=title,
+                                            tokens=tokens,
+                                            provenance=provenance,
+                                            roles_param=roles_param,
+                                            verify=False,
+                                        )
+                                        if fb_ok and target_emb is not None:
+                                            with self._morph_lock:
+                                                if self._morph_gen == my_gen:
+                                                    self._last_live_embedding = target_emb
+                                                    self._last_live_tokens = tokens
                                     return
                                 with self._morph_lock:
                                     if self._morph_gen != my_gen:
                                         return
                                     self._last_live_embedding = s_emb
                                     self._last_live_tokens = s_toks
+                                    self._morph_state = {
+                                        "state": "done" if is_final else "running",
+                                        "step": idx_off,
+                                        "total": total_steps,
+                                        "target_preset_id": preset_id,
+                                        "error": "",
+                                    }
 
                         worker = threading.Thread(
                             target=_run_morph,
@@ -1598,6 +1695,35 @@ class PromptRouletteApp:
                         with self._morph_lock:
                             self._morph_thread = worker
                         worker.start()
+                    else:
+                        first_err = bridge_error or "stone 1 unverified"
+                        with self._morph_lock:
+                            self._morph_state = {
+                                "state": "failed",
+                                "step": 1,
+                                "total": total_steps,
+                                "target_preset_id": preset_id,
+                                "error": first_err,
+                            }
+                        delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
+                            self._push_preset_live(
+                                preset_id=preset_id,
+                                title=title,
+                                tokens=tokens,
+                                provenance=provenance,
+                                roles_param=roles_param,
+                                verify=True,
+                            )
+                        )
+                        if (
+                            delivered
+                            and verified_applied
+                            and tokens_matched is not False
+                            and target_emb is not None
+                        ):
+                            with self._morph_lock:
+                                self._last_live_embedding = target_emb
+                                self._last_live_tokens = tokens
                 else:
                     delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
                         self._push_preset_live(
@@ -1609,12 +1735,17 @@ class PromptRouletteApp:
                             verify=True,
                         )
                     )
-                    if delivered and verified_applied and target_emb is not None:
+                    if (
+                        delivered
+                        and verified_applied
+                        and tokens_matched is not False
+                        and target_emb is not None
+                    ):
                         with self._morph_lock:
                             self._last_live_embedding = target_emb
                             self._last_live_tokens = tokens
 
-            sent_live = bool(delivered and verified_applied)
+            sent_live = bool(delivered and verified_applied and tokens_matched is not False)
             if sent_live and morphing:
                 msg = (
                     f"⚡ Gliding in Hello A2A ({morph_step_count} SLERP stones / "

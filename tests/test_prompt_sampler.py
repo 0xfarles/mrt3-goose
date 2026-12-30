@@ -623,3 +623,279 @@ def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
     assert len(pushed_events) == before_instant + 1
     assert pushed_events[-1][0] == LIVE_AUDITION_PRESET_ID
     assert pushed_events[-1][1] == tok_quiet
+
+
+def test_morph_push_failure_falls_back_to_final_target_and_records_failed_state(
+    tmp_path: Path,
+) -> None:
+    """T5 / R8: timeout is 6.5 s; if stone 3 raises, push final target once and record failed."""
+    quiet_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_01_quiet_jam__s001"
+    loud_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_02_peak_jam__s001"
+    sr = TARGET_SAMPLE_RATE
+    t = np.arange(14 * sr, dtype=np.float64) / float(sr)
+    for sdir, amp in ((quiet_dir, 0.04), (loud_dir, 0.45)):
+        sig = (amp * np.sin(2.0 * np.pi * 110.0 * t))[:, None]
+        stereo = np.repeat(sig, 2, axis=1).astype(np.float32)
+        write_pcm_48k(sdir / "drums.wav", stereo, subtype="PCM_16")
+        write_pcm_48k(sdir / "bass.wav", stereo * 0.5, subtype="PCM_16")
+        write_pcm_48k(sdir / "other.wav", stereo * 0.25, subtype="PCM_16")
+
+    store = PromptIndexStore(tmp_path / "t5.sqlite")
+    store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    with store._connect() as conn:
+        tracks = {
+            str(r[1]): str(r[0])
+            for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
+        }
+    quiet_id = next(tid for name, tid in tracks.items() if "Quiet" in name)
+    loud_id = next(tid for name, tid in tracks.items() if "Peak" in name)
+
+    presets_dir = tmp_path / "a2a_presets"
+    push_timeouts: list[float] = []
+    morph_pushes: list[tuple[str, list[int], str]] = []
+    in_morph = False
+    morph_push_attempt = 0
+
+    def flaky_http_get(url: str, timeout: float) -> tuple[int, str]:
+        nonlocal morph_push_attempt
+        if url.endswith("/api/status"):
+            if morph_pushes:
+                pid, toks, title = morph_pushes[-1]
+            else:
+                pid, toks, title = "", [], ""
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "model": "mrt3_custom",
+                            "roles": ["bass", "drums", "other"],
+                            "promptId": pid,
+                            "prompt": title,
+                            "mulanTokens": toks,
+                        },
+                    }
+                ),
+            )
+        push_timeouts.append(timeout)
+        pid = url.split("id=")[1].split("&")[0]
+        data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        toks = data["tokens"]
+        title = data["title"]
+        if in_morph:
+            morph_push_attempt += 1
+            if morph_push_attempt == 3:
+                raise TimeoutError("simulated bridge timeout on stone 3")
+        morph_pushes.append((pid, toks, title))
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {"promptId": pid, "prompt": title, "mulanTokens": toks},
+                }
+            ),
+        )
+
+    app = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved",
+        presets_dir=presets_dir,
+        style_encoder=_FakeStyleEncoder(),
+        http_get=flaky_http_get,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
+        default_smooth_morph=True,
+        default_morph_sec=0.05,
+        default_morph_steps=5,
+    )
+
+    r1 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    assert r1["sent_live"] is True
+    assert push_timeouts[-1] == 6.5
+
+    in_morph = True
+    morph_pushes.clear()
+    r2 = app.send_to_a2a(track_id=loud_id, start_sec=0.0)
+    assert r2["morphing"] is True
+    assert app.wait_for_morph(timeout=3.0) is True
+
+    # Attempts: stone 1 (ok), stone 2 (ok), stone 3 (raises), then EXACTLY ONE fallback push of final target
+    assert all(t == 6.5 for t in push_timeouts)
+    assert len(morph_pushes) == 3, f"Expected stone1, stone2, fallback final; got {morph_pushes}"
+    assert morph_pushes[-1][0] == LIVE_AUDITION_PRESET_ID
+    assert morph_pushes[-1][1] == r2["tokens"]
+    st = app.morph_status()
+    assert st["state"] == "failed"
+    assert "timeout" in st["error"].lower()
+
+    # Stone 1 failure also falls back once to final target and records failed
+    morph_pushes.clear()
+    morph_push_attempt = 0
+
+    def fail_stone1_http_get(url: str, timeout: float) -> tuple[int, str]:
+        nonlocal morph_push_attempt
+        if url.endswith("/api/status"):
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "model": "mrt3_custom",
+                            "roles": ["bass", "drums", "other"],
+                            "promptId": LIVE_AUDITION_PRESET_ID,
+                            "prompt": "",
+                            "mulanTokens": r2["tokens"],
+                        },
+                    }
+                ),
+            )
+        pid = url.split("id=")[1].split("&")[0]
+        data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        morph_push_attempt += 1
+        if morph_push_attempt == 1:
+            raise TimeoutError("stone 1 timed out")
+        morph_pushes.append((pid, data["tokens"], data["title"]))
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {
+                        "promptId": pid,
+                        "prompt": data["title"],
+                        "mulanTokens": data["tokens"],
+                    },
+                }
+            ),
+        )
+
+    app._http_get = fail_stone1_http_get
+    r3 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    assert r3["morphing"] is False
+    assert r3["sent_live"] is True
+    assert len(morph_pushes) == 1
+    assert morph_pushes[0][0] == LIVE_AUDITION_PRESET_ID
+    assert morph_pushes[0][1] == r3["tokens"]
+    st3 = app.morph_status()
+    assert st3["state"] == "failed"
+    assert "stone 1" in st3["error"].lower()
+
+
+def test_push_verification_uses_unique_title_and_first_three_tokens(tmp_path: Path) -> None:
+    """Silent failure 2 & F3: unique title per push, verify first 3 tokens, use tokens_matched."""
+    sdir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_04_rockdale__s001"
+    _make_demixed_slice(sdir, dur_sec=16.0)
+    store = PromptIndexStore(tmp_path / "verify.sqlite")
+    store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    rolled = store.sample_window(source_mode=SOURCE_DEMIXED_ACCOMP)
+    assert rolled is not None
+
+    presets_dir = tmp_path / "a2a_presets"
+    target_tokens = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+
+    # Case 1: bridge reports matching promptId='roulette_live', but STALE tokens -> MUST NOT be sent_live
+    def stale_tokens_http(url: str, timeout: float) -> tuple[int, str]:
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {
+                        "promptId": LIVE_AUDITION_PRESET_ID,
+                        "prompt": "Old Stale Title",
+                        "roles": ["bass", "drums", "other"],
+                        "mulanTokens": [999, 998, 997, 996, -1, -1, -1, -1, -1, -1, -1, -1],
+                    },
+                }
+            ),
+        )
+
+    app_stale = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved1",
+        presets_dir=presets_dir,
+        token_encoder=lambda _wav: list(target_tokens),
+        http_get=stale_tokens_http,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=1,
+    )
+    res_stale = app_stale.send_to_a2a(
+        track_id=rolled.track_id, start_sec=rolled.start_sec, smooth_morph=False
+    )
+    assert res_stale["delivered"] is True
+    assert res_stale["tokens_matched"] is False
+    assert res_stale["verified_applied"] is False
+    assert res_stale["sent_live"] is False
+
+    # Case 2: first 3 tokens match, 4th token drifted (Hello A2A auto-increment), unique titles per push
+    seen_titles: list[str] = []
+
+    def drifted_4th_token_http(url: str, timeout: float) -> tuple[int, str]:
+        if url.endswith("/api/status"):
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "promptId": "",
+                            "prompt": "",
+                            "roles": ["bass", "drums", "other"],
+                            "mulanTokens": [],
+                        },
+                    }
+                ),
+            )
+        pid = url.split("id=")[1].split("&")[0]
+        data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        seen_titles.append(data["title"])
+        drifted = [10, 20, 30, 999, -1, -1, -1, -1, -1, -1, -1, -1]
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {
+                        "promptId": pid,
+                        "prompt": data["title"],
+                        "mulanTokens": drifted,
+                    },
+                }
+            ),
+        )
+
+    app_ok = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved2",
+        presets_dir=presets_dir,
+        token_encoder=lambda _wav: list(target_tokens),
+        http_get=drifted_4th_token_http,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=1,
+    )
+    r_a = app_ok.send_to_a2a(
+        track_id=rolled.track_id, start_sec=rolled.start_sec, smooth_morph=False
+    )
+    r_b = app_ok.send_to_a2a(
+        track_id=rolled.track_id, start_sec=rolled.start_sec, smooth_morph=False
+    )
+    assert r_a["tokens_matched"] is True
+    assert r_a["verified_applied"] is True
+    assert r_a["sent_live"] is True
+    assert len(seen_titles) == 2
+    assert seen_titles[0] != seen_titles[1], f"Every push must have a unique title: {seen_titles}"
+

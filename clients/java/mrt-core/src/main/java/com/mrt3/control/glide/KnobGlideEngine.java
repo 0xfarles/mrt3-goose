@@ -325,6 +325,15 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
             cancelTickLocked();
             snap = snapshotLocked();
         }
+        KnobDispatch dropped;
+        synchronized (dispatchLock) {
+            dropped = coalescer.takeWaiting();
+        }
+        if (dropped != null) {
+            synchronized (this) {
+                forgetDroppedLocked(dropped, null);
+            }
+        }
         deliverSnapshot(snap);
     }
 
@@ -590,6 +599,15 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
                 snap = snapshotLocked();
             }
         }
+        KnobDispatch dropped;
+        synchronized (dispatchLock) {
+            dropped = coalescer.takeWaiting();
+        }
+        if (dropped != null) {
+            synchronized (this) {
+                forgetDroppedLocked(dropped, knob);
+            }
+        }
         deliverSnapshot(snap);
     }
 
@@ -790,6 +808,28 @@ public final class KnobGlideEngine implements TriggerTarget, AutoCloseable {
         this.targetMorphRoles = null;
         this.targetMorphRolesSent = true;
         this.targetMorphOnComplete = null;
+    }
+
+    private void forgetDroppedLocked(KnobDispatch dropped, MrtKnob preserveKnob) {
+        if (dropped == null) {
+            return;
+        }
+        if (dropped.knobs() != null) {
+            for (Map.Entry<MrtKnob, Double> e : dropped.knobs().entrySet()) {
+                MrtKnob k = e.getKey();
+                Double droppedVal = e.getValue();
+                if (k == preserveKnob || k == null || droppedVal == null) {
+                    continue;
+                }
+                Double recorded = lastSentKnobs.get(k);
+                if (recorded != null && Math.abs(recorded - droppedVal) < 1e-9) {
+                    lastSentKnobs.remove(k);
+                }
+            }
+        }
+        if (dropped.roles() != null && Objects.equals(lastSentRoles, dropped.roles())) {
+            lastSentRoles = null;
+        }
     }
 
     private Runnable consumeTargetMorphCallbackLocked() {
