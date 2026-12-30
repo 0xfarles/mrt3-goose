@@ -1,0 +1,157 @@
+# Spafford 2025-2026 Pure 4-Piece Hello A2A Preset Packs & Dynamic Ladders
+# Exported additively to ~/Documents/Magenta/magenta-rt-v3/a2a_presets/ by:
+#   uv run python scripts/export_a2a_presets.py --config configs/a2a_preset_packs_spafford.yaml
+# Every window uses Accomp Only (bass + drums + other, ZERO guitar) from strictly
+# non-holdout training jams, ear-audited on 2026-12-29 (zero guitar ghosts, keys_active=1).
+
+default_roles: [bass, drums, other]
+default_window_sec: 10.0
+default_glide_steps: 15
+
+ladders:
+  - id: spafford26_armageddon_dynamic
+    title: "Spafford: Armageddon (Dark -> Groove)"
+    description: "Ear-audited single-slice dark ambient -> funky synth groove -> peak arc (128 BPM, -25.6 -> -19.4 dBFS, keys forward, zero guitar)."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Dark"
+        subtitle: "Ambient"
+        preset_id: spafford26_arm_quiet
+        title: "Spafford: Armageddon — Dark Ambient"
+        energy: 0.14
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_12_06_space_07_armageddon__s005
+        start_sec: 195.37
+      - id: groove
+        label: "Groove"
+        subtitle: "Pulse"
+        preset_id: spafford26_arm_groove
+        title: "Spafford: Armageddon — Dark Groove"
+        energy: 0.42
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_12_06_space_07_armageddon__s005
+        start_sec: 181.10
+      - id: build
+        label: "Build"
+        subtitle: "Drive"
+        preset_id: spafford26_arm_build
+        title: "Spafford: Armageddon — Drive Build"
+        energy: 0.70
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_12_06_space_07_armageddon__s005
+        start_sec: 33.54
+      - id: peak
+        label: "Peak"
+        subtitle: "Full"
+        preset_id: spafford26_arm_peak
+        title: "Spafford: Armageddon — Peak Groove"
+        energy: 0.95
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_12_06_space_07_armageddon__s005
+        start_sec: 126.10
+
+  - id: spafford26_ghostbusters_funk
+    title: "Spafford: Ghostbusters (Funk Ladder)"
+    description: "Ear-audited 117 BPM slinky clavinet -> disco-funk -> explosive organ peak (7.3 dB span, -23.1 -> -15.8 dBFS, pure 4-piece)."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Clav"
+        subtitle: "Slinky"
+        preset_id: spafford26_gb_quiet
+        title: "Spafford: Ghostbusters — Slinky Clav"
+        energy: 0.16
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_10_25_shrine_social_club_01_ghostbusters__s004
+        start_sec: 128.66
+      - id: groove
+        label: "Funk"
+        subtitle: "Pocket"
+        preset_id: spafford26_gb_groove
+        title: "Spafford: Ghostbusters — Funk Pocket"
+        energy: 0.45
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_10_25_shrine_social_club_01_ghostbusters__s004
+        start_sec: 103.55
+      - id: build
+        label: "Disco"
+        subtitle: "Drive"
+        preset_id: spafford26_gb_build
+        title: "Spafford: Ghostbusters — Disco Drive"
+        energy: 0.72
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_10_25_shrine_social_club_01_ghostbusters__s005
+        start_sec: 53.16
+      - id: peak
+        label: "Peak"
+        subtitle: "Hose"
+        preset_id: spafford26_gb_peak
+        title: "Spafford: Ghostbusters — Peak Funk"
+        energy: 0.96
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_10_25_shrine_social_club_01_ghostbusters__s003
+        start_sec: 88.79
+
+  - id: spafford26_other_one_dynamic
+    title: "Spafford: The Other One (Space -> Peak)"
+    description: "Ear-audited 9.3 dB Type-II arc: cosmic space-keys wash -> dark bass pocket -> trance drive -> soaring organ peak (-25.0 -> -15.7 dBFS)."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Space"
+        subtitle: "Cosmic"
+        preset_id: spafford26_too_quiet
+        title: "Spafford: The Other One — Cosmic Space"
+        energy: 0.12
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2026_01_14_barleys_01_the_other_one__s011
+        start_sec: 46.34
+      - id: groove
+        label: "Dark"
+        subtitle: "Pocket"
+        preset_id: spafford26_too_groove
+        title: "Spafford: The Other One — Dark Pocket"
+        energy: 0.40
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2026_01_14_barleys_01_the_other_one__s006
+        start_sec: 181.16
+      - id: build
+        label: "Trance"
+        subtitle: "Build"
+        preset_id: spafford26_too_build
+        title: "Spafford: The Other One — Trance Build"
+        energy: 0.70
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2026_01_14_barleys_01_the_other_one__s006
+        start_sec: 115.58
+      - id: peak
+        label: "Peak"
+        subtitle: "Soaring"
+        preset_id: spafford26_too_peak
+        title: "Spafford: The Other One — Soaring Peak"
+        energy: 0.96
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2026_01_14_barleys_01_the_other_one__s010
+        start_sec: 123.71
+
+  - id: spafford26_armageddon_gain
+    title: "Spafford: Armageddon (Gain Ladder)"
+    description: "Calibrated single-pocket gain control (-12 / -6 / 0 dB) on Armageddon peak groove (134 BPM, pure 4-piece Accomp Only)."
+    glide_steps: 15
+    rungs:
+      - id: quiet
+        label: "Quiet"
+        subtitle: "-12 dB"
+        preset_id: spafford26_arm_gain_quiet
+        title: "Spafford: Armageddon — Quiet (-12 dB)"
+        energy: 0.15
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_12_06_space_07_armageddon__s005
+        start_sec: 126.10
+        gain_db: -12.0
+      - id: groove
+        label: "Groove"
+        subtitle: "-6 dB"
+        preset_id: spafford26_arm_gain_groove
+        title: "Spafford: Armageddon — Groove (-6 dB)"
+        energy: 0.52
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_12_06_space_07_armageddon__s005
+        start_sec: 126.10
+        gain_db: -6.0
+      - id: peak
+        label: "Peak"
+        subtitle: "0 dB"
+        preset_id: spafford26_arm_gain_peak
+        title: "Spafford: Armageddon — Peak (0 dB)"
+        energy: 0.95
+        slice_dir: data/spafford26_prep/flac_slices/raw_flac_spafford__2025_12_06_space_07_armageddon__s005
+        start_sec: 126.10
+        gain_db: 0.0

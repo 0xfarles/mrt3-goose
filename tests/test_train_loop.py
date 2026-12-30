@@ -126,7 +126,7 @@ def test_load_train_configs_default_and_gate3_yamls() -> None:
     assert default_cfg.loop.remat is True
     assert default_cfg.loop.dad_alpha == pytest.approx(1.0)
     assert default_cfg.loop.eval_dad_alpha == pytest.approx(1.0)
-    assert default_cfg.loop.dropout_enabled is True
+    assert default_cfg.loop.dropout_enabled is False
     assert default_cfg.loop.decoder_token_dropout_prob == 0.0
 
     gate3_cfg = load_train_config(DEFAULT_GATE3_CONFIG_PATH)

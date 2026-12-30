@@ -78,7 +78,7 @@ loop:
   # training with dad_alpha < 1.0 (0.90 or 0.96) caused severe free-running droning at 1.0.
   dad_alpha: 1.0
   eval_dad_alpha: 1.0
-  dropout_enabled: true         # Plain 0.1 dropout with zero DAD 1/keep_prob spikes at alpha=1.0
+  dropout_enabled: false        # Better calibrated by 0.04 nats at equal CE on 31/31 shards across both bands (SPAFFORD_FABLE_REVIEW.md Q4)
   decoder_token_dropout_prob: 0.0
   decoder_corruption_mode: random_token
   mask_invalid_codebook_logits: false

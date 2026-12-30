@@ -602,7 +602,7 @@ class TrainLoopConfig:
     remat: bool = True
     dad_alpha: float | None = 1.0
     eval_dad_alpha: float | None = 1.0
-    dropout_enabled: bool = True
+    dropout_enabled: bool = False
     decoder_token_dropout_prob: float = 0.0
     decoder_corruption_mode: str = "random_token"
     mask_invalid_codebook_logits: bool = False
