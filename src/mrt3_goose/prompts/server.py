@@ -39,6 +39,10 @@ from mrt3_goose.export.a2a_presets import (
     validate_preset_id,
     validate_tokens,
 )
+from mrt3_goose.prompts.codebook import (
+    decode_tokens_to_embedding,
+    load_codebook,
+)
 from mrt3_goose.prompts.index_store import PromptIndexStore
 from mrt3_goose.prompts.window_scorer import (
     DEFAULT_WINDOW_SEC,
@@ -1056,6 +1060,8 @@ class PromptRouletteApp:
         default_smooth_morph: bool = True,
         default_morph_sec: float = DEFAULT_MORPH_SEC,
         default_morph_steps: int = DEFAULT_MORPH_STEPS,
+        codebook: np.ndarray | None = None,
+        codebook_path: Path | None = None,
     ) -> None:
         self.store = store
         self.save_dir = Path(save_dir)
@@ -1067,14 +1073,22 @@ class PromptRouletteApp:
         self._token_encoder = token_encoder
         self._http_get = http_get or _default_http_get
         self._send_lock = threading.Lock()
+        self._push_lock = threading.Lock()
         self._verify_poll_delay_sec = max(0.0, float(verify_poll_delay_sec))
         self._verify_max_polls = max(0, int(verify_max_polls))
         self._default_smooth_morph = bool(default_smooth_morph)
         self._default_morph_sec = max(0.0, min(30.0, float(default_morph_sec)))
         self._default_morph_steps = max(2, min(12, int(default_morph_steps)))
+        if codebook is not None:
+            self._codebook: np.ndarray | None = np.ascontiguousarray(codebook, dtype=np.float32)
+        elif codebook_path is not None and Path(codebook_path).is_file():
+            self._codebook = load_codebook(Path(codebook_path))
+        else:
+            self._codebook = None
         self._morph_lock = threading.Lock()
         self._last_live_embedding: np.ndarray | None = None
         self._last_live_tokens: list[int] | None = None
+        self._last_live_preset_id: str = ""
         self._morph_gen: int = 0
         self._morph_cancel: threading.Event | None = None
         self._morph_thread: threading.Thread | None = None
@@ -1114,13 +1128,91 @@ class PromptRouletteApp:
         return f"{base_title} [#{seq}]"
 
     def cancel_active_morph(self) -> None:
-        """Cancel any in-flight background SLERP prompt morph immediately."""
+        """Cancel any in-flight background SLERP prompt morph immediately.
+
+        Blocks until any push already past its generation check completes so no
+        bridge request is made for the cancelled morph after this returns.
+        """
         with self._morph_lock:
             self._morph_gen += 1
             if self._morph_cancel is not None:
                 self._morph_cancel.set()
             if self._morph_state.get("state") == "running":
                 self._morph_state = {**self._morph_state, "state": "cancelled"}
+        with self._push_lock:
+            pass
+
+    def _read_preset_tokens(self, preset_id: str) -> list[int] | None:
+        """Read 12 MusicCoCa tokens from `<presets_dir>/<preset_id>.json` if present."""
+        pid = (preset_id or "").strip()
+        if not pid or "/" in pid or "\\" in pid or pid.startswith("."):
+            return None
+        try:
+            candidate = (self.presets_dir / f"{pid}.json").resolve()
+            if candidate.parent != self.presets_dir.resolve() or not candidate.is_file():
+                return None
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            raw_tokens = data.get("tokens") if isinstance(data, dict) else None
+            if isinstance(raw_tokens, list):
+                return validate_tokens(raw_tokens)
+        except Exception:
+            return None
+        return None
+
+    def _resolve_morph_start(
+        self, status: dict[str, Any], *, target_dim: int | None = None
+    ) -> tuple[np.ndarray, list[int]] | None:
+        """Determine the true SLERP start `(embedding, tokens)` from live bridge status (Q2.2).
+
+        - Tier 1: reuse cached embedding only if live `prompt_id` and first 3 live tokens match.
+        - Tier 2: decode live tokens (or full 12-token preset on disk matching prefix) via codebook.
+        - Tier 3: return None so caller sends the target directly with no morph.
+        """
+        live = status.get("mulan_tokens")
+        if not isinstance(live, list):
+            return None
+        live_ints: list[int] = []
+        for tok in live:
+            try:
+                val = int(tok)
+            except (TypeError, ValueError):
+                break
+            if val < 0:
+                break
+            live_ints.append(val)
+        k_live = len(live_ints)
+        if k_live == 0:
+            return None
+        n = min(3, k_live)
+        with self._morph_lock:
+            emb = self._last_live_embedding
+            toks = self._last_live_tokens
+            pid = self._last_live_preset_id
+        if (
+            emb is not None
+            and toks is not None
+            and pid
+            and pid == status.get("prompt_id")
+            and len(toks) >= n
+            and toks[:n] == live_ints[:n]
+        ):
+            if target_dim is None or int(emb.shape[-1]) == target_dim:
+                return emb, list(toks)
+        if self._codebook is not None and (
+            target_dim is None or int(self._codebook.shape[-1]) == target_dim
+        ):
+            disk = self._read_preset_tokens(str(status.get("prompt_id") or ""))
+            use = (
+                disk
+                if (disk is not None and len(disk) >= n and disk[:n] == live_ints[:n])
+                else live_ints[:k_live]
+            )
+            try:
+                decoded = decode_tokens_to_embedding(self._codebook, use)
+            except Exception:
+                return None
+            return decoded, list(use)
+        return None
 
     def wait_for_morph(self, timeout: float = 5.0) -> bool:
         """Wait for any active background SLERP morph thread to finish (for tests/shutdown)."""
@@ -1142,17 +1234,23 @@ class PromptRouletteApp:
         compare_k: int = 4,
     ) -> list[tuple[np.ndarray, list[int]]]:
         """Compute intermediate SLERP stepping stones in 768-d MusicCoCa space ending at `emb_to`."""
-        if tok_from[:compare_k] == tok_to[:compare_k]:
+        start_k = min(compare_k, len(tok_from), len(tok_to))
+        if start_k > 0 and tok_from[:start_k] == tok_to[:start_k]:
             return [(emb_to, tok_to)]
         intermediates: list[tuple[np.ndarray, list[int]]] = []
         last_prefix = tok_from[:compare_k]
+        start_prefix = tok_from[:start_k]
         probe_count = max(21, max_steps * 5)
         for i in range(1, probe_count - 1):
             alpha = i / float(probe_count - 1)
             emb = slerp_unit(emb_from, emb_to, alpha)
             toks = validate_tokens(self._style_encoder.tokenize(emb))
             prefix = toks[:compare_k]
-            if prefix != last_prefix and prefix != tok_to[:compare_k]:
+            if (
+                prefix != last_prefix
+                and (start_k == 0 or toks[:start_k] != start_prefix)
+                and prefix != tok_to[:compare_k]
+            ):
                 intermediates.append((emb, toks))
                 last_prefix = prefix
         max_inter = max(0, max_steps - 1)
@@ -1169,7 +1267,7 @@ class PromptRouletteApp:
             intermediates = []
         return [*intermediates, (emb_to, tok_to)]
 
-    def _push_preset_live(
+    def _push_preset_live_locked(
         self,
         *,
         preset_id: str,
@@ -1179,7 +1277,7 @@ class PromptRouletteApp:
         roles_param: str | None,
         verify: bool = True,
     ) -> tuple[bool, bool, str, bool | None, str]:
-        """Atomically write `<preset_id>.json` and push it to Hello A2A via the bridge."""
+        """Atomically write `<preset_id>.json` and push it to Hello A2A (caller holds `_push_lock`)."""
         self.presets_dir.mkdir(parents=True, exist_ok=True)
         preset_path = self.presets_dir / f"{preset_id}.json"
         unique_title = self._unique_push_title(title)
@@ -1210,6 +1308,27 @@ class PromptRouletteApp:
             return True, verified, applied_id, matched, ""
         except Exception as exc:
             return False, False, "", None, str(exc)
+
+    def _push_preset_live(
+        self,
+        *,
+        preset_id: str,
+        title: str,
+        tokens: list[int],
+        provenance: dict[str, Any],
+        roles_param: str | None,
+        verify: bool = True,
+    ) -> tuple[bool, bool, str, bool | None, str]:
+        """Atomically write `<preset_id>.json` and push it to Hello A2A via the bridge."""
+        with self._push_lock:
+            return self._push_preset_live_locked(
+                preset_id=preset_id,
+                title=title,
+                tokens=tokens,
+                provenance=provenance,
+                roles_param=roles_param,
+                verify=verify,
+            )
 
     def resolve_saved_path(self, raw_name: str) -> Path | None:
         name = Path(unquote(raw_name)).name
@@ -1330,6 +1449,16 @@ class PromptRouletteApp:
             code, body = self._http_get(f"{self.bridge_url}/api/status", 0.8)
             data = json.loads(body) if body else {}
             state = data.get("state") or {}
+            knobs = state.get("knobs") if isinstance(state.get("knobs"), dict) else {}
+            raw_sr = knobs.get("style_resolution")
+            style_resolution: int | None = None
+            if raw_sr is not None:
+                try:
+                    sr_val = int(round(float(raw_sr)))
+                    if 1 <= sr_val <= 12:
+                        style_resolution = sr_val
+                except (TypeError, ValueError):
+                    style_resolution = None
             return {
                 "reachable": 200 <= code < 500,
                 "connected": bool(data.get("connected", False)),
@@ -1338,6 +1467,7 @@ class PromptRouletteApp:
                 "prompt": str(state.get("prompt", "")),
                 "prompt_id": str(state.get("promptId", "")),
                 "mulan_tokens": state.get("mulanTokens"),
+                "style_resolution": style_resolution,
             }
         except Exception:
             return {
@@ -1348,6 +1478,7 @@ class PromptRouletteApp:
                 "prompt": "",
                 "prompt_id": "",
                 "mulan_tokens": None,
+                "style_resolution": None,
             }
 
     @staticmethod
@@ -1449,6 +1580,8 @@ class PromptRouletteApp:
         """
         self.cancel_active_morph()
         with self._send_lock:
+            # Cancel again after acquiring _send_lock to defeat R7 overlapping sends
+            self.cancel_active_morph()
             provenance: dict[str, Any]
             if saved_filename.strip():
                 wav_path = self.resolve_saved_path(saved_filename)
@@ -1549,10 +1682,6 @@ class PromptRouletteApp:
                 else max(2, min(12, int(morph_steps)))
             )
 
-            with self._morph_lock:
-                prev_emb = self._last_live_embedding
-                prev_toks = self._last_live_tokens
-
             if status["reachable"] and status["connected"]:
                 roles_param: str | None = None
                 if pin_roles:
@@ -1560,36 +1689,36 @@ class PromptRouletteApp:
                     roles_param = ",".join(active_roles) if active_roles else "auto"
 
                 plan: list[tuple[np.ndarray, list[int]]] = []
-                if (
-                    use_morph
-                    and use_morph_sec > 0.0
-                    and target_emb is not None
-                    and prev_emb is not None
-                    and prev_toks is not None
-                ):
-                    plan = self._build_slerp_morph_plan(
-                        prev_emb,
-                        prev_toks,
-                        target_emb,
-                        tokens,
-                        max_steps=use_morph_steps,
+                if use_morph and use_morph_sec > 0.0 and target_emb is not None:
+                    start = self._resolve_morph_start(
+                        status, target_dim=int(target_emb.shape[-1])
                     )
+                    if start is not None:
+                        prev_emb, prev_toks = start
+                        plan = self._build_slerp_morph_plan(
+                            prev_emb,
+                            prev_toks,
+                            target_emb,
+                            tokens,
+                            max_steps=use_morph_steps,
+                        )
 
                 if len(plan) >= 2:
                     # Push first intermediate SLERP stone immediately, then glide remaining stones in background
                     first_emb, first_toks = plan[0]
                     total_steps = len(plan)
                     first_title = f"Gliding -> {title} (1/{total_steps})"
-                    delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
-                        self._push_preset_live(
-                            preset_id=MORPH_SLOT_A_ID,
-                            title=first_title,
-                            tokens=first_toks,
-                            provenance={**provenance, "morph_step": 1, "morph_total": total_steps},
-                            roles_param=roles_param,
-                            verify=True,
+                    with self._push_lock:
+                        delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
+                            self._push_preset_live_locked(
+                                preset_id=MORPH_SLOT_A_ID,
+                                title=first_title,
+                                tokens=first_toks,
+                                provenance={**provenance, "morph_step": 1, "morph_total": total_steps},
+                                roles_param=roles_param,
+                                verify=True,
+                            )
                         )
-                    )
                     if delivered and verified_applied and tokens_matched is not False:
                         morphing = True
                         morph_step_count = total_steps
@@ -1597,6 +1726,7 @@ class PromptRouletteApp:
                         with self._morph_lock:
                             self._last_live_embedding = first_emb
                             self._last_live_tokens = first_toks
+                            self._last_live_preset_id = MORPH_SLOT_A_ID
                             self._morph_gen += 1
                             my_gen = self._morph_gen
                             self._morph_cancel = cancel_ev
@@ -1612,12 +1742,35 @@ class PromptRouletteApp:
                         step_delay = use_morph_sec / float(total_steps)
 
                         def _run_morph() -> None:
+                            last_pushed_slot = MORPH_SLOT_A_ID
+                            last_pushed_tokens = first_toks
                             for idx_off, (s_emb, s_toks) in enumerate(remaining, start=2):
                                 if cancel_ev.wait(step_delay):
                                     return
                                 with self._morph_lock:
                                     if self._morph_gen != my_gen:
                                         return
+                                # F5 stopgap guard: continue only if bridge still holds last pushed slot & first 3 tokens
+                                st_guard = self.bridge_status()
+                                if (
+                                    not st_guard["reachable"]
+                                    or not st_guard["connected"]
+                                    or st_guard["prompt_id"] != last_pushed_slot
+                                    or self._tokens_match_prefix(
+                                        st_guard.get("mulan_tokens"), last_pushed_tokens
+                                    )
+                                    is not True
+                                ):
+                                    with self._morph_lock:
+                                        if self._morph_gen == my_gen:
+                                            self._morph_state = {
+                                                "state": "superseded",
+                                                "step": idx_off - 1,
+                                                "total": total_steps,
+                                                "target_preset_id": preset_id,
+                                                "error": "",
+                                            }
+                                    return
                                 is_final = idx_off == total_steps
                                 if is_final:
                                     slot_id = preset_id
@@ -1633,14 +1786,18 @@ class PromptRouletteApp:
                                         "morph_step": idx_off,
                                         "morph_total": total_steps,
                                     }
-                                ok_d, _, _, _, err = self._push_preset_live(
-                                    preset_id=slot_id,
-                                    title=step_title,
-                                    tokens=s_toks,
-                                    provenance=step_prov,
-                                    roles_param=roles_param,
-                                    verify=False,
-                                )
+                                with self._push_lock:
+                                    with self._morph_lock:
+                                        if self._morph_gen != my_gen:
+                                            return
+                                    ok_d, _, _, _, err = self._push_preset_live_locked(
+                                        preset_id=slot_id,
+                                        title=step_title,
+                                        tokens=s_toks,
+                                        provenance=step_prov,
+                                        roles_param=roles_param,
+                                        verify=False,
+                                    )
                                 if not ok_d:
                                     logger.warning(
                                         "SLERP prompt morph step %d/%d failed: %s; falling back to final target",
@@ -1648,9 +1805,10 @@ class PromptRouletteApp:
                                         total_steps,
                                         err,
                                     )
-                                    should_fallback = False
-                                    with self._morph_lock:
-                                        if self._morph_gen == my_gen:
+                                    with self._push_lock:
+                                        with self._morph_lock:
+                                            if self._morph_gen != my_gen:
+                                                return
                                             self._morph_state = {
                                                 "state": "failed",
                                                 "step": idx_off,
@@ -1658,9 +1816,7 @@ class PromptRouletteApp:
                                                 "target_preset_id": preset_id,
                                                 "error": err or f"step {idx_off} failed",
                                             }
-                                            should_fallback = True
-                                    if should_fallback:
-                                        fb_ok, _, _, _, _ = self._push_preset_live(
+                                        fb_ok, _, _, _, _ = self._push_preset_live_locked(
                                             preset_id=preset_id,
                                             title=title,
                                             tokens=tokens,
@@ -1673,12 +1829,16 @@ class PromptRouletteApp:
                                                 if self._morph_gen == my_gen:
                                                     self._last_live_embedding = target_emb
                                                     self._last_live_tokens = tokens
+                                                    self._last_live_preset_id = preset_id
                                     return
+                                last_pushed_slot = slot_id
+                                last_pushed_tokens = s_toks
                                 with self._morph_lock:
                                     if self._morph_gen != my_gen:
                                         return
                                     self._last_live_embedding = s_emb
                                     self._last_live_tokens = s_toks
+                                    self._last_live_preset_id = slot_id
                                     self._morph_state = {
                                         "state": "done" if is_final else "running",
                                         "step": idx_off,
@@ -1705,16 +1865,17 @@ class PromptRouletteApp:
                                 "target_preset_id": preset_id,
                                 "error": first_err,
                             }
-                        delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
-                            self._push_preset_live(
-                                preset_id=preset_id,
-                                title=title,
-                                tokens=tokens,
-                                provenance=provenance,
-                                roles_param=roles_param,
-                                verify=True,
+                        with self._push_lock:
+                            delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
+                                self._push_preset_live_locked(
+                                    preset_id=preset_id,
+                                    title=title,
+                                    tokens=tokens,
+                                    provenance=provenance,
+                                    roles_param=roles_param,
+                                    verify=True,
+                                )
                             )
-                        )
                         if (
                             delivered
                             and verified_applied
@@ -1724,17 +1885,23 @@ class PromptRouletteApp:
                             with self._morph_lock:
                                 self._last_live_embedding = target_emb
                                 self._last_live_tokens = tokens
+                                self._last_live_preset_id = preset_id
                 else:
-                    delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
-                        self._push_preset_live(
-                            preset_id=preset_id,
-                            title=title,
-                            tokens=tokens,
-                            provenance=provenance,
-                            roles_param=roles_param,
-                            verify=True,
+                    with self._push_lock:
+                        with self._morph_lock:
+                            self._morph_gen += 1
+                            if self._morph_cancel is not None:
+                                self._morph_cancel.set()
+                        delivered, verified_applied, applied_prompt_id, tokens_matched, bridge_error = (
+                            self._push_preset_live_locked(
+                                preset_id=preset_id,
+                                title=title,
+                                tokens=tokens,
+                                provenance=provenance,
+                                roles_param=roles_param,
+                                verify=True,
+                            )
                         )
-                    )
                     if (
                         delivered
                         and verified_applied
@@ -1744,6 +1911,7 @@ class PromptRouletteApp:
                         with self._morph_lock:
                             self._last_live_embedding = target_emb
                             self._last_live_tokens = tokens
+                            self._last_live_preset_id = preset_id
 
             sent_live = bool(delivered and verified_applied and tokens_matched is not False)
             if sent_live and morphing:
@@ -1857,6 +2025,8 @@ class PromptRouletteServer(ThreadingHTTPServer):
         style_encoder: StyleEncoder | None = None,
         token_encoder: Callable[[np.ndarray], list[int]] | None = None,
         http_get: Callable[[str, float], tuple[int, str]] | None = None,
+        codebook: np.ndarray | None = None,
+        codebook_path: Path | None = None,
     ) -> None:
         self.app = PromptRouletteApp(
             store=store,
@@ -1867,6 +2037,8 @@ class PromptRouletteServer(ThreadingHTTPServer):
             style_encoder=style_encoder,
             token_encoder=token_encoder,
             http_get=http_get,
+            codebook=codebook,
+            codebook_path=codebook_path,
         )
         self.store = store
         self.save_dir = self.app.save_dir
@@ -2168,6 +2340,8 @@ def create_server(
     style_encoder: StyleEncoder | None = None,
     token_encoder: Callable[[np.ndarray], list[int]] | None = None,
     http_get: Callable[[str, float], tuple[int, str]] | None = None,
+    codebook: np.ndarray | None = None,
+    codebook_path: Path | None = None,
 ) -> PromptRouletteServer:
     """Create a configured PromptRouletteServer bound to host:port."""
     return PromptRouletteServer(
@@ -2181,4 +2355,6 @@ def create_server(
         style_encoder=style_encoder,
         token_encoder=token_encoder,
         http_get=http_get,
+        codebook=codebook,
+        codebook_path=codebook_path,
     )

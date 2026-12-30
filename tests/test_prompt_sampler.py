@@ -514,7 +514,7 @@ def test_demixed_e2e_send_verification_gain_ladder_and_http_guards(tmp_path: Pat
 
 
 def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
-    """Selecting a second audio prompt smoothly glides across SLERP stepping stones."""
+    """T1 (replaces silent failure 8): SLERP morph glides smoothly, and cancel stops mid-flight."""
     quiet_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_01_quiet_jam__s001"
     loud_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_02_peak_jam__s001"
     sr = TARGET_SAMPLE_RATE
@@ -529,23 +529,29 @@ def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
     db_path = tmp_path / "morph_index.sqlite"
     store = PromptIndexStore(db_path)
     store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
-    tracks = {tr["song"]: tr["track_id"] for tr in store.get_summary().get("tracks", [])}
-    if not tracks:
-        with store._connect() as conn:
-            tracks = {
-                str(r[1]): str(r[0])
-                for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
-            }
+    with store._connect() as conn:
+        tracks = {
+            str(r[1]): str(r[0])
+            for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
+        }
     quiet_id = next(tid for name, tid in tracks.items() if "Quiet" in name)
     loud_id = next(tid for name, tid in tracks.items() if "Peak" in name)
 
     presets_dir = tmp_path / "a2a_presets"
-    pushed_events: list[tuple[str, list[int]]] = []
+    pushed_events: list[tuple[str, list[int], str]] = []
+    import threading
+    import time
+
+    stone2_entered = threading.Event()
+    release_stone2 = threading.Event()
+    block_on_push_index: list[int] = []
 
     def morph_http_get(url: str, timeout: float) -> tuple[int, str]:
         if url.endswith("/api/status"):
-            last_id = pushed_events[-1][0] if pushed_events else ""
-            last_toks = pushed_events[-1][1] if pushed_events else []
+            if pushed_events:
+                last_id, last_toks, last_title = pushed_events[-1]
+            else:
+                last_id, last_toks, last_title = "", [], ""
             return (
                 200,
                 json.dumps(
@@ -556,15 +562,22 @@ def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
                             "model": "mrt3_spafford26_depth_r64_drop0_s0400_b8",
                             "roles": ["bass", "drums", "other"],
                             "promptId": last_id,
+                            "prompt": last_title,
                             "mulanTokens": last_toks,
+                            "knobs": {"style_resolution": 4.0},
                         },
                     }
                 ),
             )
-        # Extract preset id and read its freshly written JSON tokens from disk
         pid = url.split("id=")[1].split("&")[0]
-        toks = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))["tokens"]
-        pushed_events.append((pid, toks))
+        data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        toks = data["tokens"]
+        title = data["title"]
+        idx = len(pushed_events)
+        if block_on_push_index and idx == block_on_push_index[0]:
+            stone2_entered.set()
+            release_stone2.wait(timeout=2.0)
+        pushed_events.append((pid, toks, title))
         return (
             200,
             json.dumps(
@@ -572,7 +585,7 @@ def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
                     "ok": True,
                     "connected": True,
                     "delivered": True,
-                    "state": {"promptId": pid, "mulanTokens": toks},
+                    "state": {"promptId": pid, "prompt": title, "mulanTokens": toks},
                 }
             ),
         )
@@ -590,39 +603,520 @@ def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
         default_morph_steps=5,
     )
 
-    # 1st send: no prior embedding -> pushes directly to roulette_live and caches emb_A
+    # 1st send: no prior embedding -> pushes directly to roulette_live
     r1 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0)
     assert r1["sent_live"] is True
     assert r1["morphing"] is False
     assert pushed_events[-1][0] == LIVE_AUDITION_PRESET_ID
     tok_quiet = r1["tokens"]
 
-    # 2nd send: smoothly glides via hidden glide_roulette_morph_a/b stones -> roulette_live!
+    # 2nd send: full SLERP morph to loud_id completes monotonically
     r2 = app.send_to_a2a(track_id=loud_id, start_sec=0.0)
     assert r2["sent_live"] is True
     assert r2["morphing"] is True
     assert r2["morph_steps"] >= 3
     assert app.wait_for_morph(timeout=3.0) is True
-
     morph_seq = pushed_events[1:]
     assert len(morph_seq) == r2["morph_steps"]
     assert morph_seq[0][0] == MORPH_SLOT_A_ID
     assert morph_seq[-1][0] == LIVE_AUDITION_PRESET_ID
     assert morph_seq[-1][1] == r2["tokens"]
-    # Intermediate morph slots strictly use glide_* prefix (hidden from saved preset dropdown)
-    for pid, _ in morph_seq[:-1]:
-        assert pid in (MORPH_SLOT_A_ID, MORPH_SLOT_B_ID)
-    # Token 0 progresses strictly monotonically from quiet -> loud across SLERP stones
-    t0_path = [tok_quiet[0], *[toks[0] for _, toks in morph_seq]]
-    assert all(a < b for a, b in zip(t0_path[:-1], t0_path[1:], strict=True)), f"Non-monotonic SLERP: {t0_path}"
+    t0_path = [tok_quiet[0], *[toks[0] for _, toks, _ in morph_seq]]
+    assert all(a < b for a, b in zip(t0_path[:-1], t0_path[1:], strict=True))
 
-    # 3rd send with smooth_morph=False snaps directly in 1 call
-    before_instant = len(pushed_events)
-    r3 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0, smooth_morph=False)
-    assert r3["morphing"] is False
-    assert len(pushed_events) == before_instant + 1
-    assert pushed_events[-1][0] == LIVE_AUDITION_PRESET_ID
-    assert pushed_events[-1][1] == tok_quiet
+    # T1: Real mid-flight cancellation with a 0.2 s step (5 steps / 1.0 s)
+    # Block briefly inside stone 2 push while cancelling to verify cancel waits out in-flight push
+    # and NO push occurs after cancel_active_morph() returns.
+    cancel_start_idx = len(pushed_events)
+    block_on_push_index.append(cancel_start_idx + 1)  # stone 2
+    r3 = app.send_to_a2a(
+        track_id=quiet_id, start_sec=0.0, smooth_morph=True, morph_sec=1.0, morph_steps=5
+    )
+    assert r3["morphing"] is True
+    assert r3["morph_steps"] == 5
+    assert stone2_entered.wait(timeout=2.0), "Worker should have entered stone 2"
+
+    cancel_done = threading.Event()
+
+    def _do_cancel() -> None:
+        app.cancel_active_morph()
+        cancel_done.set()
+
+    cancel_thread = threading.Thread(target=_do_cancel, daemon=True)
+    cancel_thread.start()
+    time.sleep(0.05)
+    # Release stone 2 so cancel can finish waiting out the in-flight push
+    release_stone2.set()
+    assert cancel_done.wait(timeout=2.0)
+    count_after_cancel = len(pushed_events)
+
+    assert app.wait_for_morph(timeout=3.0) is True
+    time.sleep(0.25)
+    assert len(pushed_events) == count_after_cancel, (
+        "No push may occur after cancel_active_morph() returns (T1)"
+    )
+    assert (count_after_cancel - cancel_start_idx) < r3["morph_steps"], (
+        "Cancellation must stop the morph before all stones are pushed"
+    )
+    assert app.morph_status()["state"] == "cancelled"
+
+
+def test_stopgap_guard_stops_morph_when_live_prompt_changes_externally(tmp_path: Path) -> None:
+    """T2 / F5: if bridge status reports another promptId after stone 2, worker stops."""
+    quiet_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_01_quiet_jam__s001"
+    loud_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_02_peak_jam__s001"
+    sr = TARGET_SAMPLE_RATE
+    t = np.arange(14 * sr, dtype=np.float64) / float(sr)
+    for sdir, amp in ((quiet_dir, 0.04), (loud_dir, 0.45)):
+        sig = (amp * np.sin(2.0 * np.pi * 110.0 * t))[:, None]
+        stereo = np.repeat(sig, 2, axis=1).astype(np.float32)
+        write_pcm_48k(sdir / "drums.wav", stereo, subtype="PCM_16")
+        write_pcm_48k(sdir / "bass.wav", stereo * 0.5, subtype="PCM_16")
+        write_pcm_48k(sdir / "other.wav", stereo * 0.25, subtype="PCM_16")
+
+    store = PromptIndexStore(tmp_path / "t2.sqlite")
+    store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    with store._connect() as conn:
+        tracks = {
+            str(r[1]): str(r[0])
+            for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
+        }
+    quiet_id = next(tid for name, tid in tracks.items() if "Quiet" in name)
+    loud_id = next(tid for name, tid in tracks.items() if "Peak" in name)
+
+    presets_dir = tmp_path / "a2a_presets"
+    morph_pushes: list[str] = []
+    live_state: dict[str, object] = {"promptId": "", "prompt": "", "mulanTokens": []}
+    in_morph = False
+
+    def hijacked_http_get(url: str, timeout: float) -> tuple[int, str]:
+        if url.endswith("/api/status"):
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "model": "mrt3_custom",
+                            "roles": ["bass", "drums", "other"],
+                            **live_state,
+                        },
+                    }
+                ),
+            )
+        pid = url.split("id=")[1].split("&")[0]
+        data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        live_state["promptId"] = pid
+        live_state["prompt"] = data["title"]
+        live_state["mulanTokens"] = data["tokens"]
+        if in_morph:
+            morph_pushes.append(pid)
+            if len(morph_pushes) == 2:
+                # External writer (e.g. ladder rung click) takes over right after stone 2!
+                live_state["promptId"] = "external_ladder_rung_peak"
+                live_state["prompt"] = "External Ladder Peak"
+                live_state["mulanTokens"] = [900, 901, 902, 903, -1, -1, -1, -1, -1, -1, -1, -1]
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {
+                        "promptId": pid,
+                        "prompt": data["title"],
+                        "mulanTokens": data["tokens"],
+                    },
+                }
+            ),
+        )
+
+    app = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved",
+        presets_dir=presets_dir,
+        style_encoder=_FakeStyleEncoder(),
+        http_get=hijacked_http_get,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
+        default_smooth_morph=True,
+        default_morph_sec=0.08,
+        default_morph_steps=5,
+    )
+
+    assert app.send_to_a2a(track_id=quiet_id, start_sec=0.0)["sent_live"] is True
+    in_morph = True
+    r2 = app.send_to_a2a(track_id=loud_id, start_sec=0.0)
+    assert r2["morphing"] is True
+    assert app.wait_for_morph(timeout=3.0) is True
+    assert morph_pushes == [MORPH_SLOT_A_ID, MORPH_SLOT_B_ID], (
+        f"Worker must stop after stone 2 when live prompt changes; got {morph_pushes}"
+    )
+    assert app.morph_status()["state"] == "superseded"
+
+
+def test_resolve_morph_start_tiers_and_style_resolution_parsing(tmp_path: Path) -> None:
+    """T3 / Q2.2: stale cache never morphs from A; tier 2 decodes live tokens via codebook."""
+    quiet_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_01_quiet_jam__s001"
+    loud_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_02_peak_jam__s001"
+    sr = TARGET_SAMPLE_RATE
+    t = np.arange(14 * sr, dtype=np.float64) / float(sr)
+    for sdir, amp in ((quiet_dir, 0.04), (loud_dir, 0.45)):
+        sig = (amp * np.sin(2.0 * np.pi * 110.0 * t))[:, None]
+        stereo = np.repeat(sig, 2, axis=1).astype(np.float32)
+        write_pcm_48k(sdir / "drums.wav", stereo, subtype="PCM_16")
+        write_pcm_48k(sdir / "bass.wav", stereo * 0.5, subtype="PCM_16")
+        write_pcm_48k(sdir / "other.wav", stereo * 0.25, subtype="PCM_16")
+
+    store = PromptIndexStore(tmp_path / "t3.sqlite")
+    store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    with store._connect() as conn:
+        tracks = {
+            str(r[1]): str(r[0])
+            for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
+        }
+    quiet_id = next(tid for name, tid in tracks.items() if "Quiet" in name)
+    loud_id = next(tid for name, tid in tracks.items() if "Peak" in name)
+
+    presets_dir = tmp_path / "a2a_presets"
+    pushes: list[tuple[str, list[int]]] = []
+    live_state: dict[str, object] = {
+        "promptId": "",
+        "prompt": "",
+        "mulanTokens": [],
+        "knobs": {"style_resolution": 2.0},
+    }
+
+    def status_http_get(url: str, timeout: float) -> tuple[int, str]:
+        if url.endswith("/api/status"):
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "model": "mrt3_custom",
+                            "roles": ["bass", "drums", "other"],
+                            **live_state,
+                        },
+                    }
+                ),
+            )
+        pid = url.split("id=")[1].split("&")[0]
+        data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        pushes.append((pid, data["tokens"]))
+        live_state["promptId"] = pid
+        live_state["prompt"] = data["title"]
+        live_state["mulanTokens"] = data["tokens"]
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {
+                        "promptId": pid,
+                        "prompt": data["title"],
+                        "mulanTokens": data["tokens"],
+                    },
+                }
+            ),
+        )
+
+    # Part A: Tier 3 (no codebook) -> external prompt change disables morph and sends B directly
+    app_no_cb = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved_a",
+        presets_dir=presets_dir,
+        style_encoder=_FakeStyleEncoder(),
+        http_get=status_http_get,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
+        default_smooth_morph=True,
+        default_morph_sec=0.05,
+        default_morph_steps=5,
+    )
+    bs = app_no_cb.bridge_status()
+    assert bs["style_resolution"] == 2
+
+    r_a = app_no_cb.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    assert r_a["sent_live"] is True
+
+    # Simulate external ladder rung change on bridge (neither promptId nor tokens match A)
+    live_state["promptId"] = "ladder_rung_mid"
+    live_state["prompt"] = "Ladder Mid"
+    live_state["mulanTokens"] = [250, 257, 264, 271, -1, -1, -1, -1, -1, -1, -1, -1]
+    pushes.clear()
+
+    r_b = app_no_cb.send_to_a2a(track_id=loud_id, start_sec=0.0)
+    assert r_b["sent_live"] is True
+    assert r_b["morphing"] is False, "Tier 3 without codebook must send B directly with no morph"
+    assert len(pushes) == 1
+    assert pushes[0][0] == LIVE_AUDITION_PRESET_ID
+    assert pushes[0][1] == r_b["tokens"]
+
+    # Also test same promptId ('roulette_live') with DIFFERENT live tokens -> cache rejected!
+    live_state["promptId"] = LIVE_AUDITION_PRESET_ID
+    live_state["mulanTokens"] = [10, 17, 24, 31, -1, -1, -1, -1, -1, -1, -1, -1]
+    pushes.clear()
+    r_b2 = app_no_cb.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    assert r_b2["morphing"] is False
+    assert len(pushes) == 1 and pushes[0][0] == LIVE_AUDITION_PRESET_ID
+
+    # Part B: Tier 2 (with synthetic 4-d codebook matching _FakeStyleEncoder's angle map)
+    cb = np.zeros((12, 1024, 4), dtype=np.float32)
+    for tok in range(1024):
+        ang = (tok / 500.0) * (np.pi / 2.0)
+        cb[0, tok] = np.array([np.cos(ang), np.sin(ang), 0.1, 0.1], dtype=np.float32)
+
+    app_cb = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved_b",
+        presets_dir=presets_dir,
+        style_encoder=_FakeStyleEncoder(),
+        http_get=status_http_get,
+        codebook=cb,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
+        default_smooth_morph=True,
+        default_morph_sec=0.05,
+        default_morph_steps=5,
+    )
+    # Push A (quiet, token[0] ~ low angle)
+    live_state["promptId"] = ""
+    live_state["mulanTokens"] = []
+    r_cb_a = app_cb.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    tok_a0 = r_cb_a["tokens"][0]
+
+    # External prompt C sits at tok0=300 (far above quiet tok_a0, below peak loud tok_b0)
+    live_state["promptId"] = "external_mid_preset"
+    live_state["prompt"] = "External Mid"
+    live_state["mulanTokens"] = [300, 307, 314, 321, -1, -1, -1, -1, -1, -1, -1, -1]
+    pushes.clear()
+
+    r_cb_b = app_cb.send_to_a2a(track_id=loud_id, start_sec=0.0)
+    assert r_cb_b["morphing"] is True
+    assert app_cb.wait_for_morph(timeout=3.0) is True
+    first_stone_tok0 = pushes[0][1][0]
+    assert first_stone_tok0 > 300, (
+        f"Tier 2 morph must start from decoded live C (300), not stale A ({tok_a0}); "
+        f"first stone had tok0={first_stone_tok0}"
+    )
+
+
+def test_overlapping_send_direct_path_cancels_in_flight_morph_worker(tmp_path: Path) -> None:
+    """T4 / R7: second thread taking direct push cancels first thread's morph cleanly."""
+    import threading
+    import time
+
+    quiet_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_01_quiet_jam__s001"
+    loud_dir = tmp_path / "slices" / "raw_flac_cotter26__2026_04_10_asheville_02_peak_jam__s001"
+    sr = TARGET_SAMPLE_RATE
+    t = np.arange(14 * sr, dtype=np.float64) / float(sr)
+    for sdir, amp in ((quiet_dir, 0.04), (loud_dir, 0.45)):
+        sig = (amp * np.sin(2.0 * np.pi * 110.0 * t))[:, None]
+        stereo = np.repeat(sig, 2, axis=1).astype(np.float32)
+        write_pcm_48k(sdir / "drums.wav", stereo, subtype="PCM_16")
+        write_pcm_48k(sdir / "bass.wav", stereo * 0.5, subtype="PCM_16")
+        write_pcm_48k(sdir / "other.wav", stereo * 0.25, subtype="PCM_16")
+
+    store = PromptIndexStore(tmp_path / "t4.sqlite")
+    store.index_sources(demixed_roots=[tmp_path / "slices"], workers=1)
+    with store._connect() as conn:
+        tracks = {
+            str(r[1]): str(r[0])
+            for r in conn.execute("SELECT track_id, song FROM tracks").fetchall()
+        }
+    quiet_id = next(tid for name, tid in tracks.items() if "Quiet" in name)
+    loud_id = next(tid for name, tid in tracks.items() if "Peak" in name)
+
+    presets_dir = tmp_path / "a2a_presets"
+    pushes: list[tuple[str, list[int], str]] = []
+    pushes_lock = threading.Lock()
+    t1_encoding = threading.Event()
+    release_t1_encode = threading.Event()
+    pause_next_encode = False
+
+    class _PausingEncoder(_FakeStyleEncoder):
+        def embed_audio(self, wav_48k: np.ndarray) -> np.ndarray:
+            nonlocal pause_next_encode
+            if pause_next_encode:
+                pause_next_encode = False
+                t1_encoding.set()
+                release_t1_encode.wait(timeout=3.0)
+            return super().embed_audio(wav_48k)
+
+    def thread_http_get(url: str, timeout: float) -> tuple[int, str]:
+        if url.endswith("/api/status"):
+            with pushes_lock:
+                pid, toks, title = pushes[-1] if pushes else ("", [], "")
+            return (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "connected": True,
+                        "state": {
+                            "model": "mrt3_custom",
+                            "roles": ["bass", "drums", "other"],
+                            "promptId": pid,
+                            "prompt": title,
+                            "mulanTokens": toks,
+                        },
+                    }
+                ),
+            )
+        pid = url.split("id=")[1].split("&")[0]
+        data = json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        with pushes_lock:
+            pushes.append((pid, data["tokens"], data["title"]))
+        return (
+            200,
+            json.dumps(
+                {
+                    "ok": True,
+                    "connected": True,
+                    "delivered": True,
+                    "state": {
+                        "promptId": pid,
+                        "prompt": data["title"],
+                        "mulanTokens": data["tokens"],
+                    },
+                }
+            ),
+        )
+
+    app = PromptRouletteApp(
+        store=store,
+        save_dir=tmp_path / "saved",
+        presets_dir=presets_dir,
+        style_encoder=_PausingEncoder(),
+        http_get=thread_http_get,
+        verify_poll_delay_sec=0.0,
+        verify_max_polls=2,
+        default_smooth_morph=True,
+        default_morph_sec=0.4,
+        default_morph_steps=5,
+    )
+
+    # Prime with quiet_id so thread 1 will morph quiet -> loud
+    r0 = app.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    assert r0["sent_live"] is True
+    tok_quiet = r0["tokens"]
+
+    # Thread 1 enters send_to_a2a (smooth morph -> loud_id) and pauses inside embed_audio
+    pause_next_encode = True
+    t1_res: dict[str, object] = {}
+    t2_res: dict[str, object] = {}
+
+    def _run_t1() -> None:
+        t1_res.update(
+            app.send_to_a2a(
+                track_id=loud_id, start_sec=0.0, smooth_morph=True, morph_sec=0.4, morph_steps=5
+            )
+        )
+
+    def _run_t2() -> None:
+        # Direct push back to quiet_id arrives while Thread 1 holds _send_lock!
+        t2_res.update(app.send_to_a2a(track_id=quiet_id, start_sec=0.0, smooth_morph=False))
+
+    th1 = threading.Thread(target=_run_t1, daemon=True)
+    th1.start()
+    assert t1_encoding.wait(timeout=2.0)
+
+    # Thread 2 calls send_to_a2a while Thread 1 is encoding (so Thread 2's pre-lock cancel sees nothing)
+    th2 = threading.Thread(target=_run_t2, daemon=True)
+    th2.start()
+    time.sleep(0.05)  # let Thread 2 run pre-lock cancel and block on _send_lock
+
+    release_t1_encode.set()
+    th1.join(timeout=3.0)
+    th2.join(timeout=3.0)
+    assert t1_res.get("morphing") is True
+    assert t2_res.get("sent_live") is True
+
+    with pushes_lock:
+        count_after_t2 = len(pushes)
+        last_after_t2 = pushes[-1]
+
+    assert app.wait_for_morph(timeout=3.0) is True
+    time.sleep(0.25)
+    with pushes_lock:
+        assert len(pushes) == count_after_t2, (
+            "Thread 1's morph worker must push nothing after Thread 2's direct push returns (R7)"
+        )
+    assert last_after_t2[0] == LIVE_AUDITION_PRESET_ID
+    assert last_after_t2[1] == tok_quiet
+
+
+def test_codebook_extraction_config_resolution_and_rvq_verification(tmp_path: Path) -> None:
+    """WP3 item 2: extract codebook from safetensors on CPU, verify >=100 embeddings, save .npy."""
+    from safetensors.numpy import save_file
+
+    from mrt3_goose.prompts.codebook import (
+        CODEBOOK_LEVELS,
+        CODEBOOK_RAW_VOCAB,
+        CODEBOOK_RESERVED_OFFSET,
+        CODEBOOK_TENSOR_KEY,
+        CODEBOOK_VOCAB,
+        build_codebook_artifact,
+        decode_tokens_to_embedding,
+        load_codebook,
+        resolve_checkpoint_path,
+        resolve_codebook_path,
+        rvq_tokenize,
+    )
+
+    dim = 16
+    rng = np.random.default_rng(123)
+    table = np.zeros((CODEBOOK_LEVELS, CODEBOOK_RAW_VOCAB, dim), dtype=np.float32)
+    table[:, CODEBOOK_RESERVED_OFFSET:, :] = (
+        rng.standard_normal((CODEBOOK_LEVELS, CODEBOOK_VOCAB, dim)).astype(np.float32) * 0.15
+    )
+    ckpt = tmp_path / "synthetic_mrt3_base.safetensors"
+    save_file({CODEBOOK_TENSOR_KEY: table.reshape(-1, dim)}, str(ckpt))
+
+    cfg_yaml = tmp_path / "codebook_cfg.yaml"
+    out_npy = tmp_path / "musiccoca_rvq_codebook.npy"
+    cfg_yaml.write_text(
+        f"checkpoint: {ckpt}\ncodebook_path: {out_npy}\n", encoding="utf-8"
+    )
+    assert resolve_checkpoint_path(config_path=cfg_yaml) == ckpt
+    assert resolve_codebook_path(config_path=cfg_yaml) == out_npy
+
+    expected_cb = table[:, CODEBOOK_RESERVED_OFFSET:, :]
+
+    class _RefRvqEncoder:
+        def embed_audio(self, wav_48k: np.ndarray) -> np.ndarray:
+            raise NotImplementedError
+
+        def tokenize(self, embedding: np.ndarray) -> list[int]:
+            return rvq_tokenize(expected_cb, embedding)
+
+    embs = [l2_normalize(rng.standard_normal(dim)) for _ in range(105)]
+    report = build_codebook_artifact(
+        checkpoint_path=ckpt,
+        output_path=out_npy,
+        verify_count=100,
+        encoder=_RefRvqEncoder(),
+        embeddings=embs,
+    )
+    assert report["checked"] == 105
+    assert report["exact_matches"] == 105
+    assert report["mismatches"] == 0
+    assert out_npy.is_file()
+
+    loaded = load_codebook(out_npy)
+    assert loaded.shape == (CODEBOOK_LEVELS, CODEBOOK_VOCAB, dim)
+    assert np.allclose(loaded, expected_cb)
+    toks = rvq_tokenize(loaded, embs[0])
+    decoded = decode_tokens_to_embedding(loaded, toks[:4])
+    assert decoded.shape == (dim,)
+    assert abs(float(np.linalg.norm(decoded)) - 1.0) < 1e-5
 
 
 def test_morph_push_failure_falls_back_to_final_target_and_records_failed_state(
@@ -653,14 +1147,15 @@ def test_morph_push_failure_falls_back_to_final_target_and_records_failed_state(
     presets_dir = tmp_path / "a2a_presets"
     push_timeouts: list[float] = []
     morph_pushes: list[tuple[str, list[int], str]] = []
+    live_state_t5: list[tuple[str, list[int], str]] = []
     in_morph = False
     morph_push_attempt = 0
 
     def flaky_http_get(url: str, timeout: float) -> tuple[int, str]:
         nonlocal morph_push_attempt
         if url.endswith("/api/status"):
-            if morph_pushes:
-                pid, toks, title = morph_pushes[-1]
+            if live_state_t5:
+                pid, toks, title = live_state_t5[-1]
             else:
                 pid, toks, title = "", [], ""
             return (
@@ -689,6 +1184,7 @@ def test_morph_push_failure_falls_back_to_final_target_and_records_failed_state(
             if morph_push_attempt == 3:
                 raise TimeoutError("simulated bridge timeout on stone 3")
         morph_pushes.append((pid, toks, title))
+        live_state_t5.append((pid, toks, title))
         return (
             200,
             json.dumps(

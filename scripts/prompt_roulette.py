@@ -18,6 +18,11 @@ import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 
+from mrt3_goose.prompts.codebook import (
+    build_codebook_artifact,
+    resolve_checkpoint_path,
+    resolve_codebook_path,
+)
 from mrt3_goose.prompts.index_store import PromptIndexStore
 from mrt3_goose.prompts.server import (
     DEFAULT_A2A_BRIDGE_URL,
@@ -152,9 +157,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep only newest N named roulette_*.json presets in --presets-dir before serving.",
     )
     p_srv.add_argument(
+        "--codebook",
+        type=Path,
+        default=None,
+        help="Optional MusicCoCa RVQ codebook .npy for Tier-2 live token decoding "
+        "(defaults to MRT3_CODEBOOK_PATH or <magenta-home>/resources/musiccoca/musiccoca_rvq_codebook.npy if present).",
+    )
+    p_srv.add_argument(
         "--open",
         action="store_true",
         help="Open the roulette UI automatically in your default browser.",
+    )
+
+    p_cb = sub.add_parser(
+        "build-codebook",
+        help="Extract MusicCoCa RVQ codebook from mrt3_base.safetensors on CPU, verify on >=100 real embeddings, and cache as .npy.",
+    )
+    p_cb.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Path to mrt3_base.safetensors (else --config, MRT3_CHECKPOINT, or <magenta-home>/checkpoints/mrt3_base.safetensors).",
+    )
+    p_cb.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional YAML config specifying checkpoint / codebook_path / magenta_home.",
+    )
+    p_cb.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output .npy path (default: <magenta-home>/resources/musiccoca/musiccoca_rvq_codebook.npy).",
+    )
+    p_cb.add_argument(
+        "--index",
+        type=Path,
+        default=Path("data/prompt_index.sqlite"),
+        help="Prompt Roulette SQLite index used to collect real audio windows for verification.",
+    )
+    p_cb.add_argument(
+        "--verify-count",
+        type=int,
+        default=100,
+        help="Minimum number of real embeddings to assert exact RVQ token match against LiveMusicCoCaEncoder (default: 100).",
     )
     return parser
 
@@ -212,6 +259,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Warning: {args.index} has 0 active windows. Run "
                 f"`uv run python scripts/prompt_roulette.py index ...` first."
             )
+        cb_path = resolve_codebook_path(args.codebook)
+        active_cb = cb_path if cb_path.is_file() else None
         srv = create_server(
             store,
             args.save_dir,
@@ -221,6 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             presets_dir=args.presets_dir,
             bridge_url=args.bridge_url,
             allow_non_loopback=args.allow_lan,
+            codebook_path=active_cb,
         )
         url = f"http://{args.host}:{args.port}/"
         print(
@@ -229,6 +279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{summary['active_windows']} windows)\n"
             f"  Save dir:   {args.save_dir.resolve()}\n"
             f"  A2A bridge: {args.bridge_url} -> presets {args.presets_dir}\n"
+            f"  Codebook:   {active_cb if active_cb is not None else '<not cached; Tier-3 direct push on mismatch>'}\n"
             f"  Press Ctrl+C to stop."
         )
         if args.open:
@@ -239,6 +290,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("\nShutting down Prompt Roulette server.")
         finally:
             srv.server_close()
+        return 0
+
+    if args.cmd == "build-codebook":
+        ckpt = resolve_checkpoint_path(args.checkpoint, config_path=args.config)
+        out = resolve_codebook_path(args.out, config_path=args.config)
+        report = build_codebook_artifact(
+            checkpoint_path=ckpt,
+            output_path=out,
+            index_path=args.index,
+            verify_count=max(100, int(args.verify_count)),
+        )
+        print(
+            f"Built MusicCoCa RVQ codebook {report['output']} "
+            f"(shape={report['shape']}, verified={report['exact_matches']}/{report['checked']} exact)"
+        )
         return 0
 
     return 1
