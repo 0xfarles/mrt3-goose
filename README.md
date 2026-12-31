@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/Training-JAX%20%2F%20Flax%20LoRA-a78bfa?style=flat-square" alt="JAX Flax LoRA" />
   <img src="https://img.shields.io/badge/Inference-Apple%20Silicon%20MLX%20(~30%20ms)-2dd4bf?style=flat-square" alt="Apple Silicon MLX" />
   <img src="https://img.shields.io/badge/Control%20Surface-Java%2021%20%C2%B7%20FlatLaf-f5b041?style=flat-square&logo=openjdk&logoColor=white" alt="Java 21 Control Surface" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-94a3b8?style=flat-square" alt="Apache-2.0 License" /></a>
   <a href="https://github.com/0xfarles/practice-studio"><img src="https://img.shields.io/badge/Live%20Cockpit-0xfarles%2Fpractice--studio-38bdf8?style=flat-square&logo=github" alt="Companion repo practice-studio" /></a>
 </p>
 
@@ -274,7 +275,8 @@ Spafford's dedicated 4-piece lineup (**Brian Moss** guitar, **Shon Gordon** bass
 ```text
 mrt3-goose/
 ├── AGENTS.md                   # Engineering invariants, DSP rules, and mandatory verification gates
-├── LICENSE                     # MIT License
+├── LICENSE                     # Apache License 2.0
+├── NOTICE                      # Copyright, upstream MRT3 CC-BY-4.0, & non-affiliation notices
 ├── README.md
 ├── pyproject.toml              # uv-managed dependencies & CLI entrypoints
 ├── audio/
@@ -307,6 +309,9 @@ mrt3-goose/
 
 ---
 
-## License & Audio Disclaimer
+## License & Notices
 
-Code is released under the [MIT License](LICENSE). This repository contains **code, configs, and text manifests only**—no copyrighted audio, soundboard recordings, pre-tokenized shards, or model weights are included or committed. Users supply their own legally owned audio and obtain Magenta RealTime 3 weights under upstream terms via `magenta-realtime`.
+Source code in this repository is licensed under the [Apache License, Version 2.0](LICENSE) — see [NOTICE](NOTICE) for third-party attributions and scope terms.
+
+- **Software Only (No Audio or Weights Distributed):** This repository contains **code, configs, and text manifests only** — no copyrighted audio, soundboard recordings, demixed stems, pre-tokenized shards, or base/fine-tuned model weights are included or committed.
+- **Upstream MRT3 Terms:** Users supply their own legally owned audio and obtain Magenta RealTime 3 resources directly from Google DeepMind (`magenta-realtime` code under Apache-2.0; model weights under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/legalcode) and the upstream MRT3 Terms of Use).

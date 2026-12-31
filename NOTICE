@@ -1,0 +1,27 @@
+MRT3 Jam Engine (mrt3-goose)
+Copyright 2026 Dan Farley
+
+Licensed under the Apache License, Version 2.0 (the "License").
+
+-------------------------------------------------------------------------------
+Third-Party & Upstream Notices
+-------------------------------------------------------------------------------
+
+1. Magenta RealTime 3 (Google DeepMind)
+   This project interoperates with Google DeepMind's `magenta-realtime` library
+   (licensed under the Apache License, Version 2.0; Copyright 2026 Google LLC)
+   and Magenta RealTime 3 / SpectroStream / MusicCoCa model weights (licensed
+   separately by Google LLC under Creative Commons Attribution 4.0 International
+   [CC-BY-4.0] and the Magenta RealTime 3 Terms of Use).
+
+2. Scope — Software Only (No Audio or Model Weights Distributed)
+   This repository distributes pipeline, evaluation, and live control source
+   code, configuration files, and text manifests only. No soundboard audio
+   recordings, demixed stems, pre-tokenized audio shards, or base/fine-tuned
+   model weights are included in or licensed by this repository.
+
+3. Artist & Band Names
+   References to musical artists (including Goose and Spafford) identify
+   user-supplied audio catalogs and research case studies only. This project is
+   independent and is not affiliated with, endorsed by, or sponsored by any
+   referenced artist, label, or distributor.
