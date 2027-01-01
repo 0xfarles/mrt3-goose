@@ -56,6 +56,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Adapter merge strength in (0, 2] (default: 1.0; e.g. 0.5 for lighter Goose flavor).",
     )
     parser.add_argument(
+        "--lora-late",
+        type=Path,
+        default=None,
+        help="Optional late LoRA .safetensors for fp32 trajectory/submodule blending with --lora.",
+    )
+    parser.add_argument(
+        "--lambda-attn",
+        type=float,
+        default=None,
+        help="Interpolation weight in [0, 1] from --lora (0) to --lora-late (1) on attention.",
+    )
+    parser.add_argument(
+        "--lambda-ffn",
+        type=float,
+        default=None,
+        help="Interpolation weight in [0, 1] from --lora (0) to --lora-late (1) on FFN layers.",
+    )
+    parser.add_argument(
         "--bits",
         type=int,
         choices=(2, 3, 4, 5, 6, 8, 16, 32),
@@ -172,6 +190,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         lora_adapter_path=args.lora,
         output_name=output_name,
         lora_strength=args.lora_strength,
+        lora_late_adapter_path=args.lora_late,
+        lambda_attn=args.lambda_attn,
+        lambda_ffn=args.lambda_ffn,
         output_dir=args.output_dir,
         magenta_home=args.magenta_home,
         bits=args.bits,

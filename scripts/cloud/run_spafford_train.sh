@@ -77,8 +77,12 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 # 0. Mandatory Gate 2 Logit-Parity Check (AGENTS.md Section 6)
-echo "==> [GATE 2] Verifying streaming vs. parallel teacher-forced logit parity..."
+echo "==> [GATE 2] Verifying streaming vs. parallel teacher-forced logit parity (upstream $(git -C third_party/magenta-realtime rev-parse --short HEAD 2>/dev/null || echo unknown))..."
 .venv/bin/python scripts/verify_parity.py
+if [[ -f "${BASE_CKPT}" ]]; then
+  echo "==> [GATE 2 FULL] Verifying 2.3B checkpoint logit parity against ${BASE_CKPT}..."
+  .venv/bin/python scripts/verify_parity.py --checkpoint "${BASE_CKPT}"
+fi
 
 COMMON_ARGS=(
   --config configs/train_lora_default.yaml

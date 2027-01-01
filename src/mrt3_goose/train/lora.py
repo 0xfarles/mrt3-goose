@@ -520,3 +520,173 @@ def merge_lora_to_safetensors(
             )
         ),
     }
+
+
+def classify_lora_kernel_group(key_path: tuple[str, ...] | str) -> str:
+    """Classify an adapted MRT3 kernel key into `'attention'` (self/cross) or `'ffn'`."""
+    parts = tuple(key_path.split("/")) if isinstance(key_path, str) else tuple(key_path)
+    rel = _normalize_path_for_matching(parts)
+    for sfx in _SELF_ATTN_KERNEL_SUFFIXES + _CROSS_ATTN_KERNEL_SUFFIXES:
+        if len(rel) >= len(sfx) and rel[-len(sfx) :] == sfx:
+            return "attention"
+    for sfx in _FFN_KERNEL_SUFFIXES:
+        if len(rel) >= len(sfx) and rel[-len(sfx) :] == sfx:
+            return "ffn"
+    raise ValueError(f"Cannot classify LoRA kernel group for key: {key_path!r}")
+
+
+def merge_hybrid_lora_to_safetensors(
+    base_ckpt_path: Path,
+    early_params: Mapping[str, LoRAPair],
+    early_cfg: LoRAConfig,
+    late_params: Mapping[str, LoRAPair],
+    late_cfg: LoRAConfig,
+    out_ckpt_path: Path,
+    *,
+    lambda_attn: float = 0.5,
+    lambda_ffn: float = 0.5,
+) -> dict[str, Any]:
+    """Blend two LoRA checkpoints in float32 delta space (`D_early + lambda * (D_late - D_early)`).
+
+    Computes each checkpoint's effective dense update `D = (alpha / rank) * (A @ B)` in float32
+    before interpolating (avoiding `(A1 + A2) @ (B1 + B2)` cross-terms) and applies group-specific
+    interpolation weights `lambda_attn` (self- and cross-attention projections) and `lambda_ffn`
+    (FFN projections). Endpoints `lambda == 0.0` and `lambda == 1.0` evaluate directly to
+    `D_early` and `D_late` for exact bit-for-bit parity with `merge_lora_to_safetensors`.
+    """
+    import safetensors.flax as safetensors_flax
+
+    lam_a = float(lambda_attn)
+    lam_f = float(lambda_ffn)
+    if not (math.isfinite(lam_a) and math.isfinite(lam_f)):
+        raise ValueError(
+            "lambda_attn and lambda_ffn must be finite floats, "
+            f"got ({lambda_attn!r}, {lambda_ffn!r})."
+        )
+    if early_cfg.target_scope != late_cfg.target_scope:
+        raise ValueError(
+            f"Hybrid LoRA target_scope mismatch: early='{early_cfg.target_scope}' vs "
+            f"late='{late_cfg.target_scope}'."
+        )
+    if set(early_params.keys()) != set(late_params.keys()):
+        raise ValueError(
+            "Hybrid LoRA key set mismatch between early and late checkpoints "
+            f"({len(early_params)} vs {len(late_params)} tensors)."
+        )
+
+    base_ckpt_path = Path(base_ckpt_path)
+    out_ckpt_path = Path(out_ckpt_path)
+    if base_ckpt_path.resolve() == out_ckpt_path.resolve():
+        raise ValueError(
+            "Refusing to overwrite base checkpoint in-place; pass a new out_ckpt_path."
+        )
+
+    base_flat: dict[str, jax.Array] = safetensors_flax.load_file(str(base_ckpt_path))
+    merged_flat: dict[str, jax.Array] = dict(base_flat)
+    norm_to_base_str: dict[tuple[str, ...], str] = {
+        _normalize_path_for_matching(tuple(k.split("/"))): k for k in base_flat
+    }
+
+    scale_e = float(early_cfg.scale)
+    scale_l = float(late_cfg.scale)
+    merged_keys: list[str] = []
+    attn_count = 0
+    ffn_count = 0
+
+    for lora_key_str, pair_e in early_params.items():
+        pair_l = late_params[lora_key_str]
+        if lora_key_str in base_flat:
+            target_str = lora_key_str
+        else:
+            norm = _normalize_path_for_matching(tuple(lora_key_str.split("/")))
+            if norm not in norm_to_base_str:
+                raise KeyError(
+                    f"LoRA key '{lora_key_str}' does not match any tensor in {base_ckpt_path}."
+                )
+            target_str = norm_to_base_str[norm]
+
+        group = classify_lora_kernel_group(target_str)
+        if group == "attention":
+            lam = lam_a
+            attn_count += 1
+        else:
+            lam = lam_f
+            ffn_count += 1
+
+        w_base = base_flat[target_str]
+        orig_shape = tuple(int(d) for d in w_base.shape)
+        orig_dtype = w_base.dtype
+        m, n = _flatten_kernel_dims(orig_shape)
+
+        ae = jnp.asarray(pair_e["A"], dtype=jnp.float32)
+        be = jnp.asarray(pair_e["B"], dtype=jnp.float32)
+        al = jnp.asarray(pair_l["A"], dtype=jnp.float32)
+        bl = jnp.asarray(pair_l["B"], dtype=jnp.float32)
+        assert ae.shape == (m, early_cfg.rank) and be.shape == (early_cfg.rank, n), (
+            f"Early shape mismatch on '{target_str}': base={orig_shape}, A={ae.shape}, B={be.shape}"
+        )
+        assert al.shape == (m, late_cfg.rank) and bl.shape == (late_cfg.rank, n), (
+            f"Late shape mismatch on '{target_str}': base={orig_shape}, A={al.shape}, B={bl.shape}"
+        )
+
+        d_early = jnp.matmul(ae, be) * jnp.asarray(scale_e, dtype=jnp.float32)
+        d_late = jnp.matmul(al, bl) * jnp.asarray(scale_l, dtype=jnp.float32)
+        if lam == 0.0:
+            d_blend = d_early
+        elif lam == 1.0:
+            d_blend = d_late
+        else:
+            d_blend = d_early + jnp.asarray(lam, dtype=jnp.float32) * (d_late - d_early)
+
+        w_merged = (w_base.astype(jnp.float32) + d_blend.reshape(orig_shape)).astype(orig_dtype)
+        assert tuple(int(d) for d in w_merged.shape) == orig_shape
+        assert w_merged.dtype == orig_dtype
+        assert bool(jnp.all(jnp.isfinite(w_merged))), (
+            f"Non-finite values after hybrid merging {target_str}"
+        )
+        merged_flat[target_str] = w_merged
+        merged_keys.append(target_str)
+
+    assert set(merged_flat.keys()) == set(base_flat.keys()), "Merged key set diverged from base."
+    for k, base_arr in base_flat.items():
+        m_arr = merged_flat[k]
+        assert m_arr.shape == base_arr.shape and m_arr.dtype == base_arr.dtype
+
+    out_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_ckpt_path.with_name(f".{out_ckpt_path.stem}.tmp{out_ckpt_path.suffix}")
+    try:
+        safetensors_flax.save_file(merged_flat, str(tmp_path))
+        os.replace(tmp_path, out_ckpt_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "base_ckpt": str(base_ckpt_path),
+        "out_ckpt": str(out_ckpt_path),
+        "total_tensors": len(merged_flat),
+        "merged_tensors": len(merged_keys),
+        "attention_tensors": attn_count,
+        "ffn_tensors": ffn_count,
+        "lambda_attn": lam_a,
+        "lambda_ffn": lam_f,
+        "early_rank": early_cfg.rank,
+        "late_rank": late_cfg.rank,
+        "max_abs_delta": float(
+            max(
+                (
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(merged_flat[k], dtype=np.float32)
+                                - np.asarray(base_flat[k], dtype=np.float32)
+                            )
+                        )
+                    )
+                    for k in merged_keys
+                ),
+                default=0.0,
+            )
+        ),
+    }

@@ -13,6 +13,7 @@ Implements the measurement repairs identified in `DEEP_RESEARCH_REPORT.md`:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -216,6 +217,22 @@ def seed_initial_state(
     return state, prng_idx
 
 
+RENDER_CACHE_SCHEMA_VERSION = 1
+
+
+def _sha256_json(obj: Any) -> str:
+    payload = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _sha256_array(arr: np.ndarray) -> str:
+    c = np.ascontiguousarray(arr)
+    h = hashlib.sha256()
+    h.update(f"{c.dtype}:{c.shape}:".encode())
+    h.update(c.tobytes())
+    return h.hexdigest()
+
+
 class FrontierMlxRunner:
     """Caches MLX models, encoded guitar tokens, and style embeddings with real PRNG seeding."""
 
@@ -224,6 +241,22 @@ class FrontierMlxRunner:
         self._systems: dict[tuple[str, float], Any] = {}
         self._encoded_cache: dict[str, np.ndarray] = {}
         self._style_cache: dict[tuple[str, str], Any] = {}
+
+    def _model_file_fingerprint(self, mlxfn_name: str) -> dict[str, int] | None:
+        try:
+            if self.magenta_home is not None:
+                models_root = Path(self.magenta_home) / "models"
+            else:
+                from magenta_rt import paths as mrt_paths
+
+                models_root = Path(mrt_paths.models_dir())
+            p = models_root / mlxfn_name / f"{mlxfn_name}.mlxfn"
+            if p.is_file():
+                st = p.stat()
+                return {"size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+        except Exception:
+            pass
+        return None
 
     def get_system(self, mlxfn_name: str, dad_alpha: float) -> Any:
         key = (mlxfn_name, round(float(dad_alpha), 4))
@@ -284,6 +317,33 @@ class FrontierMlxRunner:
                 self._style_cache[cache_key] = None
         return self._style_cache[cache_key]
 
+    def _resolve_style_manifest_hash(
+        self,
+        *,
+        mlxfn_name: str,
+        dad_alpha: float,
+        style: Any,
+        style_tokens_per_frame: list[list[int]] | None,
+        style_rvq_levels: int,
+    ) -> str:
+        if style_tokens_per_frame is not None:
+            return _sha256_json(style_tokens_per_frame)
+        if style is None:
+            return "none"
+        if isinstance(style, (list, tuple)):
+            return _sha256_json([int(x) for x in style[: max(0, style_rvq_levels)]])
+        if isinstance(style, np.ndarray):
+            return _sha256_array(style)
+        tok_attr = getattr(style, "tokens", None)
+        if tok_attr is not None:
+            arr = np.asarray(tok_attr)
+            return _sha256_array(arr[: max(0, style_rvq_levels)])
+        emb_attr = getattr(style, "embedding", None)
+        if emb_attr is not None:
+            return _sha256_array(np.asarray(emb_attr))
+        mrt = self.get_system(mlxfn_name, dad_alpha)
+        return _sha256_json(mrt._style_tokens(style, style_rvq_levels))
+
     def render_batch1(
         self,
         *,
@@ -293,19 +353,99 @@ class FrontierMlxRunner:
         style: Any = None,
         style_tokens_per_frame: list[list[int]] | None = None,
         role: str = "bass+drums+other",
+        role_per_frame: list[str | None] | None = None,
         cfg_scales: dict[str, float],
+        cfg_scales_per_frame: list[dict[str, float]] | None = None,
+        temperature: float = 1.0,
+        top_k: int = 30,
         seed: int,
         style_rvq_levels: int = 4,
         out_wav_path: Path,
         out_q0_path: Path,
+        out_all_tokens_path: Path | None = None,
         overwrite: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, bool, float]:
-        """Batch-1 MLX render with real `state_62` PRNG seeding and optional per-frame style."""
-        if not overwrite and out_wav_path.exists() and out_q0_path.exists():
-            wav, sr = read_audio_stereo_48k(out_wav_path)
-            assert sr == TARGET_SAMPLE_RATE
-            q0 = np.load(out_q0_path).astype(np.int32)
-            return wav, q0, True, 0.0
+        """Batch-1 MLX render with real `state_62` PRNG seeding, schedules, and cache manifest."""
+        num_frames = int(guitar_tokens.shape[0])
+        if style_tokens_per_frame is not None:
+            assert len(style_tokens_per_frame) == num_frames
+        if role_per_frame is not None:
+            assert len(role_per_frame) == num_frames
+        if cfg_scales_per_frame is not None:
+            assert len(cfg_scales_per_frame) == num_frames
+
+        expected_meta = {
+            "schema_version": RENDER_CACHE_SCHEMA_VERSION,
+            "mode": "batch1",
+            "mlxfn_name": str(mlxfn_name),
+            "model_file": self._model_file_fingerprint(mlxfn_name),
+            "num_frames": num_frames,
+            "dad_alpha": round(float(dad_alpha), 6),
+            "temperature": round(float(temperature), 6),
+            "top_k": int(top_k),
+            "seed": int(seed),
+            "style_rvq_levels": int(style_rvq_levels),
+            "role": str(role) if role_per_frame is None else None,
+            "role_schedule_sha256": (
+                _sha256_json(role_per_frame) if role_per_frame is not None else None
+            ),
+            "cfg_scales": (
+                {k: round(float(v), 6) for k, v in sorted(cfg_scales.items())}
+                if cfg_scales_per_frame is None
+                else None
+            ),
+            "cfg_schedule_sha256": (
+                _sha256_json(cfg_scales_per_frame) if cfg_scales_per_frame is not None else None
+            ),
+            "guitar_tokens_sha256": _sha256_array(np.asarray(guitar_tokens[:, :8], dtype=np.int32)),
+            "style_sha256": self._resolve_style_manifest_hash(
+                mlxfn_name=mlxfn_name,
+                dad_alpha=dad_alpha,
+                style=style,
+                style_tokens_per_frame=style_tokens_per_frame,
+                style_rvq_levels=style_rvq_levels,
+            ),
+        }
+        meta_path = out_q0_path.with_suffix(out_q0_path.suffix + ".meta.json")
+        need_all_toks = out_all_tokens_path is not None
+
+        if (
+            not overwrite
+            and out_wav_path.exists()
+            and out_q0_path.exists()
+            and meta_path.exists()
+            and (not need_all_toks or out_all_tokens_path.exists())
+        ):
+            try:
+                saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if saved_meta == expected_meta:
+                    wav, sr = read_audio_stereo_48k(out_wav_path)
+                    q0 = np.load(out_q0_path).astype(np.int32)
+                    all_ok = True
+                    if need_all_toks and out_all_tokens_path is not None:
+                        all_t = np.load(out_all_tokens_path)
+                        all_ok = all_t.shape[0] == num_frames and all_t.ndim == 2
+                    if (
+                        sr == TARGET_SAMPLE_RATE
+                        and q0.shape == (num_frames,)
+                        and wav.shape == (num_frames * FRAME_HOP_SAMPLES, TARGET_CHANNELS)
+                        and all_ok
+                    ):
+                        return wav, q0, True, 0.0
+                    logger.warning(
+                        "Invalidating render cache %s: shape/length mismatch (q0=%s wav=%s).",
+                        out_q0_path,
+                        q0.shape,
+                        wav.shape,
+                    )
+                else:
+                    logger.warning(
+                        "Invalidating render cache %s: manifest mismatch for %s.",
+                        out_q0_path,
+                        mlxfn_name,
+                    )
+            except Exception as exc:
+                logger.warning("Invalidating corrupt render cache %s (%s).", out_q0_path, exc)
 
         import mlx.core as mx
         from magenta_rt.config import INPUT_SPECTROSTREAM, MUSICCOCA, ROLE, ROLE_NAMES
@@ -319,42 +459,64 @@ class FrontierMlxRunner:
             if style_tokens_per_frame is not None
             else mrt._style_tokens(style, style_rvq_levels)
         )
-        if style_tokens_per_frame is not None:
-            assert len(style_tokens_per_frame) == guitar_tokens.shape[0]
-        role_tok = [ROLE_NAMES.index(role)]
+
+        def _encode_role_tok(r_name: str | None) -> list[int] | None:
+            if r_name is None or r_name.strip().lower() == "auto":
+                return None
+            return [ROLE_NAMES.index(r_name)]
+
+        fixed_role_tok = _encode_role_tok(role) if role_per_frame is None else None
 
         audio_frames: list[np.ndarray] = []
         q0_tokens: list[int] = []
+        all_tokens: list[np.ndarray] = []
         t0 = time.perf_counter()
-        for t_idx in range(guitar_tokens.shape[0]):
-            conditioning = {
+        for t_idx in range(num_frames):
+            conditioning: dict[str, Any] = {
                 MUSICCOCA.key: (
                     style_tokens_per_frame[t_idx]
                     if style_tokens_per_frame is not None
                     else fixed_style_toks
                 ),
-                ROLE.key: role_tok,
                 INPUT_SPECTROSTREAM.key: [int(v) for v in guitar_tokens[t_idx, :8]],
             }
-            args = mrt._build_mlxfn_args(conditioning, cfg_scales, 1.0, 30)
+            cur_role_tok = (
+                _encode_role_tok(role_per_frame[t_idx])
+                if role_per_frame is not None
+                else fixed_role_tok
+            )
+            if cur_role_tok is not None:
+                conditioning[ROLE.key] = cur_role_tok
+            cur_cfg = (
+                cfg_scales_per_frame[t_idx] if cfg_scales_per_frame is not None else cfg_scales
+            )
+            args = mrt._build_mlxfn_args(conditioning, cur_cfg, float(temperature), int(top_k))
             outputs = mrt._fn(args + state)
             mx.eval(outputs)
             audio_frames.append(np.array(outputs[0]))
-            tok_flat = np.array(outputs[1]).reshape(-1)
+            tok_flat = np.array(outputs[1], dtype=np.int32).reshape(-1)
             q0_tokens.append(int(tok_flat[0]))
+            if need_all_toks:
+                all_tokens.append(tok_flat)
             state = list(outputs[mrt._num_extra_outputs :])
         elapsed = time.perf_counter() - t0
 
         samples = np.concatenate(audio_frames, axis=-1)[0].T
         wav = np.ascontiguousarray(samples.astype(np.float32) / 32768.0, dtype=np.float32)
         q0 = np.asarray(q0_tokens, dtype=np.int32)
-        assert wav.ndim == 2 and wav.shape[1] == TARGET_CHANNELS
+        assert wav.ndim == 2 and wav.shape == (num_frames * FRAME_HOP_SAMPLES, TARGET_CHANNELS)
         assert int(q0.min()) >= 0 and int(q0.max()) < 1024
 
         out_wav_path.parent.mkdir(parents=True, exist_ok=True)
         out_q0_path.parent.mkdir(parents=True, exist_ok=True)
         write_pcm_48k(out_wav_path, wav, subtype="PCM_16")
         np.save(out_q0_path, q0)
+        if need_all_toks and out_all_tokens_path is not None:
+            all_arr = np.stack(all_tokens, axis=0).astype(np.int32)
+            assert int(all_arr.min()) >= 0 and int(all_arr.max()) < 1024
+            out_all_tokens_path.parent.mkdir(parents=True, exist_ok=True)
+            np.save(out_all_tokens_path, all_arr)
+        atomic_write_json(meta_path, expected_meta)
         return wav, q0, False, elapsed
 
     def render_batch2_guitar_cfg(
@@ -381,13 +543,54 @@ class FrontierMlxRunner:
         `(1 + s) * log p(cond) - s * log p(neg)`. Pass `coarse_style = fine_style = -s`
         (clipped to `[-1.5, 1.5]`) to extrapolate away from the no-guitar prediction.
         """
+        num_frames = int(guitar_tokens.shape[0])
+        expected_b2_meta = {
+            "schema_version": RENDER_CACHE_SCHEMA_VERSION,
+            "mode": "batch2_guitar_cfg",
+            "mlxfn_name": str(mlxfn_name),
+            "model_file": self._model_file_fingerprint(mlxfn_name),
+            "num_frames": num_frames,
+            "dad_alpha": round(float(dad_alpha), 6),
+            "role": str(role),
+            "cfg_scales": {k: round(float(v), 6) for k, v in sorted(cfg_scales.items())},
+            "coarse_style": round(float(coarse_style), 6),
+            "fine_style": round(float(fine_style), 6),
+            "cutoff": round(float(cutoff), 6),
+            "seed": int(seed),
+            "style_rvq_levels": int(style_rvq_levels),
+            "guitar_tokens_sha256": _sha256_array(np.asarray(guitar_tokens[:, :8], dtype=np.int32)),
+            "style_sha256": self._resolve_style_manifest_hash(
+                mlxfn_name=mlxfn_name,
+                dad_alpha=dad_alpha,
+                style=style,
+                style_tokens_per_frame=None,
+                style_rvq_levels=style_rvq_levels,
+            ),
+        }
         meta_path = out_q0_path.with_suffix(".timing.json")
-        if not overwrite and out_wav_path.exists() and out_q0_path.exists() and meta_path.exists():
-            wav, sr = read_audio_stereo_48k(out_wav_path)
-            assert sr == TARGET_SAMPLE_RATE
-            q0 = np.load(out_q0_path).astype(np.int32)
-            timing = json.loads(meta_path.read_text(encoding="utf-8"))
-            return wav, q0, True, timing
+        manifest_path = out_q0_path.with_suffix(out_q0_path.suffix + ".meta.json")
+        if (
+            not overwrite
+            and out_wav_path.exists()
+            and out_q0_path.exists()
+            and meta_path.exists()
+            and manifest_path.exists()
+        ):
+            try:
+                if json.loads(manifest_path.read_text(encoding="utf-8")) == expected_b2_meta:
+                    wav, sr = read_audio_stereo_48k(out_wav_path)
+                    q0 = np.load(out_q0_path).astype(np.int32)
+                    if (
+                        sr == TARGET_SAMPLE_RATE
+                        and q0.shape == (num_frames,)
+                        and wav.shape == (num_frames * FRAME_HOP_SAMPLES, TARGET_CHANNELS)
+                    ):
+                        timing = json.loads(meta_path.read_text(encoding="utf-8"))
+                        return wav, q0, True, timing
+            except Exception as exc:
+                logger.warning(
+                    "Invalidating corrupt batch2 render cache %s (%s).", out_q0_path, exc
+                )
 
         import mlx.core as mx
         from magenta_rt.config import ROLE_NAMES
@@ -479,4 +682,5 @@ class FrontierMlxRunner:
         write_pcm_48k(out_wav_path, wav, subtype="PCM_16")
         np.save(out_q0_path, q0)
         atomic_write_json(meta_path, timing)
+        atomic_write_json(manifest_path, expected_b2_meta)
         return wav, q0, False, timing

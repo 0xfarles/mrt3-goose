@@ -87,6 +87,7 @@ class SwitchTestResult:
     post_b_minus_a: float
     switch_gain: float
     reaction_sec: float | None
+    reaction_ctrl_sec: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -113,7 +114,7 @@ class PerClipFollowingLock:
 
 @dataclass(frozen=True)
 class PairedBootstrapStats:
-    """Paired clip-level delta with track-clustered bootstrap 95% confidence interval."""
+    """Paired clip-level delta with track-clustered bootstrap 95% CI and track-level stats."""
 
     num_clips: int
     num_tracks: int
@@ -125,6 +126,12 @@ class PairedBootstrapStats:
     wins_a_gt_b: int
     boot_ci_low: float
     boot_ci_high: float
+    track_se_diff: float = 0.0
+    track_t_stat: float = 0.0
+    leave_one_track_out_min: float = 0.0
+    leave_one_track_out_max: float = 0.0
+    exact_sign_flip_p: float | None = None
+    per_track_diffs: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -146,6 +153,7 @@ class ExtendedSwitchResult:
     div_1s: float | None = None
     div_2s: float | None = None
     pre_token_match_rate: float | None = None
+    reaction_ctrl_sec: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -459,9 +467,37 @@ def paired_track_bootstrap(
         by_track.setdefault(tid, []).append(float(d))
     track_keys = sorted(by_track.keys())
     track_arrays = [np.asarray(by_track[t], dtype=np.float64) for t in track_keys]
+    per_track_means = np.asarray([float(np.mean(a)) for a in track_arrays], dtype=np.float64)
+    per_track_map = {
+        tk: round(float(m), 5) for tk, m in zip(track_keys, per_track_means, strict=True)
+    }
+
+    n_tracks = len(track_arrays)
+    if n_tracks >= 2:
+        track_se = float(np.std(per_track_means, ddof=1) / np.sqrt(n_tracks))
+        track_t = float(np.mean(per_track_means) / track_se) if track_se > 1e-12 else 0.0
+        loo_means = [
+            float(np.mean(np.concatenate([track_arrays[j] for j in range(n_tracks) if j != i])))
+            for i in range(n_tracks)
+        ]
+        loo_min = float(min(loo_means))
+        loo_max = float(max(loo_means))
+    else:
+        track_se = 0.0
+        track_t = 0.0
+        loo_min = mean_diff
+        loo_max = mean_diff
+
+    sign_flip_p: float | None = None
+    if 1 <= n_tracks <= 16:
+        obs_abs = abs(float(np.mean(per_track_means)))
+        n_perm = 1 << n_tracks
+        bits = (np.arange(n_perm, dtype=np.uint32)[:, None] >> np.arange(n_tracks)) & 1
+        signs = np.where(bits == 1, 1.0, -1.0)
+        perm_means = np.abs((signs @ per_track_means) / float(n_tracks))
+        sign_flip_p = round(float(np.mean(perm_means >= obs_abs - 1e-12)), 5)
 
     rng = np.random.default_rng(int(seed))
-    n_tracks = len(track_arrays)
     boot_means = np.empty((n_boot,), dtype=np.float64)
     for b_i in range(n_boot):
         draw = rng.integers(0, n_tracks, size=n_tracks)
@@ -480,6 +516,12 @@ def paired_track_bootstrap(
         wins_a_gt_b=wins,
         boot_ci_low=round(float(ci_lo), 5),
         boot_ci_high=round(float(ci_hi), 5),
+        track_se_diff=round(track_se, 5),
+        track_t_stat=round(track_t, 3),
+        leave_one_track_out_min=round(loo_min, 5),
+        leave_one_track_out_max=round(loo_max, 5),
+        exact_sign_flip_p=sign_flip_p,
+        per_track_diffs=per_track_map,
     )
 
 
@@ -497,6 +539,7 @@ def score_switch_response_full(
     sustain_frames: int = 25,
     q0_spliced: np.ndarray | None = None,
     q0_unspliced_a: np.ndarray | None = None,
+    accomp_unspliced_a_48k: np.ndarray | None = None,
 ) -> ExtendedSwitchResult:
     """Measure chroma switch, post-splice onset preference (B - A), and coarse-token divergence."""
     base = score_switch_response(
@@ -509,6 +552,7 @@ def score_switch_response_full(
         sample_rate=sample_rate,
         window_frames=window_frames,
         sustain_frames=sustain_frames,
+        accomp_unspliced_a_48k=accomp_unspliced_a_48k,
     )
 
     _, ga_ons, _, _ = _extract_25hz_features(guitar_a_48k, sample_rate=sample_rate)
@@ -555,6 +599,7 @@ def score_switch_response_full(
         div_1s=div_1s,
         div_2s=div_2s,
         pre_token_match_rate=pre_match,
+        reaction_ctrl_sec=base.reaction_ctrl_sec,
     )
 
 
@@ -568,8 +613,16 @@ def compute_switch_t80_sec(
     win_sec: float = 2.0,
     hop_sec: float = 0.2,
     sustain_windows: int = 3,
-) -> dict[str, float | None]:
-    """Compute seconds after `switch_sec` to reach 80% of matched-seed steady RMS lift."""
+    min_ref_sep_db: float = 1.0,
+) -> dict[str, float | bool | str | None]:
+    """Compute seconds after `switch_sec` to reach 80% of matched-seed steady RMS lift.
+
+    Preserves legacy `t80_sec` (window-midpoint against global `[switch_sec, end)` threshold)
+    while adding control-referenced `t80_ctrl_onset_sec` (stamped at window onset `hit_pos - s_sw`)
+    computed on aligned window differences `(switched_db(t) - steady_start_db(t))` relative to
+    `median_t(steady_target_db(t) - steady_start_db(t))` so natural guitar swells shared with the
+    stay-at-A control never false-trigger a reaction.
+    """
 
     def _rms_db(x: np.ndarray) -> float:
         x64 = x.astype(np.float64)
@@ -579,7 +632,9 @@ def compute_switch_t80_sec(
     n_min = min(
         switched_wav_48k.shape[0], steady_start_wav_48k.shape[0], steady_target_wav_48k.shape[0]
     )
-    assert n_min > s_sw + int(round(win_sec * sample_rate)), "Audio too short after switch_sec."
+    win_n = int(round(win_sec * sample_rate))
+    hop_n = max(1, int(round(hop_sec * sample_rate)))
+    assert n_min > s_sw + win_n, "Audio too short after switch_sec."
 
     start_db = _rms_db(steady_start_wav_48k[s_sw:n_min])
     target_db = _rms_db(steady_target_wav_48k[s_sw:n_min])
@@ -593,8 +648,6 @@ def compute_switch_t80_sec(
     t80_sec: float | None = None
     if abs(steady_delta) >= 0.5:
         thresh = start_db + 0.80 * steady_delta
-        win_n = int(round(win_sec * sample_rate))
-        hop_n = max(1, int(round(hop_sec * sample_rate)))
         run = 0
         pos = s_sw
         while pos + win_n <= n_min:
@@ -610,6 +663,38 @@ def compute_switch_t80_sec(
                 run = 0
             pos += hop_n
 
+    # Control-referenced aligned-window differential timing (window-onset timestamp convention)
+    win_starts: list[int] = []
+    sw_diffs: list[float] = []
+    ref_diffs: list[float] = []
+    pos = s_sw
+    while pos + win_n <= n_min:
+        d_sw = _rms_db(switched_wav_48k[pos : pos + win_n])
+        d_st = _rms_db(steady_start_wav_48k[pos : pos + win_n])
+        d_tg = _rms_db(steady_target_wav_48k[pos : pos + win_n])
+        win_starts.append(pos)
+        sw_diffs.append(d_sw - d_st)
+        ref_diffs.append(d_tg - d_st)
+        pos += hop_n
+
+    ref_sep_db = float(np.median(ref_diffs)) if ref_diffs else 0.0
+    indeterminate = bool(abs(ref_sep_db) < float(min_ref_sep_db))
+    t80_ctrl_onset_sec: float | None = None
+    if not indeterminate:
+        sign = 1.0 if ref_sep_db > 0.0 else -1.0
+        req_mag = 0.80 * abs(ref_sep_db)
+        run = 0
+        for idx_w, d_val in enumerate(sw_diffs):
+            if sign * d_val >= req_mag:
+                run += 1
+                if run >= sustain_windows:
+                    first_idx = idx_w - sustain_windows + 1
+                    hit_pos = win_starts[first_idx]
+                    t80_ctrl_onset_sec = round((hit_pos - s_sw) / float(sample_rate), 2)
+                    break
+            else:
+                run = 0
+
     return {
         "start_steady_db": round(start_db, 2),
         "target_steady_db": round(target_db, 2),
@@ -618,6 +703,11 @@ def compute_switch_t80_sec(
         "target_last10s_db": round(target_last10_db, 2),
         "last10s_gap_to_target_db": round(realized_last10_db - target_last10_db, 2),
         "t80_sec": t80_sec,
+        "ref_window_median_delta_db": round(ref_sep_db, 2),
+        "indeterminate": indeterminate,
+        "t80_ctrl_onset_sec": t80_ctrl_onset_sec,
+        "window_sec": round(win_sec, 2),
+        "timestamp_convention": "window_onset_for_t80_ctrl_onset_sec__window_center_for_t80_sec",
     }
 
 
@@ -632,6 +722,9 @@ def score_switch_response(
     sample_rate: int = TARGET_SAMPLE_RATE,
     window_frames: int = 50,
     sustain_frames: int = 25,
+    accomp_unspliced_a_48k: np.ndarray | None = None,
+    min_pre_a_pref: float = 0.02,
+    min_switch_gain: float = 0.02,
 ) -> SwitchTestResult:
     """Measure how quickly and decisively accompaniment switches from guitar A to guitar B."""
     ga_chr, _, _, ga_act = _extract_25hz_features(guitar_a_48k, sample_rate=sample_rate)
@@ -642,23 +735,32 @@ def score_switch_response(
         pad = np.zeros((int(accomp_delay_frames), 12), dtype=np.float64)
         ac_chr = np.concatenate([pad, ac_chr], axis=0)[: ac_chr.shape[0]]
 
-    prof_a = np.mean(ga_chr[ga_act], axis=0) if np.any(ga_act) else np.mean(ga_chr, axis=0)
-    prof_b = np.mean(gb_chr[gb_act], axis=0) if np.any(gb_act) else np.mean(gb_chr, axis=0)
+    sw_frame = int(round(switch_sec * 25.0))
+    a_slice = ga_chr[: max(1, min(sw_frame, ga_chr.shape[0]))]
+    a_act = ga_act[: a_slice.shape[0]]
+    b_lo = min(sw_frame, max(0, gb_chr.shape[0] - 25))
+    b_slice = gb_chr[b_lo:]
+    b_act = gb_act[b_lo:]
+
+    prof_a = np.mean(a_slice[a_act], axis=0) if np.any(a_act) else np.mean(ga_chr, axis=0)
+    prof_b = np.mean(b_slice[b_act], axis=0) if np.any(b_act) else np.mean(gb_chr, axis=0)
     prof_a = prof_a / max(float(np.linalg.norm(prof_a)), 1e-12)
     prof_b = prof_b / max(float(np.linalg.norm(prof_b)), 1e-12)
+
+    def _smooth_causal(arr: np.ndarray, width: int) -> np.ndarray:
+        w_eff = max(1, min(width, arr.size))
+        csum = np.cumsum(np.insert(arr, 0, 0.0))
+        out = np.empty_like(arr)
+        for idx in range(arr.size):
+            lo = max(0, idx - w_eff + 1)
+            out[idx] = (csum[idx + 1] - csum[lo]) / float(idx - lo + 1)
+        return out
 
     sim_a = ac_chr @ prof_a
     sim_b = ac_chr @ prof_b
     diff_b_minus_a = sim_b - sim_a
+    smoothed = _smooth_causal(diff_b_minus_a, window_frames)
 
-    w = max(1, min(window_frames, diff_b_minus_a.size))
-    csum = np.cumsum(np.insert(diff_b_minus_a, 0, 0.0))
-    smoothed = np.empty_like(diff_b_minus_a)
-    for t_i in range(diff_b_minus_a.size):
-        lo = max(0, t_i - w + 1)
-        smoothed[t_i] = (csum[t_i + 1] - csum[lo]) / float(t_i - lo + 1)
-
-    sw_frame = int(round(switch_sec * 25.0))
     pre_lo = min(50, max(0, sw_frame - 25))
     pre_hi = min(sw_frame, diff_b_minus_a.size)
     post_lo = min(sw_frame + 50, diff_b_minus_a.size)
@@ -667,6 +769,7 @@ def score_switch_response(
     post_b_minus_a = (
         float(np.mean(diff_b_minus_a[post_lo:])) if post_lo < diff_b_minus_a.size else 0.0
     )
+    sw_gain = pre_a_minus_b + post_b_minus_a
 
     reaction_sec: float | None = None
     run = 0
@@ -680,11 +783,48 @@ def score_switch_response(
         else:
             run = 0
 
+    reaction_ctrl_sec: float | None = None
+    if pre_a_minus_b >= float(min_pre_a_pref) and sw_gain >= float(min_switch_gain):
+        if accomp_unspliced_a_48k is not None:
+            ctrl_chr, _, _, _ = _extract_25hz_features(
+                accomp_unspliced_a_48k, sample_rate=sample_rate
+            )
+            if accomp_delay_frames > 0:
+                pad_c = np.zeros((int(accomp_delay_frames), 12), dtype=np.float64)
+                ctrl_chr = np.concatenate([pad_c, ctrl_chr], axis=0)[: ctrl_chr.shape[0]]
+            ctrl_diff = (ctrl_chr @ prof_b) - (ctrl_chr @ prof_a)
+            n_c = min(diff_b_minus_a.size, ctrl_diff.size)
+            rel_series = _smooth_causal(diff_b_minus_a[:n_c] - ctrl_diff[:n_c], window_frames)
+            post_ctrl_gain = (
+                float(np.mean(diff_b_minus_a[post_lo:n_c] - ctrl_diff[post_lo:n_c]))
+                if post_lo < n_c
+                else sw_gain
+            )
+            thresh_ctrl = max(float(min_switch_gain), 0.50 * post_ctrl_gain)
+            need_positive_b = smoothed[:n_c] > 0.0
+        else:
+            rel_series = smoothed + pre_a_minus_b
+            thresh_ctrl = max(float(min_switch_gain), 0.50 * sw_gain)
+            need_positive_b = smoothed > 0.0
+
+        if post_b_minus_a > 0.0 and thresh_ctrl > 0.0:
+            run_c = 0
+            for t_i in range(sw_frame, rel_series.size):
+                if rel_series[t_i] >= thresh_ctrl and bool(need_positive_b[t_i]):
+                    run_c += 1
+                    if run_c >= sustain_frames:
+                        first_hit = t_i - sustain_frames + 1
+                        reaction_ctrl_sec = round((first_hit - sw_frame) / 25.0, 2)
+                        break
+                else:
+                    run_c = 0
+
     return SwitchTestResult(
         pair_id=pair_id,
         switch_sec=round(switch_sec, 2),
         pre_a_minus_b=round(pre_a_minus_b, 4),
         post_b_minus_a=round(post_b_minus_a, 4),
-        switch_gain=round(pre_a_minus_b + post_b_minus_a, 4),
+        switch_gain=round(sw_gain, 4),
         reaction_sec=reaction_sec,
+        reaction_ctrl_sec=reaction_ctrl_sec,
     )

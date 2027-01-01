@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -34,6 +35,7 @@ from mrt3_goose.train.dataset import (
     build_deterministic_eval_batches,
     load_shards,
     split_shards_by_track,
+    summarize_eval_batches,
 )
 from mrt3_goose.train.forward import (
     build_a2a_encoder_decoder,
@@ -213,10 +215,21 @@ def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
         fh.write(json.dumps(record) + "\n")
 
 
+_STEP_ADAPTER_RE = re.compile(r"^lora_step_(\d+)\.safetensors$")
+
+
 def _resolve_resume_source(
     resume_from: Path,
-) -> tuple[Path, Path | None, Path | None]:
-    """Resolve `(adapter_path, train_state_json, opt_state_npz)` from a dir or `.safetensors`."""
+) -> tuple[Path, Path, Path]:
+    """Resolve verified `(adapter_path, train_state_json, opt_state_npz)` for exact resume.
+
+    Strict invariants:
+      - Exact resume requires matching `train_state.json` and `opt_state_latest.npz`.
+      - Passing a specific `lora_step_NNNNNN.safetensors` (or `lora_best.safetensors`) whose
+        step does not match `train_state.json["step"]` fails loudly instead of silently
+        pairing early weights with late AdamW moments / step counter. Use `--init-from-lora`
+        to warm-start a new step-0 run from an earlier checkpoint's weights.
+    """
     path = Path(resume_from)
     if not path.exists():
         raise FileNotFoundError(f"--resume-from path does not exist: {path}")
@@ -225,32 +238,68 @@ def _resolve_resume_source(
         ckpt_dir = path / "checkpoints" if (path / "checkpoints").is_dir() else path
         state_json = ckpt_dir / "train_state.json"
         opt_npz = ckpt_dir / "opt_state_latest.npz"
+        if not state_json.exists() or not opt_npz.exists():
+            raise ValueError(
+                f"Cannot --resume-from directory {ckpt_dir}: missing train_state.json or "
+                f"opt_state_latest.npz. Use --init-from-lora <file.safetensors> for warm start."
+            )
+        meta = json.loads(state_json.read_text(encoding="utf-8"))
+        saved_step = int(meta.get("step", -1))
+        adapter_name = meta.get("latest_adapter")
         latest_adapter = ckpt_dir / "lora_latest.safetensors"
-        if state_json.exists():
-            meta = json.loads(state_json.read_text(encoding="utf-8"))
-            adapter_name = meta.get("latest_adapter")
-            if adapter_name and (ckpt_dir / adapter_name).exists():
-                latest_adapter = ckpt_dir / adapter_name
+        if adapter_name and (ckpt_dir / adapter_name).exists():
+            latest_adapter = ckpt_dir / adapter_name
+        elif saved_step > 0 and (ckpt_dir / f"lora_step_{saved_step:06d}.safetensors").exists():
+            latest_adapter = ckpt_dir / f"lora_step_{saved_step:06d}.safetensors"
         if not latest_adapter.exists():
-            candidates = sorted(ckpt_dir.glob("lora_step_*.safetensors"))
-            if not candidates:
-                raise FileNotFoundError(f"No LoRA checkpoint found in {ckpt_dir}")
-            latest_adapter = candidates[-1]
-        return (
-            latest_adapter,
-            state_json if state_json.exists() else None,
-            opt_npz if opt_npz.exists() else None,
-        )
+            raise FileNotFoundError(
+                f"No matching LoRA checkpoint found in {ckpt_dir} for step {saved_step}"
+            )
+        m = _STEP_ADAPTER_RE.match(latest_adapter.name)
+        if m and int(m.group(1)) != saved_step:
+            raise ValueError(
+                f"Resume directory {ckpt_dir} inconsistent: adapter {latest_adapter.name} "
+                f"!= train_state.json step {saved_step}."
+            )
+        return latest_adapter, state_json, opt_npz
 
-    # Direct .safetensors path
+    # Direct .safetensors path: verify exact step identity against train_state.json
     ckpt_dir = path.parent
     state_json = ckpt_dir / "train_state.json"
     opt_npz = ckpt_dir / "opt_state_latest.npz"
-    return (
-        path,
-        state_json if state_json.exists() else None,
-        opt_npz if opt_npz.exists() else None,
-    )
+    if not state_json.exists() or not opt_npz.exists():
+        raise ValueError(
+            f"--resume-from {path} requires matching train_state.json and opt_state_latest.npz "
+            f"in {ckpt_dir}. Pass --init-from-lora {path} to start a fresh run from these weights."
+        )
+    meta = json.loads(state_json.read_text(encoding="utf-8"))
+    saved_step = int(meta.get("step", -1))
+    latest_name = meta.get("latest_adapter")
+    best_step = meta.get("best_step")
+
+    m = _STEP_ADAPTER_RE.match(path.name)
+    if m:
+        req_step = int(m.group(1))
+        if req_step != saved_step:
+            raise ValueError(
+                f"--resume-from {path.name} (step {req_step}) mismatches train_state.json "
+                f"(step {saved_step}) and opt_state_latest.npz. Use --init-from-lora {path} "
+                f"for weight-only initialization from step {req_step}, or --resume-from "
+                f"{ckpt_dir} to resume at step {saved_step}."
+            )
+    elif path.name == "lora_best.safetensors":
+        if best_step is None or int(best_step) != saved_step:
+            raise ValueError(
+                f"--resume-from {path.name} (best_step={best_step}) does not match latest "
+                f"optimizer state at step {saved_step}. Use --init-from-lora {path} instead."
+            )
+    elif path.name != "lora_latest.safetensors" and latest_name and path.name != latest_name:
+        raise ValueError(
+            f"--resume-from {path.name} does not match latest_adapter={latest_name} "
+            f"(step {saved_step}). Use --init-from-lora {path} instead."
+        )
+
+    return path, state_json, opt_npz
 
 
 def run_lora_training(
@@ -261,6 +310,7 @@ def run_lora_training(
     out_dir: Path | None = None,
     micro: bool = False,
     resume_from: Path | None = None,
+    init_from_lora: Path | None = None,
     dry_run: bool = False,
     preloaded_base_params: Mapping[str, Any] | None = None,
 ) -> TrainResult:
@@ -280,6 +330,9 @@ def run_lora_training(
     resolved_out_dir = Path(out_dir) if out_dir is not None else Path(cfg.loop.out_dir)
     ckpt_dir = resolved_out_dir / "checkpoints"
     metrics_path = resolved_out_dir / "metrics.jsonl"
+
+    if resume_from is not None and init_from_lora is not None:
+        raise ValueError("Pass at most one of resume_from and init_from_lora, not both.")
 
     if not micro and preloaded_base_params is None:
         if checkpoint_path is None:
@@ -310,6 +363,9 @@ def run_lora_training(
         batch_size=cfg.loop.micro_batch_size,
         num_batches=cfg.data.eval_num_batches,
     )
+    eval_coverage = summarize_eval_batches(
+        eval_batches, val_shards, expected_roles=cfg.data.roles
+    )
 
     eff_batch = cfg.loop.micro_batch_size * cfg.loop.grad_accum_steps
     frames_per_step = eff_batch * cfg.data.window_frames
@@ -335,6 +391,17 @@ def run_lora_training(
         val_unique_min,
         len({s.track_id for s in val_shards}),
     )
+    if eval_batches:
+        logger.info(
+            "Validation panel: %d examples | tracks=%d/%d | shards=%d/%d | roles=%s | missing=%s",
+            eval_coverage["num_examples"],
+            eval_coverage["tracks_covered"],
+            eval_coverage["total_val_tracks"],
+            eval_coverage["shards_covered"],
+            eval_coverage["total_val_shards"],
+            eval_coverage["role_counts"],
+            eval_coverage["missing_roles"],
+        )
     logger.info(
         "Energy sampling distribution: %s",
         {
@@ -411,8 +478,11 @@ def run_lora_training(
 
     start_step = 0
     best_val_loss: float | None = None
+    best_step: int | None = None
     prior_elapsed_sec = 0.0
     prior_frames_seen = 0
+    restored_np_rng_state: Mapping[str, Any] | None = None
+    base_ckpt_name = Path(checkpoint_path).name if checkpoint_path is not None else None
 
     if resume_from is not None:
         adapter_path, state_json, opt_npz = _resolve_resume_source(Path(resume_from))
@@ -428,25 +498,63 @@ def run_lora_training(
                 f"config (rank={lora_cfg.rank}, alpha={lora_cfg.alpha}, "
                 f"scope={lora_cfg.target_scope})."
             )
+        saved_state = json.loads(state_json.read_text(encoding="utf-8"))
+        saved_base_ckpt = saved_state.get("base_checkpoint_name")
+        if (
+            saved_base_ckpt is not None
+            and base_ckpt_name is not None
+            and saved_base_ckpt != base_ckpt_name
+        ):
+            raise ValueError(
+                f"Resume base checkpoint mismatch: saved '{saved_base_ckpt}' vs "
+                f"current '{base_ckpt_name}'."
+            )
         # Cast resumed adapter to configured training dtype (e.g. fp32 master weights)
         lora_params = jax.tree.map(lambda x: x.astype(lora_cfg.jnp_dtype), lora_params)
         opt_state = tx.init(lora_params)
-        if state_json is not None:
-            saved_state = json.loads(state_json.read_text(encoding="utf-8"))
-            start_step = int(saved_state.get("step", 0))
-            if saved_state.get("best_val_loss") is not None:
-                best_val_loss = float(saved_state["best_val_loss"])
-            prior_elapsed_sec = float(saved_state.get("elapsed_sec", 0.0))
-            prior_frames_seen = int(saved_state.get("total_frames_seen", 0))
-        if opt_npz is not None:
-            restored_opt = _load_opt_state_if_compatible(opt_npz, opt_state)
-            if restored_opt is not None:
-                opt_state = restored_opt
+        start_step = int(saved_state.get("step", 0))
+        if saved_state.get("best_val_loss") is not None:
+            best_val_loss = float(saved_state["best_val_loss"])
+        if saved_state.get("best_step") is not None:
+            best_step = int(saved_state["best_step"])
+        prior_elapsed_sec = float(saved_state.get("elapsed_sec", 0.0))
+        prior_frames_seen = int(saved_state.get("total_frames_seen", 0))
+        if isinstance(saved_state.get("np_rng_state"), dict):
+            restored_np_rng_state = saved_state["np_rng_state"]
+        restored_opt = _load_opt_state_if_compatible(opt_npz, opt_state)
+        if restored_opt is None:
+            raise ValueError(
+                f"Failed to restore compatible optimizer state from {opt_npz} during exact "
+                f"--resume-from. Use --init-from-lora {adapter_path} for weight-only init."
+            )
+        opt_state = restored_opt
         logger.info(
             "Resumed LoRA training from %s at step %d (best_val_loss=%s).",
             adapter_path,
             start_step,
             best_val_loss,
+        )
+    elif init_from_lora is not None:
+        init_path = Path(init_from_lora)
+        if not init_path.is_file():
+            raise FileNotFoundError(f"--init-from-lora file does not exist: {init_path}")
+        lora_params, loaded_lora_cfg = load_lora_safetensors(init_path)
+        if (
+            loaded_lora_cfg.rank != lora_cfg.rank
+            or loaded_lora_cfg.alpha != lora_cfg.alpha
+            or loaded_lora_cfg.target_scope != lora_cfg.target_scope
+        ):
+            raise ValueError(
+                f"Init adapter LoRA mismatch: loaded (rank={loaded_lora_cfg.rank}, "
+                f"alpha={loaded_lora_cfg.alpha}, scope={loaded_lora_cfg.target_scope}) vs "
+                f"config (rank={lora_cfg.rank}, alpha={lora_cfg.alpha}, "
+                f"scope={lora_cfg.target_scope})."
+            )
+        lora_params = jax.tree.map(lambda x: x.astype(lora_cfg.jnp_dtype), lora_params)
+        opt_state = tx.init(lora_params)
+        logger.info(
+            "Initialized step-0 LoRA weights from %s with fresh AdamW state.",
+            init_path,
         )
     else:
         lora_params = init_lora_params(base_params, lora_cfg, k_lora_init)
@@ -621,7 +729,11 @@ def run_lora_training(
         )
 
     # 5. Main training loop
-    np_rng = np.random.default_rng(cfg.loop.seed + start_step * 97 + 13)
+    np_rng = np.random.default_rng(cfg.loop.seed + 13)
+    if restored_np_rng_state is not None:
+        np_rng.bit_generator.state = dict(restored_np_rng_state)
+    elif start_step > 0:
+        np_rng = np.random.default_rng(cfg.loop.seed + start_step * 97 + 13)
     t_run_start = time.perf_counter()
     total_frames_seen = prior_frames_seen
     initial_loss: float | None = None
@@ -635,7 +747,7 @@ def run_lora_training(
     )
 
     def _save_checkpoint(step_num: int, *, is_best: bool = False) -> Path:
-        nonlocal latest_adapter_path, best_adapter_path
+        nonlocal latest_adapter_path, best_adapter_path, best_step
         step_path = ckpt_dir / f"lora_step_{step_num:06d}.safetensors"
         save_lora_safetensors(lora_params, lora_cfg, step_path)
         latest_path = ckpt_dir / "lora_latest.safetensors"
@@ -645,6 +757,7 @@ def run_lora_training(
             best_path = ckpt_dir / "lora_best.safetensors"
             save_lora_safetensors(lora_params, lora_cfg, best_path)
             best_adapter_path = best_path
+            best_step = step_num
         elapsed_now = prior_elapsed_sec + (time.perf_counter() - t_run_start)
         _write_json_atomic(
             ckpt_dir / "train_state.json",
@@ -652,10 +765,13 @@ def run_lora_training(
                 "step": step_num,
                 "max_steps": cfg.loop.max_steps,
                 "best_val_loss": best_val_loss,
+                "best_step": best_step,
                 "elapsed_sec": round(elapsed_now, 3),
                 "total_frames_seen": total_frames_seen,
                 "total_audio_sec_seen": round(total_frames_seen / float(FRAME_RATE_HZ), 3),
                 "latest_adapter": step_path.name,
+                "base_checkpoint_name": base_ckpt_name,
+                "np_rng_state": np_rng.bit_generator.state,
             },
         )
         latest_adapter_path = step_path

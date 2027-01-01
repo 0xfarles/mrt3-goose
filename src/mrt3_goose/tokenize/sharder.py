@@ -256,6 +256,8 @@ def verify_existing_shard(
     expected_frames: int,
     expected_other_gain_db: float | None = None,
     expected_mix_attenuation_db: float | None = None,
+    expected_lookahead_frames: int | None = None,
+    expected_style_hop_frames: int | None = None,
 ) -> tuple[bool, str, int]:
     """Verify an existing `.npz` shard has all required keys, shapes, bounds, and gain settings."""
     if not shard_path.exists():
@@ -292,6 +294,24 @@ def verify_existing_shard(
                         False,
                         f"gain mismatch: shard mix_attenuation_db={got_ma} != "
                         f"requested {expected_mix_attenuation_db}",
+                        0,
+                    )
+            if expected_lookahead_frames is not None:
+                got_la = int(np.asarray(data["lookahead_frames"]).item())
+                if got_la != int(expected_lookahead_frames):
+                    return (
+                        False,
+                        f"alignment mismatch: shard lookahead_frames={got_la} != "
+                        f"requested {expected_lookahead_frames}",
+                        0,
+                    )
+            if expected_style_hop_frames is not None:
+                got_sh = int(np.asarray(data["style_hop_frames"]).item())
+                if got_sh != int(expected_style_hop_frames):
+                    return (
+                        False,
+                        f"alignment mismatch: shard style_hop_frames={got_sh} != "
+                        f"requested {expected_style_hop_frames}",
                         0,
                     )
 
@@ -444,10 +464,20 @@ def shard_slices(
                 expected_frames=num_frames,
                 expected_other_gain_db=cfg.other_gain_db,
                 expected_mix_attenuation_db=cfg.mix_attenuation_db,
+                expected_lookahead_frames=cfg.lookahead_frames,
+                expected_style_hop_frames=style_hop_frames,
             )
-            if not valid and verify_reason.startswith("gain mismatch"):
+            if not valid and (
+                verify_reason.startswith("gain mismatch")
+                or verify_reason.startswith("alignment mismatch")
+            ):
+                kind = (
+                    "mix settings"
+                    if verify_reason.startswith("gain mismatch")
+                    else "alignment settings"
+                )
                 raise ValueError(
-                    f"Existing shard '{shard_path}' has incompatible mix settings "
+                    f"Existing shard '{shard_path}' has incompatible {kind} "
                     f"({verify_reason}). Use a separate --out-dir or pass --overwrite."
                 )
             if valid:

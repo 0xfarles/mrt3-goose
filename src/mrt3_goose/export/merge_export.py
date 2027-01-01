@@ -19,6 +19,7 @@ from typing import Any
 
 from mrt3_goose.train.lora import (
     load_lora_safetensors,
+    merge_hybrid_lora_to_safetensors,
     merge_lora_to_safetensors,
     scaled_lora_config,
 )
@@ -184,6 +185,9 @@ def merge_and_export_mlxfn(
     lora_adapter_path: Path | None,
     output_name: str,
     lora_strength: float = 1.0,
+    lora_late_adapter_path: Path | None = None,
+    lambda_attn: float | None = None,
+    lambda_ffn: float | None = None,
     output_dir: Path | None = None,
     magenta_home: Path | None = None,
     model_name: str = "mrt3_base",
@@ -237,6 +241,16 @@ def merge_and_export_mlxfn(
         lora_adapter_path = Path(lora_adapter_path)
         if not lora_adapter_path.is_file():
             raise FileNotFoundError(f"LoRA adapter not found: {lora_adapter_path}")
+    if lora_late_adapter_path is not None:
+        if lora_adapter_path is None:
+            raise ValueError("--lora-late requires --lora (early adapter) to be specified.")
+        lora_late_adapter_path = Path(lora_late_adapter_path)
+        if not lora_late_adapter_path.is_file():
+            raise FileNotFoundError(f"Late LoRA adapter not found: {lora_late_adapter_path}")
+    elif lambda_attn is not None or lambda_ffn is not None:
+        raise ValueError("lambda_attn / lambda_ffn require lora_late_adapter_path (--lora-late).")
+    eff_lam_attn = 0.5 if lambda_attn is None else float(lambda_attn)
+    eff_lam_ffn = 0.5 if lambda_ffn is None else float(lambda_ffn)
 
     resolved_out_dir = (
         Path(output_dir) if output_dir is not None else _default_models_dir(magenta_home)
@@ -275,15 +289,30 @@ def merge_and_export_mlxfn(
         if lora_adapter_path is not None:
             lora_params, lora_cfg = load_lora_safetensors(lora_adapter_path)
             eff_cfg = scaled_lora_config(lora_cfg, strength_val)
-            logger.info(
-                "Dry-run validated LoRA adapter %s (%d target tensors, rank=%d, alpha=%.2f "
-                "at strength=%.2f).",
-                lora_adapter_path,
-                len(lora_params),
-                eff_cfg.rank,
-                eff_cfg.alpha,
-                strength_val,
-            )
+            if lora_late_adapter_path is not None:
+                late_params, late_cfg = load_lora_safetensors(lora_late_adapter_path)
+                if set(lora_params.keys()) != set(late_params.keys()):
+                    raise ValueError("Early/late LoRA key sets do not match.")
+                logger.info(
+                    "Dry-run validated hybrid LoRA %s -> %s (%d tensors, lambda_attn=%.2f, "
+                    "lambda_ffn=%.2f, late_rank=%d).",
+                    lora_adapter_path,
+                    lora_late_adapter_path,
+                    len(lora_params),
+                    eff_lam_attn,
+                    eff_lam_ffn,
+                    late_cfg.rank,
+                )
+            else:
+                logger.info(
+                    "Dry-run validated LoRA adapter %s (%d target tensors, rank=%d, alpha=%.2f "
+                    "at strength=%.2f).",
+                    lora_adapter_path,
+                    len(lora_params),
+                    eff_cfg.rank,
+                    eff_cfg.alpha,
+                    strength_val,
+                )
         return ExportSummary(
             dry_run=True,
             output_name=output_name,
@@ -326,21 +355,46 @@ def merge_and_export_mlxfn(
             else:
                 staging_ckpt = Path(tmp_dir) / f"{output_name}_merged.safetensors"
 
-            logger.info(
-                "Merging LoRA adapter %s (rank=%d, alpha=%.2f, strength=%.2f) into %s -> %s",
-                lora_adapter_path,
-                eff_cfg.rank,
-                eff_cfg.alpha,
-                strength_val,
-                base_ckpt_path,
-                staging_ckpt,
-            )
-            merge_summary = merge_lora_to_safetensors(
-                base_ckpt_path=base_ckpt_path,
-                lora_params=lora_params,
-                cfg=eff_cfg,
-                out_ckpt_path=staging_ckpt,
-            )
+            if lora_late_adapter_path is not None:
+                late_params, late_cfg = load_lora_safetensors(lora_late_adapter_path)
+                eff_late_cfg = scaled_lora_config(late_cfg, strength_val)
+                logger.info(
+                    "Merging hybrid LoRA (%s -> %s, lambda_attn=%.2f, lambda_ffn=%.2f, "
+                    "strength=%.2f) into %s -> %s",
+                    lora_adapter_path,
+                    lora_late_adapter_path,
+                    eff_lam_attn,
+                    eff_lam_ffn,
+                    strength_val,
+                    base_ckpt_path,
+                    staging_ckpt,
+                )
+                merge_summary = merge_hybrid_lora_to_safetensors(
+                    base_ckpt_path=base_ckpt_path,
+                    early_params=lora_params,
+                    early_cfg=eff_cfg,
+                    late_params=late_params,
+                    late_cfg=eff_late_cfg,
+                    out_ckpt_path=staging_ckpt,
+                    lambda_attn=eff_lam_attn,
+                    lambda_ffn=eff_lam_ffn,
+                )
+            else:
+                logger.info(
+                    "Merging LoRA adapter %s (rank=%d, alpha=%.2f, strength=%.2f) into %s -> %s",
+                    lora_adapter_path,
+                    eff_cfg.rank,
+                    eff_cfg.alpha,
+                    strength_val,
+                    base_ckpt_path,
+                    staging_ckpt,
+                )
+                merge_summary = merge_lora_to_safetensors(
+                    base_ckpt_path=base_ckpt_path,
+                    lora_params=lora_params,
+                    cfg=eff_cfg,
+                    out_ckpt_path=staging_ckpt,
+                )
             logger.info(
                 "Merged %d/%d tensors (max_abs_delta=%.4e).",
                 merge_summary["merged_tensors"],

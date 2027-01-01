@@ -714,9 +714,17 @@ def build_deterministic_eval_batches(
     cfg_audio: float = 0.0,
     cfg_role: float = 0.0,
 ) -> list[TrainingBatch]:
-    """Build reproducible validation batches on original (unshifted) val slices when available."""
+    """Build track- and role-balanced validation batches invariant to `batch_size`.
+
+    Allocates ~62.5% of examples (`10/16` at default 16) to the primary deployed role
+    (`bass+drums+other` when available) and distributes the remainder across all secondary
+    roles, visiting every held-out track round-robin before drawing a second slice from any
+    track. Pre-generating the flat list of `n_batches * batch_size` crops keeps the benchmark
+    panel identical when `micro_batch_size` changes for a fixed total example count.
+    """
     if not val_shards:
         return []
+    assert batch_size > 0, f"batch_size must be > 0, got {batch_size}"
 
     # Exclude pitch-shifted (__p+-N) copies from validation whenever original slices exist
     # so validation loss compares shifted vs. unshifted training arms apples-to-apples.
@@ -724,59 +732,144 @@ def build_deterministic_eval_batches(
     eval_pool = orig_val if orig_val else list(val_shards)
 
     n_batches = num_batches if num_batches is not None else cfg.eval_num_batches
+    total_examples = int(n_batches) * int(batch_size)
+    if total_examples <= 0:
+        return []
+
+    # 1. Round-robin shards across sorted unique track_ids so every track is covered first
+    by_track: dict[str, list[LoadedShard]] = {}
+    for s in sorted(eval_pool, key=lambda x: (x.track_id, x.slice_id)):
+        by_track.setdefault(s.track_id, []).append(s)
+    track_keys = sorted(by_track.keys())
+    max_per_track = max(len(v) for v in by_track.values())
+    track_interleaved: list[LoadedShard] = []
+    for sl_i in range(max_per_track):
+        for tk in track_keys:
+            if sl_i < len(by_track[tk]):
+                track_interleaved.append(by_track[tk][sl_i])
+
+    # 2. Build batch_size-independent role schedule (~62.5% primary full-band + secondary cycle)
+    global_roles = [
+        r for r in cfg.roles if any(r in s.available_roles for s in track_interleaved)
+    ]
+    if not global_roles:
+        return []
+    primary_role = "bass+drums+other"
+    if primary_role in global_roles and len(global_roles) > 1:
+        sec_roles = [r for r in global_roles if r != primary_role]
+        n_primary = (
+            max(1, min(total_examples - 1, int(round(0.625 * total_examples))))
+            if total_examples >= 2
+            else 1
+        )
+        n_sec = total_examples - n_primary
+        # Space secondary slots evenly across [0, total_examples)
+        sec_positions = {
+            int(np.floor((i + 0.5) * total_examples / n_sec)) for i in range(n_sec)
+        }
+        # Resolve any integer-floor collisions deterministically
+        cursor = total_examples - 1
+        while len(sec_positions) < n_sec and cursor >= 0:
+            sec_positions.add(cursor)
+            cursor -= 1
+        planned_roles: list[str] = []
+        sec_idx = 0
+        for pos in range(total_examples):
+            if pos in sec_positions:
+                planned_roles.append(sec_roles[sec_idx % len(sec_roles)])
+                sec_idx += 1
+            else:
+                planned_roles.append(primary_role)
+    else:
+        planned_roles = [global_roles[i % len(global_roles)] for i in range(total_examples)]
+
     w = cfg.window_frames
     rng = np.random.default_rng(cfg.split_seed + 10_007)
+
+    # 3. Materialize flat example list first so crops do not shift with batch_size
+    flat_examples: list[tuple[np.ndarray, np.ndarray, np.ndarray, str, str]] = []
+    for ex_idx in range(total_examples):
+        loaded = track_interleaved[ex_idx % len(track_interleaved)]
+        avail = tuple(r for r in cfg.roles if r in loaded.available_roles)
+        want_role = planned_roles[ex_idx]
+        if want_role in avail:
+            role = want_role
+        elif primary_role in avail:
+            role = primary_role
+        else:
+            role = avail[ex_idx % len(avail)]
+
+        max_start = max(0, loaded.aligned_frames - w)
+        start_frame = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
+
+        g_win, t_win, s_win, valid = _crop_and_pad_window(
+            loaded,
+            role=role,
+            window_frames=w,
+            trim_edge_frames=cfg.trim_edge_frames,
+            start_frame=start_frame,
+        )
+        if 0 <= style_rvq_levels < STYLE_RVQ_LEVELS:
+            s_win = np.array(s_win, dtype=np.int32, copy=True)
+            s_win[:, style_rvq_levels:] = MASK_TOKEN_RAW
+
+        src_one = pack_encoder_inputs(
+            style_tokens=s_win,
+            guitar_tokens=g_win,
+            role_id=role,
+            cfg_musiccoca=cfg_musiccoca,
+            cfg_audio=cfg_audio,
+            cfg_role=cfg_role,
+            num_frames=w,
+        )
+        tgt_one = encode_target_unique_tokens(t_win)
+        flat_examples.append((src_one, tgt_one, valid, loaded.slice_id, role))
+
     batches: list[TrainingBatch] = []
-
-    sample_idx = 0
-    for _ in range(n_batches):
-        src_batch = np.empty((batch_size, w, ENCODER_NUM_CHANNELS), dtype=np.int32)
-        tgt_batch = np.empty((batch_size, w, TARGET_RVQ_LEVELS), dtype=np.int32)
-        mask_batch = np.empty((batch_size, w), dtype=np.bool_)
-        slice_ids: list[str] = []
-        roles_used: list[str] = []
-
-        for b_idx in range(batch_size):
-            loaded = eval_pool[sample_idx % len(eval_pool)]
-            avail = tuple(r for r in cfg.roles if r in loaded.available_roles)
-            role = avail[(sample_idx // len(eval_pool)) % len(avail)]
-            sample_idx += 1
-
-            max_start = max(0, loaded.aligned_frames - w)
-            start_frame = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
-
-            g_win, t_win, s_win, valid = _crop_and_pad_window(
-                loaded,
-                role=role,
-                window_frames=w,
-                trim_edge_frames=cfg.trim_edge_frames,
-                start_frame=start_frame,
-            )
-            if 0 <= style_rvq_levels < STYLE_RVQ_LEVELS:
-                s_win = np.array(s_win, dtype=np.int32, copy=True)
-                s_win[:, style_rvq_levels:] = MASK_TOKEN_RAW
-
-            src_batch[b_idx] = pack_encoder_inputs(
-                style_tokens=s_win,
-                guitar_tokens=g_win,
-                role_id=role,
-                cfg_musiccoca=cfg_musiccoca,
-                cfg_audio=cfg_audio,
-                cfg_role=cfg_role,
-                num_frames=w,
-            )
-            tgt_batch[b_idx] = encode_target_unique_tokens(t_win)
-            mask_batch[b_idx] = valid
-            slice_ids.append(loaded.slice_id)
-            roles_used.append(role)
-
+    for b_i in range(n_batches):
+        chunk = flat_examples[b_i * batch_size : (b_i + 1) * batch_size]
         batches.append(
             TrainingBatch(
-                source_tokens=src_batch,
-                target_unique_tokens=tgt_batch,
-                valid_mask=mask_batch,
-                slice_ids=tuple(slice_ids),
-                roles=tuple(roles_used),
+                source_tokens=np.stack([c[0] for c in chunk], axis=0),
+                target_unique_tokens=np.stack([c[1] for c in chunk], axis=0),
+                valid_mask=np.stack([c[2] for c in chunk], axis=0),
+                slice_ids=tuple(c[3] for c in chunk),
+                roles=tuple(c[4] for c in chunk),
             )
         )
     return batches
+
+
+def summarize_eval_batches(
+    batches: Sequence[TrainingBatch],
+    val_shards: Sequence[LoadedShard],
+    expected_roles: Sequence[str] = (),
+) -> dict[str, object]:
+    """Summarize track, shard, and role coverage of deterministic validation batches."""
+    slice_to_track = {s.slice_id: s.track_id for s in val_shards}
+    orig_val = [s for s in val_shards if not is_pitch_shifted_shard(s.slice_id)]
+    eval_pool = orig_val if orig_val else list(val_shards)
+    total_tracks = len({s.track_id for s in eval_pool})
+
+    role_counts: dict[str, int] = {}
+    sampled_slices: set[str] = set()
+    sampled_tracks: set[str] = set()
+    total_examples = 0
+    for eb in batches:
+        for sid, role in zip(eb.slice_ids, eb.roles, strict=True):
+            total_examples += 1
+            sampled_slices.add(sid)
+            if sid in slice_to_track:
+                sampled_tracks.add(slice_to_track[sid])
+            role_counts[role] = role_counts.get(role, 0) + 1
+
+    missing_roles = [r for r in expected_roles if role_counts.get(r, 0) == 0]
+    return {
+        "num_examples": total_examples,
+        "tracks_covered": len(sampled_tracks),
+        "total_val_tracks": total_tracks,
+        "shards_covered": len(sampled_slices),
+        "total_val_shards": len(eval_pool),
+        "role_counts": role_counts,
+        "missing_roles": missing_roles,
+    }

@@ -57,7 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-from",
         type=Path,
         default=None,
-        help="Resume from an existing run directory, checkpoints dir, or lora_*.safetensors.",
+        help="Exact crash resume from an existing run/checkpoints dir or matching latest adapter.",
+    )
+    parser.add_argument(
+        "--init-from-lora",
+        type=Path,
+        default=None,
+        help="Initialize step-0 LoRA weights from an existing .safetensors with fresh AdamW state.",
     )
     parser.add_argument(
         "--max-steps",
@@ -409,6 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_dir=out_dir,
         micro=args.micro,
         resume_from=args.resume_from,
+        init_from_lora=args.init_from_lora,
         dry_run=args.dry_run,
     )
 
