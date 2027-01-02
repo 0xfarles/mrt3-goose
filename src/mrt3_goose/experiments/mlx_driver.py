@@ -561,6 +561,7 @@ class OfflineMlxDriver:
         take_stem: str,
         cache_key_sha256: str,
         miss_reason: str | None,
+        reservation_id: str | None = None,
     ) -> str:
         """Enforce budget and charge a slot BEFORE dispatching MLX (kept spent on failure)."""
         if self.budget_ledger_path is not None:
@@ -572,8 +573,16 @@ class OfflineMlxDriver:
                 f"MLX render budget exhausted ({self.new_renders_used}/{self.max_new_renders}) "
                 f"after cache miss ({miss_reason}) for {take_stem}."
             )
-        res_id = f"slot_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        # Charge BEFORE invoking the fallible runner so failed dispatches still count!
+        res_id = (
+            str(reservation_id)
+            if reservation_id
+            else f"slot_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        )
+        if self.budget_ledger_path is not None and self.budget_ledger_path.is_file():
+            for ln in self.budget_ledger_path.read_text(encoding="utf-8").splitlines():
+                if ln.strip() and json.loads(ln).get("reservation_id") == res_id:
+                    raise RuntimeError(f"Duplicate reservation_id in budget ledger: {res_id}")
+        # Charge BEFORE invoking the fallible runner so failed/interrupted dispatches still count!
         self.new_renders_used += 1
         self._append_budget_event(
             {
@@ -587,6 +596,57 @@ class OfflineMlxDriver:
             }
         )
         return res_id
+
+    def record_recovered_interruption(
+        self,
+        *,
+        reservation_id: str,
+        take_stem: str,
+        cache_key_sha256: str,
+        error_type: str = "InterruptedWorker",
+        error_message: str = "Recovered provably interrupted dispatch",
+    ) -> None:
+        """Resolve an orphaned dispatched reservation exactly once, keeping the slot charged."""
+        if self.budget_ledger_path is None:
+            return
+        assert self.budget_ledger_path.is_file(), (
+            f"Cannot recover reservation {reservation_id}: ledger missing"
+        )
+        dispatched_ev: dict[str, Any] | None = None
+        for ln in self.budget_ledger_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            ev = json.loads(ln)
+            if ev.get("reservation_id") == reservation_id:
+                if ev.get("status") == "dispatched":
+                    dispatched_ev = ev
+                elif ev.get("status") in {"completed", "failed"}:
+                    raise RuntimeError(
+                        f"Reservation {reservation_id} already has terminal status "
+                        f"{ev.get('status')}"
+                    )
+        if dispatched_ev is None:
+            raise RuntimeError(
+                f"Cannot recover reservation {reservation_id}: no dispatched event in ledger"
+            )
+        assert dispatched_ev.get("take_stem") == take_stem, (
+            f"Reservation {reservation_id} take_stem mismatch during recovery"
+        )
+        assert dispatched_ev.get("cache_key_sha256") == cache_key_sha256, (
+            f"Reservation {reservation_id} cache_key_sha256 mismatch during recovery"
+        )
+        self._append_budget_event(
+            {
+                "reservation_id": reservation_id,
+                "status": "failed",
+                "take_stem": take_stem,
+                "cache_key_sha256": cache_key_sha256,
+                "error_type": error_type,
+                "error_message": error_message,
+                "recovered": True,
+                "timestamp": time.time(),
+            }
+        )
 
     def runtime_digests(self) -> dict[str, Any]:
         if self._digests is None:
@@ -840,6 +900,47 @@ class OfflineMlxDriver:
             None,
         )
 
+    def verify_cached_take(
+        self,
+        *,
+        guitar_tokens: np.ndarray,
+        style_codes_raw: list[int],
+        schedule: dict[str, Any],
+        seed: int,
+        out_dir: Path,
+        take_stem: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Strictly read-only cache integrity check for an already-completed take.
+
+        NEVER reserves budget, NEVER writes controls/input tokens/sidecars, and NEVER
+        invokes the MLX runner. Returns `(cached_result, None)` when all on-disk files,
+        digests, input tokens, controls, and runtime digests verify, or `(None, reason)`.
+        """
+        num_frames = int(schedule["num_frames"])
+        toks_8 = np.ascontiguousarray(np.asarray(guitar_tokens[:, :8], dtype=np.int32))
+        guitar_tokens_sha = sha256_array(toks_8)
+
+        _rows, controls_text, _effective_controls_sha = build_controls_rows(schedule)
+        cache_info = self.build_cache_key(
+            guitar_tokens=toks_8,
+            style_codes_raw=style_codes_raw,
+            schedule=schedule,
+            seed=seed,
+        )
+
+        return self._try_load_verified_cache(
+            render_cache_path=out_dir / f"{take_stem}.render_cache.json",
+            wav_path=out_dir / f"{take_stem}.wav",
+            q0_path=out_dir / f"{take_stem}.npy",
+            all_path=out_dir / f"{take_stem}_all.npy",
+            input_tokens_path=out_dir / f"{take_stem}_input_tokens.npy",
+            controls_path=out_dir / f"{take_stem}.controls.jsonl",
+            controls_text=controls_text,
+            cache_info=cache_info,
+            guitar_tokens_sha=guitar_tokens_sha,
+            num_frames=num_frames,
+        )
+
     def render_take(
         self,
         *,
@@ -850,6 +951,7 @@ class OfflineMlxDriver:
         out_dir: Path,
         take_stem: str,
         bypass_cache: bool = False,
+        reservation_id: str | None = None,
     ) -> dict[str, Any]:
         """Render one deterministic batch-1 MLX take -> PCM16 WAV + `(T, 12)` codes."""
         num_frames = int(schedule["num_frames"])
@@ -887,23 +989,27 @@ class OfflineMlxDriver:
                 num_frames=num_frames,
             )
             if cached_res is not None:
+                cached_res["reservation_id"] = None
                 return cached_res
 
-        # 2. Reserve & charge render budget BEFORE launching fallible MLX execution!
+        # 2. Reserve & charge render budget BEFORE launching any fallible setup or MLX execution!
         res_id = self._reserve_render_slot(
             take_stem=take_stem,
             cache_key_sha256=cache_info["cache_key_sha256"],
             miss_reason=miss_reason,
+            reservation_id=reservation_id,
         )
 
-        out_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(controls_path, controls_text)
-        _atomic_save_npy(input_tokens_path, toks_8)
-
-        # Always pass overwrite=True on a cache miss so the inner runner can NEVER return a
-        # stale/unverified cache hit when outer digests (state, MusicCoCa, code, audio) differ!
-        runner = self._get_runner()
+        # Catch BaseException (incl. KeyboardInterrupt!) across ALL fallible post-reservation
+        # setup (directory/controls/token writes, runner init), render, output verification, and
+        # sidecar persistence so every charged reservation gets exactly ONE terminal event
+        # ('completed' ONLY after verified artifacts exist on disk; 'failed' on any exception).
         try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(controls_path, controls_text)
+            _atomic_save_npy(input_tokens_path, toks_8)
+
+            runner = self._get_runner()
             _, q0_ret, _inner_cached, elapsed = runner.render_batch1(
                 mlxfn_name=self.mlxfn_name,
                 dad_alpha=float(schedule["dad_alpha"]),
@@ -921,8 +1027,46 @@ class OfflineMlxDriver:
                 out_all_tokens_path=all_path,
                 overwrite=True,
             )
-        except Exception as exc:
-            # Slot remains permanently spent on failure!
+            # Strictly verify newly written PCM16 WAV and (T, 12) codebooks on disk
+            (
+                disk_pcm,
+                all_codes,
+                q0_disk,
+                wav_sha,
+                pcm_sha,
+                toks_sha,
+                all_file_sha,
+                q0_file_sha,
+            ) = self._verify_output_artifacts(
+                wav_path=wav_path,
+                q0_path=q0_path,
+                all_path=all_path,
+                num_frames=num_frames,
+            )
+            assert np.array_equal(q0_disk, np.asarray(q0_ret, dtype=np.int32)), (
+                f"Runner returned q0 differing from on-disk {q0_path}"
+            )
+
+            # Persist verified render cache sidecar atomically BEFORE marking ledger completed!
+            cache_sidecar = {
+                "schema": RENDER_CACHE_SCHEMA,
+                "cache_key_sha256": cache_info["cache_key_sha256"],
+                "cache_key_inputs": cache_info["cache_key_inputs"],
+                "wav_file_sha256": wav_sha,
+                "pcm_sha256": pcm_sha,
+                "tokens_sha256": toks_sha,
+                "all_tokens_file_sha256": all_file_sha,
+                "q0_file_sha256": q0_file_sha,
+                "input_tokens_file_sha256": sha256_file(input_tokens_path),
+                "guitar_tokens_sha256": guitar_tokens_sha,
+                "controls_file_sha256": sha256_file(controls_path),
+                "controls_sha256": effective_controls_sha,
+                "frames": int(disk_pcm.shape[0]),
+                "num_steps_25hz": int(all_codes.shape[0]),
+            }
+            atomic_write_json(render_cache_path, cache_sidecar)
+        except BaseException as exc:
+            # Slot remains permanently spent on failure or interruption (incl. KeyboardInterrupt)!
             self._append_budget_event(
                 {
                     "reservation_id": res_id,
@@ -947,46 +1091,8 @@ class OfflineMlxDriver:
             }
         )
 
-        # Strictly verify newly written PCM16 WAV and (T, 12) codebooks on disk
-        (
-            disk_pcm,
-            all_codes,
-            q0_disk,
-            wav_sha,
-            pcm_sha,
-            toks_sha,
-            all_file_sha,
-            q0_file_sha,
-        ) = self._verify_output_artifacts(
-            wav_path=wav_path,
-            q0_path=q0_path,
-            all_path=all_path,
-            num_frames=num_frames,
-        )
-        assert np.array_equal(q0_disk, np.asarray(q0_ret, dtype=np.int32)), (
-            f"Runner returned q0 differing from on-disk {q0_path}"
-        )
-
-        # Persist verified render cache sidecar atomically
-        cache_sidecar = {
-            "schema": RENDER_CACHE_SCHEMA,
-            "cache_key_sha256": cache_info["cache_key_sha256"],
-            "cache_key_inputs": cache_info["cache_key_inputs"],
-            "wav_file_sha256": wav_sha,
-            "pcm_sha256": pcm_sha,
-            "tokens_sha256": toks_sha,
-            "all_tokens_file_sha256": all_file_sha,
-            "q0_file_sha256": q0_file_sha,
-            "input_tokens_file_sha256": sha256_file(input_tokens_path),
-            "guitar_tokens_sha256": guitar_tokens_sha,
-            "controls_file_sha256": sha256_file(controls_path),
-            "controls_sha256": effective_controls_sha,
-            "frames": int(disk_pcm.shape[0]),
-            "num_steps_25hz": int(all_codes.shape[0]),
-        }
-        atomic_write_json(render_cache_path, cache_sidecar)
-
         return {
+            "reservation_id": res_id,
             "wav_path": wav_path,
             "q0_path": q0_path,
             "all_tokens_path": all_path,

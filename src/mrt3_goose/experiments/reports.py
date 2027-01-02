@@ -479,3 +479,227 @@ def render_run1_report_md(
         ]
     )
     return "\n".join(lines)
+
+
+def render_run2_report_md(
+    *,
+    study_id: str,
+    extractor_version: str,
+    design: dict[str, Any],
+    block_summary: dict[str, Any],
+    catalog_summary: dict[str, Any],
+    audition_public_summary: dict[str, Any],
+    historical_pre_addendum_format: bool = False,
+) -> str:
+    """Render paired 16-take Run 2 report (strictly free of opaque blind audition IDs!).
+
+    `historical_pre_addendum_format=True` reproduces the preserved pre-addendum layout used by
+    the historical Run 2 report (strictly for read-only verification alongside its verified
+    additive remediation erratum).
+    """
+    blocks = block_summary["blocks"]
+    overall = block_summary["overall"]
+    psens = block_summary["prompt_sensitivity"]
+    timings = block_summary.get("stage_timings_sec") or {}
+    s1 = block_summary.get("stage1_gate") or {}
+    bud = block_summary.get("budget_summary") or {}
+    study_list = ", ".join(
+        f"`{s['study_id']}` ({s['attempts']})" for s in catalog_summary.get("studies", [])
+    )
+
+    def _fmt(v: Any, nd: int = 4) -> str:
+        if v is None:
+            return "`n/a`"
+        return f"`{float(v):+.{nd}f}`"
+
+    def _fmt_y(v: Any) -> str:
+        if v is None:
+            return "`n/a`"
+        return f"`{float(v):.6f}`"
+
+    lines: list[str] = [
+        f"# Run 2 Report (Milestone M3) — 16-Take Give Me Space × Input Strength Screen (`{study_id}`)",
+        "",
+        "> **Blind Listening Notice:** This report summarizes automated `v1.0.1` metrics across all "
+        "4 blocks and intentionally omits all opaque blind audition IDs (`exp_*`) and hidden-repeat "
+        "mappings. Complete your blind listening session (`127.0.0.1:8789`) before consulting the "
+        "unblinded block breakdown below if you want zero prior expectations.",
+        "",
+        f"- **Study ID:** `{study_id}` (frozen `extractor_v1`: `{extractor_version}`)",
+        f"- **Model:** `{design['model_name']}`",
+        f"- **Practice Studio Revision:** `{design['practice_studio_git_commit']}` · "
+        f"**mrt3-goose Revision:** `{str(design['mrt3_goose_git_commit'])[:12]}` · "
+        f"**Code Snapshot:** `{str(design.get('code_snapshot_sha256') or '')[:12]}`",
+        f"- **Render Budget Used:** `{bud.get('new_renders_used')}/{bud.get('max_new_renders')}` "
+        f"(Stage 1 Gate: `{s1.get('passed')}` in `{s1.get('elapsed_sec')} s`; "
+        f"Total wall time: `{timings.get('total_sec')} s`)",
+        f"- **Sealed Reserve C:** `{design['prompts']['reserve_C_sealed']['candidate_id']}` "
+        f"(`{design['prompts']['reserve_C_sealed']['recording_group_id']}`) — **strictly excluded**",
+        f"- **Blind Audition Queue Ready:** `{audition_public_summary['total_clips']}` opaque clips "
+        f"(`{audition_public_summary['hidden_repeats_count']}` hidden repeats), matched to "
+        f"`{audition_public_summary['target_lufs']} LUFS` "
+        f"(`<= {audition_public_summary['true_peak_ceiling_dbtp']} dBTP`), full-session lock active.",
+        f"- **Global Catalog (`{catalog_summary['db_path']}`):** `{catalog_summary['studies_count']}` "
+        f"studies [{study_list}], `{catalog_summary['attempts_count']}` attempts, "
+        f"rebuild verified: `{catalog_summary.get('rebuild_identities_verified', False)}`.",
+        "",
+        "---",
+        "",
+        "## 1. Per-Block Primary `Y` (Frozen `v1.0.1`, Bars 12–14 Recovery vs Causal Reference)",
+        "",
+        "| Block | Prompt | Seed | Arm A (`drums0_in12`) | Arm B (`drums12_in12`) | "
+        "Arm C (`drums0_in06`) | Arm D (`drums12_in06`) | All 4 Avail |",
+        "|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for bid in sorted(blocks.keys()):
+        b = blocks[bid]
+        arms = b["arms"]
+        lines.append(
+            f"| `{bid}` | {b['prompt_label']} | {b['seed']} | "
+            f"{_fmt_y(arms['drums0_in12']['primary_y'])} | "
+            f"{_fmt_y(arms['drums12_in12']['primary_y'])} | "
+            f"{_fmt_y(arms['drums0_in06']['primary_y'])} | "
+            f"{_fmt_y(arms['drums12_in06']['primary_y'])} | `{b['all_four_y_available']}` |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 2. Paired Contrasts, Interaction, Nulls & Reversals (All 4 Blocks)",
+            "",
+            "| Block | `ΔDrums @ in1.2` (`B−A`) | `ΔDrums @ in0.6` (`D−C`) | `Main Drums` | "
+            "`ΔIn @ drums0` (`C−A`) | `ΔIn @ drums-12` (`D−B`) | `Main InDip` | `Interaction` |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for bid in sorted(blocks.keys()):
+        c = blocks[bid]["contrasts"]
+        lines.append(
+            f"| `{bid}` | {_fmt(c['delta_drums_at_in12'])} | {_fmt(c['delta_drums_at_in06'])} | "
+            f"{_fmt(c['main_effect_drums'])} | {_fmt(c['delta_in_at_drums0'])} | "
+            f"{_fmt(c['delta_in_at_drums12'])} | {_fmt(c['main_effect_input_dip'])} | "
+            f"{_fmt(c['interaction'])} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### Overall Effect Distribution & Reversal Check (`|Δ| <= 0.005` treated as near-null)",
+            "",
+            "| Factor | Blocks (`n`) | Mean | Min | Max | Positive | Negative | Near-Null | Reversal? |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+    )
+    for label, key in (
+        ("Main Effect: Drums -12 dB", "main_effect_drums"),
+        ("Main Effect: Input Strength 0.6", "main_effect_input_dip"),
+        ("Interaction `(D−C)−(B−A)`", "interaction"),
+    ):
+        s = overall[key]
+        lines.append(
+            f"| {label} | {s['n']} | {_fmt(s.get('mean'))} | {_fmt(s.get('min'))} | "
+            f"{_fmt(s.get('max'))} | {s['positive']} | {s['negative']} | {s['near_null']} | "
+            f"`{s.get('has_reversal', False)}` |"
+        )
+
+    if historical_pre_addendum_format:
+        lines.extend(
+            [
+                "",
+                "### Prompt Sensitivity (Anchor A vs Contrast B)",
+                "",
+                "| Prompt | Mean `Main Drums` | Mean `Main InDip` | Mean `Interaction` |",
+                "|---|---:|---:|---:|",
+                f"| `anchor_A` | {_fmt(psens['anchor_A']['main_effect_drums_mean'])} | "
+                f"{_fmt(psens['anchor_A']['main_effect_input_dip_mean'])} | "
+                f"{_fmt(psens['anchor_A']['interaction_mean'])} |",
+                f"| `contrast_B` | {_fmt(psens['contrast_B']['main_effect_drums_mean'])} | "
+                f"{_fmt(psens['contrast_B']['main_effect_input_dip_mean'])} | "
+                f"{_fmt(psens['contrast_B']['interaction_mean'])} |",
+                "",
+                "---",
+                "",
+                "## 3. During-Duck Behavior (Bars 9–11) & Health Audit",
+                "",
+                "| Block | Arm | Bars Avail | LUFS | During-Duck `ΔRMS` (dB) | "
+                "During-Duck `ΔAttacks/beat` | During-Duck Cos Dist | Drone / Overload |",
+                "|---|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "### Prompt Sensitivity (Paired Difference by Seed per §5 & Per-Prompt Means)",
+                "",
+                "| Seed | `Interaction(anchor_A)` | `Interaction(contrast_B)` | "
+                "`ΔInteraction (B−A)` | `ΔMain Drums (B−A)` | `ΔMain InDip (B−A)` |",
+                "|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        paired_by_seed = psens.get("paired_by_seed") or {}
+        for seed_key in sorted(paired_by_seed.keys(), key=lambda x: int(x)):
+            row = paired_by_seed[seed_key]
+            lines.append(
+                f"| `{seed_key}` | {_fmt(row.get('anchor_A_interaction'))} | "
+                f"{_fmt(row.get('contrast_B_interaction'))} | "
+                f"{_fmt(row.get('delta_interaction_B_minus_A'))} | "
+                f"{_fmt(row.get('delta_main_drums_B_minus_A'))} | "
+                f"{_fmt(row.get('delta_main_input_dip_B_minus_A'))} |"
+            )
+        lines.extend(
+            [
+                "",
+                "| Prompt | Mean `Main Drums` | Mean `Main InDip` | Mean `Interaction` |",
+                "|---|---:|---:|---:|",
+                f"| `anchor_A` | {_fmt(psens['anchor_A']['main_effect_drums_mean'])} | "
+                f"{_fmt(psens['anchor_A']['main_effect_input_dip_mean'])} | "
+                f"{_fmt(psens['anchor_A']['interaction_mean'])} |",
+                f"| `contrast_B` | {_fmt(psens['contrast_B']['main_effect_drums_mean'])} | "
+                f"{_fmt(psens['contrast_B']['main_effect_input_dip_mean'])} | "
+                f"{_fmt(psens['contrast_B']['interaction_mean'])} |",
+                "",
+                "---",
+                "",
+                "## 3. During-Duck Behavior (Fitted Bars 9–11 vs Loop-Matched Refs 5–7) & Health Audit",
+                "",
+                "*Window note: Fitted bars 9–11 span `[phase+16, phase+22) s` on the causal clock. "
+                "As-run Drive duck (`-12 dB`) and `input_strength` dip (`0.6`) cover `[16.0, 21.0) s` "
+                "(release at `21.0 s`, 1 s drum recovery ramp `[21.0, 22.0) s` while `input_strength` "
+                "is back at `1.2`). Primary bars 12–14 remain strictly after full recovery (`22.0 s`).*",
+                "",
+                "| Block | Arm | Bars Avail | LUFS | During-Duck `ΔRMS` (dB) | "
+                "During-Duck `ΔAttacks/beat` | During-Duck Cos Dist | Drone / Overload |",
+                "|---|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+    for bid in sorted(blocks.keys()):
+        for arm_name in ("drums0_in12", "drums12_in12", "drums0_in06", "drums12_in06"):
+            a = blocks[bid]["arms"][arm_name]
+            dd = a["during_duck"]
+            lines.append(
+                f"| `{bid}` | `{arm_name}` | {a['num_available_bars']}/{a['num_complete_bars']} | "
+                f"`{a['integrated_lufs']}` | {_fmt(dd['mean_rms_delta_db'], 2)} | "
+                f"{_fmt(dd['mean_attacks_per_beat_delta'], 3)} | "
+                f"{_fmt(dd['mean_pattern16_cos_dist_vs_ref'], 4)} | "
+                f"`drone={a['drone_or_squeal_flag']}, ov={a['overload_peak_ge_0dbfs']}` |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "## 4. Stage Timings & Next Action (Blind Audition)",
+            "",
+            f"- Setup (Drive + SpectroStream + arg checks): `{timings.get('setup_drive_and_encode_sec')} s`",
+            f"- Stage 1 Pre-Expansion Gate (5 takes): `{timings.get('stage1_5takes_sec')} s`",
+            f"- Stage 2 Remaining Blocks (11 takes): `{timings.get('stage2_11takes_sec')} s`",
+            f"- Total Run 2 Wall Time: `{timings.get('total_sec')} s`",
+            "",
+            "Launch the loopback blind audition player (locked until all clips are rated):",
+            f"`uv run python scripts/mrt3_experiments.py audition --study-id {study_id} --port 8789`",
+            "",
+        ]
+    )
+    return "\n".join(lines)

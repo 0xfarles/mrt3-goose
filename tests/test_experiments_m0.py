@@ -793,7 +793,9 @@ def test_guide_track_is_not_the_style_prompt_in_corrected_run0_study() -> None:
 
     # Verify preserved prior study stays distinct alongside corrected study in catalog
     if Path("data/eval/experiments/run0_fingerprint_v1/design.json").is_file():
-        cat = ExperimentCatalog(Path("data/eval/experiments"), repo_root=Path("."))
+        cat = ExperimentCatalog(
+            Path("data/eval/experiments"), repo_root=Path("."), read_only=True
+        )
         stats = cat.summary()
         study_ids = {s["study_id"] for s in stats["studies"]}
         assert {"run0_fingerprint_v1", "run0_fingerprint_v1_rev2"}.issubset(study_ids)

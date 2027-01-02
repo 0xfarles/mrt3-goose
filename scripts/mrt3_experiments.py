@@ -11,6 +11,12 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from mrt3_goose.experiments.audition import (
+    DEFAULT_AUDITION_HOST,
+    DEFAULT_AUDITION_PORT,
+    BlindAuditionApp,
+    make_audition_http_server,
+)
 from mrt3_goose.experiments.bundle import (
     assert_study_not_published,
     build_4bar_source_bundle,
@@ -38,6 +44,14 @@ from mrt3_goose.experiments.run1 import (
     RUN1_STUDY_ID,
     build_external_input_provenance_index_for_run1,
     run_m1_handoff_parity,
+)
+from mrt3_goose.experiments.run2 import (
+    DEFAULT_MAX_ELAPSED_SEC,
+    DEFAULT_MAX_NEW_RENDERS,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_STORAGE_BYTES,
+    RUN2_STUDY_ID,
+    run_m3_screen,
 )
 from mrt3_goose.experiments.schema import (
     EXTRACTOR_VERSION,
@@ -714,6 +728,79 @@ def cmd_run1(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run2(args: argparse.Namespace) -> int:
+    res = run_m3_screen(
+        repo_root=Path(args.repo_root),
+        experiments_root=Path(args.experiments_root),
+        practice_studio_root=Path(args.practice_studio_root),
+        study_id=str(args.study_id),
+        reuse_bundle_from=str(args.reuse_bundle_from),
+        model_name=str(args.model_name),
+        magenta_home=Path(args.magenta_home) if args.magenta_home else None,
+        prompt_b_id=str(args.prompt_b),
+        reserve_c_id=str(args.reserve_c),
+        max_new_renders=int(args.max_new_renders),
+        max_retries=int(args.max_retries),
+        max_elapsed_sec=float(args.max_elapsed_sec),
+        max_storage_bytes=int(args.max_storage_bytes),
+        dry_run=bool(args.dry_run),
+        resume=bool(args.resume),
+        verify_only=bool(args.verify_only),
+        all_takes_audition=bool(args.all_takes_audition),
+    )
+    if args.dry_run or args.verify_only:
+        print(json.dumps(res, indent=2))
+        return 0
+    # Print strictly blind-safe operational summary (never echo blind keys or labels!)
+    print(
+        json.dumps(
+            {
+                "study_id": res["study_id"],
+                "elapsed_sec": res["elapsed_sec"],
+                "stage1_passed": res["stage1_passed"],
+                "takes_completed": res["takes_completed"],
+                "budget_used": res["budget_used"],
+                "max_new_renders": res["max_new_renders"],
+                "audition_total_clips": res["audition_total_clips"],
+                "audition_session_revealed": res["audition_session_revealed"],
+                "report_path": res["report_path"],
+                "catalog_studies": res["catalog_summary"]["studies_count"],
+                "catalog_attempts": res["catalog_summary"]["attempts_count"],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_audition(args: argparse.Namespace) -> int:
+    app = BlindAuditionApp(
+        study_id=str(args.study_id),
+        experiments_root=Path(args.experiments_root),
+        repo_root=Path(args.repo_root),
+    )
+    server = make_audition_http_server(app, host=DEFAULT_AUDITION_HOST, port=int(args.port))
+    url = f"http://{DEFAULT_AUDITION_HOST}:{int(args.port)}/"
+    q = app.get_queue_payload()
+    print(
+        f"[Audition] Serving blind queue for {args.study_id} at {url} "
+        f"({q['rated_count']}/{q['total_clips']} rated, "
+        f"blind_lock={'OPEN' if q['session_revealed'] else 'ACTIVE'}). Ctrl-C to stop.",
+        flush=True,
+    )
+    if args.open:
+        import webbrowser
+
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def cmd_catalog(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     experiments_root = Path(args.experiments_root)
@@ -833,6 +920,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Strictly read-only verification of a published Run 1 study (zero writes/renders)",
     )
     p1.set_defaults(func=cmd_run1)
+
+    p2 = sub.add_parser(
+        "run2",
+        help="Run 2 (M3): 16-take 2x2x2x2 factorial screen with Stage 1 gate & blind queue",
+    )
+    p2.add_argument("--study-id", default=RUN2_STUDY_ID)
+    p2.add_argument("--reuse-bundle-from", default=RUN1_STUDY_ID)
+    p2.add_argument("--practice-studio-root", type=Path, default=DEFAULT_PRACTICE_STUDIO_ROOT)
+    p2.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
+    p2.add_argument("--magenta-home", type=Path, default=None)
+    p2.add_argument("--prompt-b", default="B3")
+    p2.add_argument("--reserve-c", default="C1")
+    p2.add_argument("--max-new-renders", type=int, default=DEFAULT_MAX_NEW_RENDERS)
+    p2.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
+    p2.add_argument("--max-elapsed-sec", type=float, default=DEFAULT_MAX_ELAPSED_SEC)
+    p2.add_argument("--max-storage-bytes", type=int, default=DEFAULT_MAX_STORAGE_BYTES)
+    p2.add_argument("--dry-run", action="store_true")
+    p2.add_argument("--resume", action="store_true")
+    p2.add_argument("--verify-only", action="store_true")
+    p2.add_argument("--all-takes-audition", action="store_true")
+    p2.set_defaults(func=cmd_run2)
+
+    pa = sub.add_parser(
+        "audition",
+        help="Serve the full-session blind audition player on 127.0.0.1:8789",
+    )
+    pa.add_argument("--study-id", default=RUN2_STUDY_ID)
+    pa.add_argument("--port", type=int, default=DEFAULT_AUDITION_PORT)
+    pa.add_argument("--open", action="store_true")
+    pa.set_defaults(func=cmd_audition)
 
     pc = sub.add_parser("catalog", help="Inspect, query, or rebuild the global experiment catalog")
     csub = pc.add_subparsers(dest="catalog_action", required=True)

@@ -30,11 +30,14 @@ Architecture guarantees:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +61,10 @@ INPUT_PROVENANCE_SCHEMA = "mrt3.experiment.input_provenance.v1"
 INPUT_PROVENANCE_INDEX_SCHEMA = "mrt3.experiment.input_provenance_index.v1"
 _SQLITE_TIMEOUT_SEC = 30.0
 FAILURE_STATUSES = frozenset({"failed", "error", "aborted", "invalid", "unavailable"})
+
+
+class SessionRevealedError(RuntimeError):
+    """Raised when an attempt is made to modify blind votes after session reveal."""
 
 
 def _jdump(obj: Any) -> str:
@@ -249,6 +256,19 @@ def _init_catalog_schema(conn: sqlite3.Connection) -> None:
             revealed_at REAL,
             payload_json TEXT NOT NULL DEFAULT '{}'
         );
+
+        -- Post-reveal informed commentary & archived historical post-reveal events
+        -- (strictly separate from blind pre-reveal `judgments`!).
+        CREATE TABLE IF NOT EXISTS informed_notes (
+            note_id TEXT PRIMARY KEY,
+            study_id TEXT NOT NULL,
+            clip_id TEXT,
+            event_type TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cat_inf_study ON informed_notes(study_id, clip_id);
         """
     )
 
@@ -596,6 +616,105 @@ class ExperimentCatalog:
             conn.commit()
         return cmp_path
 
+    @contextmanager
+    def _judgment_log_lock(self, study_id: str) -> Iterator[None]:
+        """Serialize blind-vote & reveal mutations across threads and processes."""
+        sid = _safe_segment(study_id)
+        locks_dir = self.experiments_root / ".locks"
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = locks_dir / f"judgments_{sid}.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def read_durable_judgment_state(self, study_id: str) -> dict[str, Any]:
+        """Derive frozen pre-reveal blind votes strictly from events before first reveal.
+
+        Read-only: never rewrites the listener JSONL log. Any historical `judgment` events
+        recorded after the first `session_reveal` are preserved in `informed_notes` as
+        `post_reveal_judgment_ignored` without modifying blind verdicts.
+        """
+        sid = _safe_segment(study_id)
+        log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
+        events = _read_jsonl(log_path)
+        pre_reveal: dict[str, dict[str, Any]] = {}
+        informed: list[dict[str, Any]] = []
+        revealed = False
+        revealed_at: float | None = None
+        reveal_metadata: dict[str, Any] = {}
+
+        for seq, ev in enumerate(events):
+            etype = str(ev.get("event_type", "judgment"))
+            if etype == "session_reveal":
+                if not revealed:
+                    revealed = True
+                    ts = ev.get("timestamp")
+                    revealed_at = float(ts) if ts is not None else None
+                    reveal_metadata = dict(ev.get("metadata") or {})
+                continue
+            if etype == "informed_note":
+                informed.append(
+                    {
+                        "note_id": str(ev.get("note_id") or f"{sid}::informed::{seq}"),
+                        "study_id": sid,
+                        "clip_id": ev.get("clip_id"),
+                        "event_type": "informed_note",
+                        "notes": str(ev.get("notes") or ""),
+                        "created_at": float(ev.get("timestamp") or 0.0),
+                        "payload": ev,
+                    }
+                )
+                continue
+            if revealed:
+                informed.append(
+                    {
+                        "note_id": f"{sid}::post_reveal_ignored::{seq}",
+                        "study_id": sid,
+                        "clip_id": ev.get("clip_id"),
+                        "event_type": "post_reveal_judgment_ignored",
+                        "notes": str(ev.get("notes") or ""),
+                        "created_at": float(ev.get("timestamp") or 0.0),
+                        "payload": ev,
+                    }
+                )
+                continue
+            cid = str(ev["clip_id"])
+            ts = float(ev.get("timestamp") or 0.0)
+            prev = pre_reveal.get(cid)
+            created_at = float(prev["created_at"]) if prev is not None else ts
+            pre_reveal[cid] = {
+                "judgment_id": str(ev.get("judgment_id") or f"{sid}::{cid}"),
+                "study_id": sid,
+                "clip_id": cid,
+                "attempt_id": ev.get("attempt_id") or (prev.get("attempt_id") if prev else None),
+                "trial_id": ev.get("trial_id") or (prev.get("trial_id") if prev else None),
+                "pocket_verdict": str(ev["pocket_verdict"]),
+                "persistence_verdict": ev.get("persistence_verdict"),
+                "musical_rating": ev.get("musical_rating"),
+                "artifacts_flag": ev.get("artifacts_flag"),
+                "response_ms": ev.get("response_ms"),
+                "notes": str(ev.get("notes", "")),
+                "created_at": created_at,
+                "updated_at": ts,
+                "payload_json": _jdump(ev),
+            }
+
+        return {
+            "study_id": sid,
+            "has_log": log_path.is_file(),
+            "revealed": revealed,
+            "revealed_at": revealed_at,
+            "reveal_metadata": reveal_metadata,
+            "pre_reveal_judgments": pre_reveal,
+            "informed_notes": informed,
+        }
+
     def record_judgment(
         self,
         *,
@@ -611,33 +730,78 @@ class ExperimentCatalog:
         notes: str = "",
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Append human judgment to durable `judgments/<study_id>.judgments.jsonl` & index it."""
+        """Append blind judgment to durable `judgments/<study_id>.judgments.jsonl` & index it.
+
+        Raises `SessionRevealedError` if the study session has already been revealed, leaving
+        both the append-only JSONL log and SQLite index untouched.
+        """
         self._assert_writable("record_judgment")
         sid = _safe_segment(study_id)
-        now = time.time()
-        event = {
-            "schema": JUDGMENT_SCHEMA,
-            "event_type": "judgment",
-            "judgment_id": f"{sid}::{clip_id}",
-            "study_id": sid,
-            "clip_id": clip_id,
-            "attempt_id": attempt_id,
-            "trial_id": trial_id,
-            "pocket_verdict": pocket_verdict,
-            "persistence_verdict": persistence_verdict,
-            "musical_rating": musical_rating,
-            "artifacts_flag": artifacts_flag,
-            "response_ms": response_ms,
-            "notes": notes,
-            "extra": extra or {},
-            "timestamp": now,
-        }
-        log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
-        _append_jsonl_durable(log_path, event)
-        with self._connect() as conn:
-            self._index_judgment_event(conn, event)
-            conn.commit()
-        return event
+        with self._judgment_log_lock(sid):
+            durable = self.read_durable_judgment_state(sid)
+            if durable["revealed"] or self.is_session_revealed(sid):
+                raise SessionRevealedError(
+                    f"Blind votes for study {sid!r} are frozen after session reveal; "
+                    "record post-reveal commentary via record_informed_note() instead."
+                )
+            now = time.time()
+            event = {
+                "schema": JUDGMENT_SCHEMA,
+                "event_type": "judgment",
+                "judgment_id": f"{sid}::{clip_id}",
+                "study_id": sid,
+                "clip_id": clip_id,
+                "attempt_id": attempt_id,
+                "trial_id": trial_id,
+                "pocket_verdict": pocket_verdict,
+                "persistence_verdict": persistence_verdict,
+                "musical_rating": musical_rating,
+                "artifacts_flag": artifacts_flag,
+                "response_ms": response_ms,
+                "notes": notes,
+                "extra": extra or {},
+                "timestamp": now,
+            }
+            log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
+            _append_jsonl_durable(log_path, event)
+            with self._connect() as conn:
+                self._index_judgment_event(conn, event)
+                conn.commit()
+            return event
+
+    def record_informed_note(
+        self,
+        *,
+        study_id: str,
+        notes: str,
+        clip_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append post-reveal informed commentary without ever modifying blind judgments."""
+        self._assert_writable("record_informed_note")
+        sid = _safe_segment(study_id)
+        text = str(notes or "").strip()
+        if not text:
+            raise ValueError("Informed commentary notes must be non-empty.")
+        with self._judgment_log_lock(sid):
+            now = time.time()
+            note_id = f"{sid}::informed::{int(now * 1000)}_{uuid.uuid4().hex[:8]}"
+            event = {
+                "schema": JUDGMENT_SCHEMA,
+                "event_type": "informed_note",
+                "note_id": note_id,
+                "study_id": sid,
+                "clip_id": clip_id,
+                "notes": text,
+                "extra": extra or {},
+                "timestamp": now,
+            }
+            log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
+            _append_jsonl_durable(log_path, event)
+            with self._connect() as conn:
+                self._index_judgment_event(conn, event)
+                conn.commit()
+            return event
 
     def record_session_reveal(
         self,
@@ -648,21 +812,37 @@ class ExperimentCatalog:
         """Append full-session reveal event to durable `judgments/<study_id>.judgments.jsonl`."""
         self._assert_writable("record_session_reveal")
         sid = _safe_segment(study_id)
-        now = time.time()
-        event = {
-            "schema": JUDGMENT_SCHEMA,
-            "event_type": "session_reveal",
-            "study_id": sid,
-            "revealed": True,
-            "timestamp": now,
-            "metadata": metadata or {},
-        }
-        log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
-        _append_jsonl_durable(log_path, event)
-        with self._connect() as conn:
-            self._index_judgment_event(conn, event)
-            conn.commit()
-        return event
+        with self._judgment_log_lock(sid):
+            durable = self.read_durable_judgment_state(sid)
+            if durable["revealed"]:
+                event = {
+                    "schema": JUDGMENT_SCHEMA,
+                    "event_type": "session_reveal",
+                    "study_id": sid,
+                    "revealed": True,
+                    "timestamp": durable["revealed_at"],
+                    "metadata": durable["reveal_metadata"],
+                    "already_revealed": True,
+                }
+                with self._connect() as conn:
+                    self._index_judgment_event(conn, event)
+                    conn.commit()
+                return event
+            now = time.time()
+            event = {
+                "schema": JUDGMENT_SCHEMA,
+                "event_type": "session_reveal",
+                "study_id": sid,
+                "revealed": True,
+                "timestamp": now,
+                "metadata": metadata or {},
+            }
+            log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
+            _append_jsonl_durable(log_path, event)
+            with self._connect() as conn:
+                self._index_judgment_event(conn, event)
+                conn.commit()
+            return event
 
     # ------------------------------------------------------------------ Internal SQLite indexers
 
@@ -901,10 +1081,16 @@ class ExperimentCatalog:
             ),
         )
 
-    def _index_judgment_event(self, conn: sqlite3.Connection, event: dict[str, Any]) -> None:
-        etype = event.get("event_type", "judgment")
+    def _index_judgment_event(
+        self,
+        conn: sqlite3.Connection,
+        event: dict[str, Any],
+        *,
+        seq: int | None = None,
+    ) -> None:
+        etype = str(event.get("event_type", "judgment"))
+        sid = str(event["study_id"])
         if etype == "session_reveal":
-            sid = str(event["study_id"])
             ts = float(event.get("timestamp") or time.time())
             conn.execute(
                 """
@@ -912,10 +1098,64 @@ class ExperimentCatalog:
                 VALUES (?, 1, ?, ?)
                 ON CONFLICT(study_id) DO UPDATE SET
                     revealed=1,
-                    revealed_at=excluded.revealed_at,
-                    payload_json=excluded.payload_json
+                    revealed_at=COALESCE(session_state.revealed_at, excluded.revealed_at),
+                    payload_json=CASE
+                        WHEN session_state.revealed = 1 THEN session_state.payload_json
+                        ELSE excluded.payload_json
+                    END
                 """,
                 (sid, ts, _jdump(event.get("metadata") or {})),
+            )
+            return
+
+        if etype == "informed_note":
+            ts = float(event.get("timestamp") or time.time())
+            nid = str(
+                event.get("note_id")
+                or f"{sid}::informed::{seq if seq is not None else uuid.uuid4().hex[:8]}"
+            )
+            conn.execute(
+                """
+                INSERT INTO informed_notes (
+                    note_id, study_id, clip_id, event_type, notes, created_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(note_id) DO NOTHING
+                """,
+                (
+                    nid,
+                    sid,
+                    event.get("clip_id"),
+                    "informed_note",
+                    str(event.get("notes", "")),
+                    ts,
+                    _jdump(event),
+                ),
+            )
+            return
+
+        # Freeze blind judgments once the first session_reveal has been recorded!
+        rev_row = conn.execute(
+            "SELECT revealed FROM session_state WHERE study_id = ?", (sid,)
+        ).fetchone()
+        if rev_row is not None and int(rev_row["revealed"]) == 1:
+            ts = float(event.get("timestamp") or time.time())
+            nid = f"{sid}::post_reveal_ignored::{seq if seq is not None else uuid.uuid4().hex[:8]}"
+            conn.execute(
+                """
+                INSERT INTO informed_notes (
+                    note_id, study_id, clip_id, event_type, notes, created_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(note_id) DO NOTHING
+                """,
+                (
+                    nid,
+                    sid,
+                    event.get("clip_id"),
+                    "post_reveal_judgment_ignored",
+                    str(event.get("notes", "")),
+                    ts,
+                    _jdump(event),
+                ),
             )
             return
 
@@ -946,7 +1186,7 @@ class ExperimentCatalog:
             """,
             (
                 jid,
-                str(event["study_id"]),
+                sid,
                 str(event["clip_id"]),
                 event.get("attempt_id"),
                 event.get("trial_id"),
@@ -1082,8 +1322,8 @@ class ExperimentCatalog:
                 # 3. Replay independent durable judgments logs (zero cascade!)
                 if self.judgments_dir.is_dir():
                     for jfile in sorted(self.judgments_dir.glob("*.judgments.jsonl")):
-                        for ev in _read_jsonl(jfile):
-                            self._index_judgment_event(conn, ev)
+                        for seq, ev in enumerate(_read_jsonl(jfile)):
+                            self._index_judgment_event(conn, ev, seq=seq)
 
                 conn.execute(
                     "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES (?, ?)",
@@ -1380,6 +1620,13 @@ class ExperimentCatalog:
         return [dict(r) for r in rows]
 
     def list_judgments(self, *, study_id: str | None = None) -> list[dict[str, Any]]:
+        if study_id is not None:
+            durable = self.read_durable_judgment_state(study_id)
+            if durable["has_log"]:
+                return [
+                    durable["pre_reveal_judgments"][cid]
+                    for cid in sorted(durable["pre_reveal_judgments"].keys())
+                ]
         with self._connect() as conn:
             if study_id is not None:
                 rows = conn.execute(
@@ -1389,7 +1636,32 @@ class ExperimentCatalog:
                 rows = conn.execute("SELECT * FROM judgments ORDER BY study_id, clip_id").fetchall()
         return [dict(r) for r in rows]
 
+    def list_informed_notes(self, *, study_id: str | None = None) -> list[dict[str, Any]]:
+        if study_id is not None:
+            durable = self.read_durable_judgment_state(study_id)
+            if durable["has_log"]:
+                return list(durable["informed_notes"])
+        with self._connect() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='informed_notes'"
+            ).fetchone()
+            if tbl is None:
+                return []
+            if study_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM informed_notes WHERE study_id = ? ORDER BY created_at, note_id",
+                    (study_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM informed_notes ORDER BY study_id, created_at, note_id"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
     def is_session_revealed(self, study_id: str) -> bool:
+        durable = self.read_durable_judgment_state(study_id)
+        if durable["has_log"]:
+            return bool(durable["revealed"])
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT revealed FROM session_state WHERE study_id = ?", (study_id,)
