@@ -55,7 +55,10 @@ from mrt3_goose.experiments.schema import (
     sha256_pcm_48k,
 )
 
-CATALOG_SCHEMA_VERSION = "mrt3.experiment.catalog.v2"
+CATALOG_SCHEMA_VERSION = "mrt3.experiment.catalog.v3"
+COMPATIBLE_READONLY_SCHEMA_VERSIONS = frozenset(
+    {"mrt3.experiment.catalog.v2", "mrt3.experiment.catalog.v3"}
+)
 ANALYSIS_RECORD_SCHEMA = "mrt3.experiment.analysis.v1"
 INPUT_PROVENANCE_SCHEMA = "mrt3.experiment.input_provenance.v1"
 INPUT_PROVENANCE_INDEX_SCHEMA = "mrt3.experiment.input_provenance_index.v1"
@@ -64,7 +67,11 @@ FAILURE_STATUSES = frozenset({"failed", "error", "aborted", "invalid", "unavaila
 
 
 class SessionRevealedError(RuntimeError):
-    """Raised when an attempt is made to modify blind votes after session reveal."""
+    """Raised when an attempt is made to modify blind votes after session lock or reveal."""
+
+
+class SessionLockedError(SessionRevealedError):
+    """Raised when an attempt is made to modify blind votes after pre-reveal session lock."""
 
 
 def _jdump(obj: Any) -> str:
@@ -252,6 +259,8 @@ def _init_catalog_schema(conn: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS session_state (
             study_id TEXT PRIMARY KEY,
+            locked INTEGER NOT NULL DEFAULT 0,
+            locked_at REAL,
             revealed INTEGER NOT NULL DEFAULT 0,
             revealed_at REAL,
             payload_json TEXT NOT NULL DEFAULT '{}'
@@ -358,7 +367,19 @@ class ExperimentCatalog:
                 meta = conn.execute(
                     "SELECT value FROM catalog_meta WHERE key = 'schema_version'"
                 ).fetchone()
-                if meta is not None and str(meta[0]) != CATALOG_SCHEMA_VERSION:
+                ver = str(meta[0]) if meta is not None else None
+                if self.read_only:
+                    if ver is not None and ver not in COMPATIBLE_READONLY_SCHEMA_VERSIONS:
+                        return True
+                    return False
+                if "session_state" in tbls:
+                    ss_cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(session_state)").fetchall()
+                    }
+                    if "locked" not in ss_cols or "locked_at" not in ss_cols:
+                        return True
+                if ver is not None and ver != CATALOG_SCHEMA_VERSION:
                     return True
         except sqlite3.DatabaseError:
             return True
@@ -634,24 +655,38 @@ class ExperimentCatalog:
                 os.close(fd)
 
     def read_durable_judgment_state(self, study_id: str) -> dict[str, Any]:
-        """Derive frozen pre-reveal blind votes strictly from events before first reveal.
+        """Derive frozen blind votes strictly from events before first lock or reveal.
 
-        Read-only: never rewrites the listener JSONL log. Any historical `judgment` events
-        recorded after the first `session_reveal` are preserved in `informed_notes` as
-        `post_reveal_judgment_ignored` without modifying blind verdicts.
+        Read-only: never rewrites the listener JSONL log. Any `judgment` events recorded
+        after the first `session_lock` or `session_reveal` are preserved in `informed_notes`
+        without modifying frozen blind verdicts.
         """
         sid = _safe_segment(study_id)
         log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
         events = _read_jsonl(log_path)
         pre_reveal: dict[str, dict[str, Any]] = {}
         informed: list[dict[str, Any]] = []
+        locked = False
+        locked_at: float | None = None
+        lock_metadata: dict[str, Any] = {}
         revealed = False
         revealed_at: float | None = None
         reveal_metadata: dict[str, Any] = {}
 
         for seq, ev in enumerate(events):
             etype = str(ev.get("event_type", "judgment"))
+            if etype == "session_lock":
+                if not locked:
+                    locked = True
+                    ts = ev.get("timestamp")
+                    locked_at = float(ts) if ts is not None else None
+                    lock_metadata = dict(ev.get("metadata") or {})
+                continue
             if etype == "session_reveal":
+                if not locked:
+                    locked = True
+                    ts = ev.get("timestamp")
+                    locked_at = float(ts) if ts is not None else None
                 if not revealed:
                     revealed = True
                     ts = ev.get("timestamp")
@@ -671,13 +706,15 @@ class ExperimentCatalog:
                     }
                 )
                 continue
-            if revealed:
+            if locked or revealed:
+                tag = "post_reveal_judgment_ignored" if revealed else "post_lock_judgment_ignored"
+                prefix = "post_reveal_ignored" if revealed else "post_lock_ignored"
                 informed.append(
                     {
-                        "note_id": f"{sid}::post_reveal_ignored::{seq}",
+                        "note_id": f"{sid}::{prefix}::{seq}",
                         "study_id": sid,
                         "clip_id": ev.get("clip_id"),
-                        "event_type": "post_reveal_judgment_ignored",
+                        "event_type": tag,
                         "notes": str(ev.get("notes") or ""),
                         "created_at": float(ev.get("timestamp") or 0.0),
                         "payload": ev,
@@ -708,6 +745,9 @@ class ExperimentCatalog:
         return {
             "study_id": sid,
             "has_log": log_path.is_file(),
+            "locked": locked,
+            "locked_at": locked_at,
+            "lock_metadata": lock_metadata,
             "revealed": revealed,
             "revealed_at": revealed_at,
             "reveal_metadata": reveal_metadata,
@@ -732,8 +772,8 @@ class ExperimentCatalog:
     ) -> dict[str, Any]:
         """Append blind judgment to durable `judgments/<study_id>.judgments.jsonl` & index it.
 
-        Raises `SessionRevealedError` if the study session has already been revealed, leaving
-        both the append-only JSONL log and SQLite index untouched.
+        Raises `SessionRevealedError` if revealed or `SessionLockedError` if durably locked
+        before reveal, leaving both the append-only JSONL log and SQLite index untouched.
         """
         self._assert_writable("record_judgment")
         sid = _safe_segment(study_id)
@@ -743,6 +783,11 @@ class ExperimentCatalog:
                 raise SessionRevealedError(
                     f"Blind votes for study {sid!r} are frozen after session reveal; "
                     "record post-reveal commentary via record_informed_note() instead."
+                )
+            if durable["locked"] or self.is_session_locked(sid):
+                raise SessionLockedError(
+                    f"Blind votes for study {sid!r} are durably locked before reveal and "
+                    "cannot be modified."
                 )
             now = time.time()
             event = {
@@ -761,6 +806,61 @@ class ExperimentCatalog:
                 "notes": notes,
                 "extra": extra or {},
                 "timestamp": now,
+            }
+            log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
+            _append_jsonl_durable(log_path, event)
+            with self._connect() as conn:
+                self._index_judgment_event(conn, event)
+                conn.commit()
+            return event
+
+    def record_session_lock(
+        self,
+        study_id: str,
+        *,
+        required_clip_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Durably lock blind votes before reveal under the judgment lock with atomic completion.
+
+        When `required_clip_ids` is supplied, atomically verifies every required clip has a
+        saved blind judgment under `_judgment_log_lock` before appending `session_lock`.
+        """
+        self._assert_writable("record_session_lock")
+        sid = _safe_segment(study_id)
+        with self._judgment_log_lock(sid):
+            durable = self.read_durable_judgment_state(sid)
+            if durable["locked"]:
+                event = {
+                    "schema": JUDGMENT_SCHEMA,
+                    "event_type": "session_lock",
+                    "study_id": sid,
+                    "locked": True,
+                    "timestamp": durable["locked_at"],
+                    "metadata": durable["lock_metadata"],
+                    "already_locked": True,
+                }
+                with self._connect() as conn:
+                    self._index_judgment_event(conn, event)
+                    conn.commit()
+                return event
+            if required_clip_ids is not None:
+                req = {str(c) for c in required_clip_ids}
+                rated = set(durable["pre_reveal_judgments"].keys())
+                missing = sorted(req - rated)
+                if missing:
+                    raise ValueError(
+                        f"Cannot lock blind session {sid!r}: {len(missing)} required clip(s) "
+                        "have not been rated yet."
+                    )
+            now = time.time()
+            event = {
+                "schema": JUDGMENT_SCHEMA,
+                "event_type": "session_lock",
+                "study_id": sid,
+                "locked": True,
+                "timestamp": now,
+                "metadata": metadata or {},
             }
             log_path = self.judgments_dir / f"{sid}.judgments.jsonl"
             _append_jsonl_durable(log_path, event)
@@ -1090,13 +1190,36 @@ class ExperimentCatalog:
     ) -> None:
         etype = str(event.get("event_type", "judgment"))
         sid = str(event["study_id"])
+        if etype == "session_lock":
+            ts = float(event.get("timestamp") or time.time())
+            conn.execute(
+                """
+                INSERT INTO session_state (study_id, locked, locked_at, revealed, payload_json)
+                VALUES (?, 1, ?, 0, ?)
+                ON CONFLICT(study_id) DO UPDATE SET
+                    locked=1,
+                    locked_at=COALESCE(session_state.locked_at, excluded.locked_at),
+                    payload_json=CASE
+                        WHEN session_state.revealed = 1 THEN session_state.payload_json
+                        WHEN session_state.locked = 1 THEN session_state.payload_json
+                        ELSE excluded.payload_json
+                    END
+                """,
+                (sid, ts, _jdump(event.get("metadata") or {})),
+            )
+            return
+
         if etype == "session_reveal":
             ts = float(event.get("timestamp") or time.time())
             conn.execute(
                 """
-                INSERT INTO session_state (study_id, revealed, revealed_at, payload_json)
-                VALUES (?, 1, ?, ?)
+                INSERT INTO session_state (
+                    study_id, locked, locked_at, revealed, revealed_at, payload_json
+                )
+                VALUES (?, 1, ?, 1, ?, ?)
                 ON CONFLICT(study_id) DO UPDATE SET
+                    locked=1,
+                    locked_at=COALESCE(session_state.locked_at, excluded.locked_at),
                     revealed=1,
                     revealed_at=COALESCE(session_state.revealed_at, excluded.revealed_at),
                     payload_json=CASE
@@ -1104,7 +1227,7 @@ class ExperimentCatalog:
                         ELSE excluded.payload_json
                     END
                 """,
-                (sid, ts, _jdump(event.get("metadata") or {})),
+                (sid, ts, ts, _jdump(event.get("metadata") or {})),
             )
             return
 
@@ -1133,13 +1256,16 @@ class ExperimentCatalog:
             )
             return
 
-        # Freeze blind judgments once the first session_reveal has been recorded!
-        rev_row = conn.execute(
-            "SELECT revealed FROM session_state WHERE study_id = ?", (sid,)
+        # Freeze blind judgments once the first session_lock or session_reveal is recorded!
+        ss_row = conn.execute(
+            "SELECT locked, revealed FROM session_state WHERE study_id = ?", (sid,)
         ).fetchone()
-        if rev_row is not None and int(rev_row["revealed"]) == 1:
+        if ss_row is not None and (int(ss_row["locked"]) == 1 or int(ss_row["revealed"]) == 1):
             ts = float(event.get("timestamp") or time.time())
-            nid = f"{sid}::post_reveal_ignored::{seq if seq is not None else uuid.uuid4().hex[:8]}"
+            is_rev = int(ss_row["revealed"]) == 1
+            ev_tag = "post_reveal_judgment_ignored" if is_rev else "post_lock_judgment_ignored"
+            pref = "post_reveal_ignored" if is_rev else "post_lock_ignored"
+            nid = f"{sid}::{pref}::{seq if seq is not None else uuid.uuid4().hex[:8]}"
             conn.execute(
                 """
                 INSERT INTO informed_notes (
@@ -1151,7 +1277,7 @@ class ExperimentCatalog:
                     nid,
                     sid,
                     event.get("clip_id"),
-                    "post_reveal_judgment_ignored",
+                    ev_tag,
                     str(event.get("notes", "")),
                     ts,
                     _jdump(event),
@@ -1444,6 +1570,12 @@ class ExperimentCatalog:
                     "GROUP BY extractor_version ORDER BY extractor_version"
                 ).fetchall()
             }
+            ver_row = conn.execute(
+                "SELECT value FROM catalog_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            on_disk_schema = (
+                str(ver_row["value"]) if ver_row is not None else CATALOG_SCHEMA_VERSION
+            )
             studies = [
                 {
                     "study_id": str(r["study_id"]),
@@ -1461,7 +1593,7 @@ class ExperimentCatalog:
                 ).fetchall()
             ]
         return {
-            "catalog_schema": CATALOG_SCHEMA_VERSION,
+            "catalog_schema": on_disk_schema,
             "db_path": self._rel(self.db_path),
             "studies_count": n_studies,
             "trials_count": n_trials,
@@ -1657,6 +1789,26 @@ class ExperimentCatalog:
                     "SELECT * FROM informed_notes ORDER BY study_id, created_at, note_id"
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    def is_session_locked(self, study_id: str) -> bool:
+        durable = self.read_durable_judgment_state(study_id)
+        if durable["has_log"]:
+            return bool(durable["locked"])
+        with self._connect() as conn:
+            ss_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(session_state)").fetchall()
+            }
+            if "locked" in ss_cols:
+                row = conn.execute(
+                    "SELECT locked, revealed FROM session_state WHERE study_id = ?", (study_id,)
+                ).fetchone()
+                return bool(
+                    row is not None and (int(row["locked"]) == 1 or int(row["revealed"]) == 1)
+                )
+            row = conn.execute(
+                "SELECT revealed FROM session_state WHERE study_id = ?", (study_id,)
+            ).fetchone()
+        return bool(row is not None and int(row["revealed"]) == 1)
 
     def is_session_revealed(self, study_id: str) -> bool:
         durable = self.read_durable_judgment_state(study_id)

@@ -25,6 +25,22 @@ from mrt3_goose.experiments.bundle import (
 )
 from mrt3_goose.experiments.catalog import ExperimentCatalog
 from mrt3_goose.experiments.challenges import run_synthetic_challenges
+from mrt3_goose.experiments.discovery_audition import (
+    DEFAULT_DISCOVERY_AUDITION_HOST,
+    DEFAULT_DISCOVERY_AUDITION_PORT,
+    DiscoveryAuditionApp,
+    make_discovery_audition_http_server,
+)
+from mrt3_goose.experiments.discovery_bundle import run_discovery_d2_studio_capture
+from mrt3_goose.experiments.discovery_pilot import (
+    DISCOVERY_MAX_ELAPSED_SEC,
+    DISCOVERY_MAX_NEW_RENDERS,
+    DISCOVERY_MAX_STORAGE_BYTES,
+    DISCOVERY_STUDY_ID,
+    build_discovery_dry_run_manifest,
+    run_discovery_pilot,
+    verify_published_discovery_study,
+)
 from mrt3_goose.experiments.fingerprint import (
     BAR_LOCAL_CAUSAL_GUARD_SEC,
     ENCODER_PRIMING_GUARD_SEC,
@@ -855,6 +871,87 @@ def cmd_catalog(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_discovery_stage_drive(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    exp_root = (repo_root / args.experiments_root).resolve()
+    study_dir = exp_root / str(args.study_id)
+    summary = run_discovery_d2_studio_capture(
+        study_dir=study_dir,
+        repo_root=repo_root,
+        practice_studio_root=Path(args.practice_studio_root),
+        source_run1_dir=(exp_root / str(args.source_run1)) if args.source_run1 else None,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_discovery_pilot(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    exp_root = (repo_root / args.experiments_root).resolve()
+    if args.verify_only:
+        res = verify_published_discovery_study(
+            study_id=str(args.study_id),
+            repo_root=repo_root,
+            experiments_root=exp_root,
+            practice_studio_root=Path(args.practice_studio_root),
+            allow_stopped=bool(args.allow_stopped),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.dry_run:
+        res = build_discovery_dry_run_manifest(
+            study_id=str(args.study_id),
+            repo_root=repo_root,
+            experiments_root=exp_root,
+            practice_studio_root=Path(args.practice_studio_root),
+            model_name=str(args.model_name),
+            magenta_home=args.magenta_home,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    res = run_discovery_pilot(
+        study_id=str(args.study_id),
+        repo_root=repo_root,
+        experiments_root=exp_root,
+        practice_studio_root=Path(args.practice_studio_root),
+        model_name=str(args.model_name),
+        magenta_home=args.magenta_home,
+        max_new_renders=int(args.max_new_renders),
+        max_elapsed_sec=float(args.max_elapsed_sec),
+        max_storage_bytes=int(args.max_storage_bytes),
+        resume=bool(args.resume),
+        dry_run=False,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_discovery_audition(args: argparse.Namespace) -> int:
+    import webbrowser
+
+    repo_root = Path(args.repo_root).resolve()
+    exp_root = (repo_root / args.experiments_root).resolve()
+    app = DiscoveryAuditionApp(
+        study_id=str(args.study_id),
+        experiments_root=exp_root,
+        repo_root=repo_root,
+    )
+    server = make_discovery_audition_http_server(
+        app, host=DEFAULT_DISCOVERY_AUDITION_HOST, port=int(args.port)
+    )
+    url = f"http://{DEFAULT_DISCOVERY_AUDITION_HOST}:{int(args.port)}/"
+    print(f"[Discovery Audition] Serving {args.study_id} at {url} (Ctrl+C to stop)", flush=True)
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[Discovery Audition] Stopped.", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo-root", type=Path, default=Path("."))
@@ -950,6 +1047,47 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--port", type=int, default=DEFAULT_AUDITION_PORT)
     pa.add_argument("--open", action="store_true")
     pa.set_defaults(func=cmd_audition)
+
+    pds = sub.add_parser(
+        "discovery-stage-drive",
+        help=(
+            "Gate D2: stage 5 guitar-free arms, run exploratory + 5 fresh MCP "
+            "simulators & PK/T CLI"
+        ),
+    )
+    pds.add_argument("--study-id", default=DISCOVERY_STUDY_ID)
+    pds.add_argument("--source-run1", default=RUN1_STUDY_ID)
+    pds.add_argument("--practice-studio-root", type=Path, default=DEFAULT_PRACTICE_STUDIO_ROOT)
+    pds.set_defaults(func=cmd_discovery_stage_drive)
+
+    pdp = sub.add_parser(
+        "discovery-pilot",
+        help="Run or verify the 11-render guitar-free discovery pilot (or --dry-run manifest)",
+    )
+    pdp.add_argument("--study-id", default=DISCOVERY_STUDY_ID)
+    pdp.add_argument("--practice-studio-root", type=Path, default=DEFAULT_PRACTICE_STUDIO_ROOT)
+    pdp.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
+    pdp.add_argument("--magenta-home", type=Path, default=None)
+    pdp.add_argument("--max-new-renders", type=int, default=DISCOVERY_MAX_NEW_RENDERS)
+    pdp.add_argument("--max-elapsed-sec", type=float, default=DISCOVERY_MAX_ELAPSED_SEC)
+    pdp.add_argument("--max-storage-bytes", type=int, default=DISCOVERY_MAX_STORAGE_BYTES)
+    pdp.add_argument("--dry-run", action="store_true")
+    pdp.add_argument("--resume", action="store_true")
+    pdp.add_argument("--verify-only", action="store_true")
+    pdp.add_argument("--allow-stopped", action="store_true")
+    pdp.set_defaults(func=cmd_discovery_pilot)
+
+    pda = sub.add_parser(
+        "discovery-audition",
+        help=(
+            "Serve the discovery pilot [0, 24) s blind ballot & locked rescue UI "
+            "on 127.0.0.1:8790"
+        ),
+    )
+    pda.add_argument("--study-id", default=DISCOVERY_STUDY_ID)
+    pda.add_argument("--port", type=int, default=DEFAULT_DISCOVERY_AUDITION_PORT)
+    pda.add_argument("--open", action="store_true")
+    pda.set_defaults(func=cmd_discovery_audition)
 
     pc = sub.add_parser("catalog", help="Inspect, query, or rebuild the global experiment catalog")
     csub = pc.add_subparsers(dest="catalog_action", required=True)

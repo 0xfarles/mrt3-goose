@@ -544,6 +544,7 @@ def test_performance_schedule_validation_boundary_args_and_earliest_divergence(
     # Verify direct _build_mlxfn_args inspection on a stub matching MagentaRTSystemA2AMlxfn
     class _FakeMrt:
         metadata = {"signature_has_dad_alpha": "true", "signature_num_float_scales": "3"}
+        _TOKEN_OFFSET = 7
 
         def _style_tokens(self, style: list[int], k: int) -> list[int]:
             return list(style[:k]) + [-1] * (12 - k)
@@ -551,8 +552,14 @@ def test_performance_schedule_validation_boundary_args_and_earliest_divergence(
         def _build_mlxfn_args(
             self, cond: dict[str, Any], scales: dict[str, float], temp: float, top_k: int
         ) -> list[np.ndarray]:
+            from magenta_rt.config import INPUT_SPECTROSTREAM, MUSICCOCA, ROLE
+
+            style_v = list(cond.get(MUSICCOCA.key, [-1] * 12))
+            audio_v = list(cond.get(INPUT_SPECTROSTREAM.key, [-1] * 8))
+            role_v = list(cond.get(ROLE.key, [-1]))
+            packed = (np.asarray(style_v + audio_v + role_v, dtype=np.int32) + 7).reshape(1, 1, 21)
             return [
-                np.zeros((1, 1, 21), dtype=np.int32),
+                packed,
                 np.array([temp], dtype=np.float32),
                 np.array([top_k], dtype=np.int32),
                 np.array([1.0], dtype=np.float32),

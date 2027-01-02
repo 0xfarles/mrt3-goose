@@ -46,6 +46,111 @@ from mrt3_goose.experiments.schema import (
 RENDER_CACHE_SCHEMA = "mrt3.mlx.render_cache.v1"
 FRAME_HOP_SAMPLES = 1920
 CODEBOOK_VOCAB_SIZE = 1024
+PACKED_TOKEN_OFFSET = 7
+PACKED_MASK_TOKEN = PACKED_TOKEN_OFFSET - 1  # raw -1 + 7 = 6
+PACKED_COND_WIDTH = 21  # 12 style + 8 audio + 1 role
+
+CFG_BIN_SPECS: dict[str, tuple[float, float, float, int]] = {
+    # (min_val, max_val, step, num_bins) matching magenta_rt/config.py & export.py float32 binning
+    "musiccoca": (-1.0, 4.0, 0.2, 26),
+    "audio": (0.0, 2.0, 0.1, 21),
+    "role": (-1.0, 4.0, 0.2, 26),
+}
+
+
+def expected_cfg_bins(cfg_scales: dict[str, Any]) -> dict[str, int]:
+    """Compute analytical expected float32 CFG bin indices (distinct from observed float args)."""
+    validated = validate_cfg_scales(cfg_scales, context="expected_cfg_bins")
+    out: dict[str, int] = {}
+    for key, (lo, hi, step, n_bins) in CFG_BIN_SPECS.items():
+        val = float(np.float32(validated[key]))
+        clamped = float(np.clip(np.float32(val), np.float32(lo), np.float32(hi)))
+        idx = int(np.rint((np.float32(clamped) - np.float32(lo)) / np.float32(step)))
+        out[key] = max(0, min(n_bins - 1, idx))
+    return out
+
+
+def build_expected_packed_conditioning(
+    *,
+    guitar_tokens: np.ndarray,
+    style_codes_raw: list[int],
+    style_rvq_levels: int,
+    role: str,
+    token_offset: int = PACKED_TOKEN_OFFSET,
+) -> np.ndarray:
+    """Build expected `(T, 21)` int32 packed conditioning matrix (`raw + token_offset`)."""
+    from magenta_rt.config import ROLE_NAMES
+
+    toks = np.asarray(guitar_tokens, dtype=np.int32)
+    assert toks.ndim == 2 and toks.shape[1] == 8, f"Expected (T, 8) guide tokens, got {toks.shape}"
+    assert int(toks.min()) >= 0 and int(toks.max()) < CODEBOOK_VOCAB_SIZE
+    num_frames = int(toks.shape[0])
+
+    k = int(style_rvq_levels)
+    assert 0 <= k <= 12
+    style_12 = [int(x) for x in style_codes_raw[:k]] + [-1] * (12 - k)
+    for v in style_12[:k]:
+        assert 0 <= v < CODEBOOK_VOCAB_SIZE, f"Style token out of range: {v}"
+    role_raw = -1 if str(role).strip().lower() == "auto" else int(ROLE_NAMES.index(str(role)))
+
+    raw = np.empty((num_frames, PACKED_COND_WIDTH), dtype=np.int32)
+    raw[:, :12] = np.asarray(style_12, dtype=np.int32)[None, :]
+    raw[:, 12:20] = toks
+    raw[:, 20] = role_raw
+    return np.ascontiguousarray(raw + int(token_offset), dtype=np.int32)
+
+
+def verify_packed_conditioning_rows(
+    packed_rows: np.ndarray,
+    *,
+    guitar_tokens: np.ndarray,
+    style_codes_raw: list[int],
+    style_rvq_levels: int,
+    role: str,
+    token_offset: int = PACKED_TOKEN_OFFSET,
+) -> dict[str, Any]:
+    """Strictly verify `(T, 21)` packed conditioning rows entering the model vs expected IDs."""
+    arr = np.asarray(packed_rows)
+    assert np.issubdtype(arr.dtype, np.integer), f"Packed conditioning non-integer: {arr.dtype}"
+    arr_i32 = np.asarray(arr, dtype=np.int32)
+    expected = build_expected_packed_conditioning(
+        guitar_tokens=guitar_tokens,
+        style_codes_raw=style_codes_raw,
+        style_rvq_levels=style_rvq_levels,
+        role=role,
+        token_offset=token_offset,
+    )
+    assert arr_i32.shape == expected.shape, (
+        f"Packed conditioning shape {arr_i32.shape} != expected {expected.shape}"
+    )
+    if not np.array_equal(arr_i32, expected):
+        diffs = np.argwhere(arr_i32 != expected)
+        r0, c0 = int(diffs[0, 0]), int(diffs[0, 1])
+        raise AssertionError(
+            f"Packed conditioning mismatch at step {r0}, slot {c0}: "
+            f"got {int(arr_i32[r0, c0])}, expected {int(expected[r0, c0])}"
+        )
+    return {
+        "shape": list(arr_i32.shape),
+        "packed_cond_sha256": sha256_array(arr_i32),
+        "token_offset": int(token_offset),
+        "active_style_slots_packed": [int(x) for x in arr_i32[0, : int(style_rvq_levels)]],
+        "masked_style_slots_packed": [int(x) for x in arr_i32[0, int(style_rvq_levels) : 12]],
+        "role_slot_packed": int(arr_i32[0, 20]),
+    }
+
+
+def hash_mlx_state_template(state_list: list[Any] | tuple[Any, ...]) -> str:
+    """Compute a canonical SHA-256 over every tensor's index, dtype, shape, and raw bytes."""
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(f"count={len(state_list)};".encode())
+    for idx, item in enumerate(state_list):
+        arr = np.ascontiguousarray(np.asarray(item))
+        h.update(f"{idx}:{arr.dtype}:{arr.shape}:".encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
 
 DEFAULT_MODEL_NAME = "mrt3_goose_cotter26_r64_drop0_s0400_b8"
 DEFAULT_ROLE = "bass+drums+other"
@@ -193,13 +298,16 @@ def verify_mlxfn_step_args(
     style_codes_raw: list[int],
     schedule: dict[str, Any],
     check_steps: tuple[int, ...] = (399, 400, 524, 525),
+    verify_packed_conditioning: bool = True,
 ) -> dict[str, Any]:
-    """Verify exact numeric tensor arguments assembled by `mrt._build_mlxfn_args` at key steps.
+    """Verify exact packed `(1, 1, 21)` conditioning & numeric scalar args at key steps.
 
     Matches `MagentaRTSystemA2AMlxfn._build_graph_args`:
+      - args[0] = packed `(1, 1, 21)` int32 conditioning (`style_12 + audio_8 + role_1 + offset`)
       - args[1] = temperature, args[2] = top_k
       - if signature_has_dad_alpha == 'true': args[3] = dad_alpha, scale_offset = 4 else 3
       - args[scale_offset + 0] = musiccoca, +1 = audio, +2 = role
+    Distinguishes observed float scalar inputs from analytically expected float32 CFG bins.
     """
     from magenta_rt.config import INPUT_SPECTROSTREAM, MUSICCOCA, ROLE, ROLE_NAMES
 
@@ -207,15 +315,27 @@ def verify_mlxfn_step_args(
     num_scales = int(mrt.metadata.get("signature_num_float_scales", 3))
     assert num_scales >= 3, f"Expected >= 3 float CFG scales, got {num_scales}"
     scale_offset = 4 if has_dad else 3
+    token_offset = int(getattr(mrt, "_TOKEN_OFFSET", PACKED_TOKEN_OFFSET))
 
-    style_toks = mrt._style_tokens(style_codes_raw, int(schedule["style_rvq_levels"]))
+    style_k = int(schedule["style_rvq_levels"])
+    style_toks = mrt._style_tokens(style_codes_raw, style_k)
     role_name = str(schedule["role"])
     role_tok = None if role_name.strip().lower() == "auto" else [ROLE_NAMES.index(role_name)]
     cfg_per_frame = schedule["cfg_scales_per_frame"]
     temp = float(schedule["temperature"])
     top_k = int(schedule["top_k"])
 
-    verified: dict[str, dict[str, float]] = {}
+    expected_packed_all = build_expected_packed_conditioning(
+        guitar_tokens=guitar_tokens,
+        style_codes_raw=style_codes_raw,
+        style_rvq_levels=style_k,
+        role=role_name,
+        token_offset=token_offset,
+    )
+
+    verified: dict[str, dict[str, Any]] = {}
+    expected_bins: dict[str, dict[str, int]] = {}
+    packed_by_step: dict[str, list[int]] = {}
     for step in check_steps:
         assert 0 <= step < len(cfg_per_frame), f"Step {step} out of range for schedule"
         cond: dict[str, Any] = {
@@ -226,6 +346,24 @@ def verify_mlxfn_step_args(
             cond[ROLE.key] = role_tok
         cur_cfg = cfg_per_frame[step]
         args = mrt._build_mlxfn_args(cond, cur_cfg, temp, top_k)
+
+        packed_raw = np.asarray(args[0])
+        assert np.issubdtype(packed_raw.dtype, np.integer), (
+            f"step {step}: packed conditioning non-integer dtype {packed_raw.dtype}"
+        )
+        assert tuple(packed_raw.shape) in {(1, 1, PACKED_COND_WIDTH), (1, PACKED_COND_WIDTH)}, (
+            f"step {step}: unexpected packed conditioning shape {packed_raw.shape}"
+        )
+        packed_vec = np.asarray(packed_raw, dtype=np.int32).reshape(PACKED_COND_WIDTH)
+        if verify_packed_conditioning:
+            exp_vec = expected_packed_all[step]
+            if not np.array_equal(packed_vec, exp_vec):
+                bad = int(np.flatnonzero(packed_vec != exp_vec)[0])
+                raise AssertionError(
+                    f"step {step}: packed conditioning mismatch at slot {bad}: "
+                    f"got {int(packed_vec[bad])}, expected {int(exp_vec[bad])}"
+                )
+        packed_by_step[str(step)] = [int(x) for x in packed_vec]
 
         def _scalar(x: Any) -> float:
             return float(np.asarray(x).reshape(-1)[0])
@@ -258,13 +396,19 @@ def verify_mlxfn_step_args(
             "temperature": round(got_temp, 6),
             "top_k": got_topk,
         }
+        expected_bins[str(step)] = expected_cfg_bins(cur_cfg)
 
     return {
         "scale_offset": scale_offset,
+        "token_offset": token_offset,
         "signature_has_dad_alpha": has_dad,
         "signature_num_float_scales": num_scales,
         "checked_steps": list(check_steps),
+        "packed_conditioning_verified": bool(verify_packed_conditioning),
         "verified_args_by_step": verified,
+        "observed_scalars_by_step": verified,
+        "expected_cfg_bins_by_step": expected_bins,
+        "packed_rows_by_step": packed_by_step,
     }
 
 
@@ -562,6 +706,7 @@ class OfflineMlxDriver:
         cache_key_sha256: str,
         miss_reason: str | None,
         reservation_id: str | None = None,
+        worker_session_id: str | None = None,
     ) -> str:
         """Enforce budget and charge a slot BEFORE dispatching MLX (kept spent on failure)."""
         if self.budget_ledger_path is not None:
@@ -584,17 +729,18 @@ class OfflineMlxDriver:
                     raise RuntimeError(f"Duplicate reservation_id in budget ledger: {res_id}")
         # Charge BEFORE invoking the fallible runner so failed/interrupted dispatches still count!
         self.new_renders_used += 1
-        self._append_budget_event(
-            {
-                "reservation_id": res_id,
-                "status": "dispatched",
-                "take_stem": take_stem,
-                "cache_key_sha256": cache_key_sha256,
-                "miss_reason": miss_reason,
-                "slot_number": self.new_renders_used,
-                "timestamp": time.time(),
-            }
-        )
+        ev: dict[str, Any] = {
+            "reservation_id": res_id,
+            "status": "dispatched",
+            "take_stem": take_stem,
+            "cache_key_sha256": cache_key_sha256,
+            "miss_reason": miss_reason,
+            "slot_number": self.new_renders_used,
+            "timestamp": time.time(),
+        }
+        if worker_session_id is not None:
+            ev["worker_session_id"] = str(worker_session_id)
+        self._append_budget_event(ev)
         return res_id
 
     def record_recovered_interruption(
@@ -676,10 +822,91 @@ class OfflineMlxDriver:
         # Key by exact PCM hash so distinct inputs can never collide in memory cache
         key = f"{clip_key}::{sha256_pcm_48k(arr)[:16]}"
         toks = self._get_runner().encode_guitar_tokens(key, arr, mrt)
-        out = np.asarray(toks, dtype=np.int32)
-        assert out.ndim == 2 and out.shape[1] == 8
-        assert int(out.min()) >= 0 and int(out.max()) < CODEBOOK_VOCAB_SIZE
+        raw = np.asarray(toks)
+        assert np.issubdtype(raw.dtype, np.integer), f"Encoder returned non-integer {raw.dtype}"
+        assert raw.ndim == 2 and raw.shape[1] == 8
+        assert int(raw.min()) >= 0 and int(raw.max()) < CODEBOOK_VOCAB_SIZE
+        out = np.asarray(raw, dtype=np.int32)
+        assert np.array_equal(out.astype(np.int64), raw.astype(np.int64))
         return out
+
+    def encode_model_send_fresh(
+        self,
+        model_send_48k: np.ndarray,
+        *,
+        expected_num_frames: int | None = None,
+    ) -> tuple[np.ndarray, float, dict[str, Any]]:
+        """Uncached fresh SpectroStream encode bypassing `_encoded_cache`, with template check.
+
+        Validates the vendored encoder's raw int64 output shape & `[0, 1024)` range BEFORE
+        lossless int32 conversion and asserts `mrt._encoder[1]` template immutability.
+        """
+        arr = np.ascontiguousarray(model_send_48k, dtype=np.float32)
+        assert arr.ndim == 2 and arr.shape[1] == TARGET_CHANNELS
+        assert np.isfinite(arr).all()
+        mrt = self.get_system(DEFAULT_DAD_ALPHA)
+
+        enc_before: str | None = None
+        if getattr(mrt, "_encoder", None) is not None:
+            enc_before = hash_mlx_state_template(mrt._encoder[1])
+
+        t0 = time.perf_counter()
+        if hasattr(mrt, "_encode_stream"):
+            from magenta_rt import audio as mrt_audio
+            from magenta_rt.mlx.system import A2AStreamState
+
+            wf = mrt_audio.Waveform(arr, TARGET_SAMPLE_RATE)
+            fresh_state = A2AStreamState(
+                model_state=list(mrt._initial_state),
+                encoder_state=None,
+                pending_samples=None,
+                encoder_primed=False,
+            )
+            raw_toks = np.asarray(mrt._encode_stream(wf, fresh_state))
+        else:
+            # Test double path: bypass cache via unique ephemeral nonce key
+            nonce_key = f"fresh__{uuid.uuid4().hex}"
+            raw_toks = np.asarray(self._get_runner().encode_guitar_tokens(nonce_key, arr, mrt))
+        elapsed = round(time.perf_counter() - t0, 4)
+
+        enc_after: str | None = None
+        if getattr(mrt, "_encoder", None) is not None:
+            enc_after = hash_mlx_state_template(mrt._encoder[1])
+            if enc_before is not None:
+                assert enc_after == enc_before, (
+                    f"SpectroStream step-encoder initial state template mutated: "
+                    f"{enc_before} != {enc_after}"
+                )
+
+        assert np.issubdtype(raw_toks.dtype, np.integer), (
+            f"Vendored encoder returned non-integer dtype: {raw_toks.dtype}"
+        )
+        assert raw_toks.ndim == 2 and raw_toks.shape[1] == 8, (
+            f"Vendored encoder returned unexpected shape {raw_toks.shape}"
+        )
+        if expected_num_frames is not None:
+            assert int(raw_toks.shape[0]) == int(expected_num_frames), (
+                f"Vendored encoder frame count {raw_toks.shape[0]} != {expected_num_frames}"
+            )
+        min_v = int(raw_toks.min())
+        max_v = int(raw_toks.max())
+        assert min_v >= 0 and max_v < CODEBOOK_VOCAB_SIZE, (
+            f"Vendored encoder tokens out of [0, {CODEBOOK_VOCAB_SIZE}): [{min_v}, {max_v}]"
+        )
+        out_i32 = np.ascontiguousarray(raw_toks, dtype=np.int32)
+        assert np.array_equal(out_i32.astype(np.int64), raw_toks.astype(np.int64)), (
+            "Lossless int64 -> int32 token conversion failed"
+        )
+        meta = {
+            "raw_dtype": str(raw_toks.dtype),
+            "shape": list(out_i32.shape),
+            "tokens_sha256": sha256_array(out_i32),
+            "pcm_sha256": sha256_pcm_48k(arr),
+            "encode_elapsed_sec": elapsed,
+            "encoder_template_sha256": enc_after,
+            "bypassed_encode_cache": True,
+        }
+        return out_i32, elapsed, meta
 
     def build_cache_key(
         self,
@@ -952,6 +1179,8 @@ class OfflineMlxDriver:
         take_stem: str,
         bypass_cache: bool = False,
         reservation_id: str | None = None,
+        worker_session_id: str | None = None,
+        capture_call_trace: bool = False,
     ) -> dict[str, Any]:
         """Render one deterministic batch-1 MLX take -> PCM16 WAV + `(T, 12)` codes."""
         num_frames = int(schedule["num_frames"])
@@ -972,6 +1201,7 @@ class OfflineMlxDriver:
         input_tokens_path = out_dir / f"{take_stem}_input_tokens.npy"
         controls_path = out_dir / f"{take_stem}.controls.jsonl"
         render_cache_path = out_dir / f"{take_stem}.render_cache.json"
+        call_trace_path = (out_dir / f"{take_stem}.call_trace.json") if capture_call_trace else None
 
         # 1. Read-only strict cache check BEFORE writing any file or invoking MLX!
         miss_reason = "bypass_cache"
@@ -998,35 +1228,48 @@ class OfflineMlxDriver:
             cache_key_sha256=cache_info["cache_key_sha256"],
             miss_reason=miss_reason,
             reservation_id=reservation_id,
+            worker_session_id=worker_session_id,
         )
 
         # Catch BaseException (incl. KeyboardInterrupt!) across ALL fallible post-reservation
-        # setup (directory/controls/token writes, runner init), render, output verification, and
-        # sidecar persistence so every charged reservation gets exactly ONE terminal event
-        # ('completed' ONLY after verified artifacts exist on disk; 'failed' on any exception).
+        # setup (directory/controls/token writes, runner init), render, inner-cache rejection,
+        # output verification, call-trace checks, and sidecar persistence so every charged
+        # reservation gets exactly ONE terminal event ('completed' ONLY after verified artifacts
+        # exist on disk; 'failed' on any exception).
+        call_trace_doc: dict[str, Any] | None = None
+        packed_cond_rows: np.ndarray | None = None
+        packed_cond_path: Path | None = None
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_text(controls_path, controls_text)
             _atomic_save_npy(input_tokens_path, toks_8)
 
             runner = self._get_runner()
-            _, q0_ret, _inner_cached, elapsed = runner.render_batch1(
-                mlxfn_name=self.mlxfn_name,
-                dad_alpha=float(schedule["dad_alpha"]),
-                guitar_tokens=toks_8,
-                style=[int(x) for x in style_codes_raw[: int(schedule["style_rvq_levels"])]],
-                role=str(schedule["role"]),
-                cfg_scales=schedule["baseline_cfg"],
-                cfg_scales_per_frame=schedule["cfg_scales_per_frame"],
-                temperature=float(schedule["temperature"]),
-                top_k=int(schedule["top_k"]),
-                seed=int(seed),
-                style_rvq_levels=int(schedule["style_rvq_levels"]),
-                out_wav_path=wav_path,
-                out_q0_path=q0_path,
-                out_all_tokens_path=all_path,
-                overwrite=True,
-            )
+            render_kwargs: dict[str, Any] = {
+                "mlxfn_name": self.mlxfn_name,
+                "dad_alpha": float(schedule["dad_alpha"]),
+                "guitar_tokens": toks_8,
+                "style": [int(x) for x in style_codes_raw[: int(schedule["style_rvq_levels"])]],
+                "role": str(schedule["role"]),
+                "cfg_scales": schedule["baseline_cfg"],
+                "cfg_scales_per_frame": schedule["cfg_scales_per_frame"],
+                "temperature": float(schedule["temperature"]),
+                "top_k": int(schedule["top_k"]),
+                "seed": int(seed),
+                "style_rvq_levels": int(schedule["style_rvq_levels"]),
+                "out_wav_path": wav_path,
+                "out_q0_path": q0_path,
+                "out_all_tokens_path": all_path,
+                "overwrite": True,
+            }
+            if call_trace_path is not None:
+                render_kwargs["out_call_trace_path"] = call_trace_path
+            _, q0_ret, inner_cached, elapsed = runner.render_batch1(**render_kwargs)
+            if bool(inner_cached):
+                raise RuntimeError(
+                    f"Inner runner returned a cached hit (inner_cached=True) on charged "
+                    f"uncached dispatch for {take_stem} (overwrite=True required)."
+                )
             # Strictly verify newly written PCM16 WAV and (T, 12) codebooks on disk
             (
                 disk_pcm,
@@ -1047,8 +1290,31 @@ class OfflineMlxDriver:
                 f"Runner returned q0 differing from on-disk {q0_path}"
             )
 
+            if call_trace_path is not None:
+                assert call_trace_path.is_file(), (
+                    f"Missing required model call trace after render: {call_trace_path}"
+                )
+                call_trace_doc = json.loads(call_trace_path.read_text(encoding="utf-8"))
+                packed_cond_path = call_trace_path.with_suffix(".packed.npy")
+                assert packed_cond_path.is_file(), (
+                    f"Missing required packed conditioning array: {packed_cond_path}"
+                )
+                packed_cond_rows = np.load(packed_cond_path)
+                verify_packed_conditioning_rows(
+                    packed_cond_rows,
+                    guitar_tokens=toks_8,
+                    style_codes_raw=style_codes_raw,
+                    style_rvq_levels=int(schedule["style_rvq_levels"]),
+                    role=str(schedule["role"]),
+                )
+                assert sha256_array(np.asarray(packed_cond_rows, dtype=np.int32)) == str(
+                    call_trace_doc["packed_cond_sha256"]
+                )
+                prng_u32 = call_trace_doc.get("prng_key_u32")
+                assert isinstance(prng_u32, list) and len(prng_u32) == 2
+
             # Persist verified render cache sidecar atomically BEFORE marking ledger completed!
-            cache_sidecar = {
+            cache_sidecar: dict[str, Any] = {
                 "schema": RENDER_CACHE_SCHEMA,
                 "cache_key_sha256": cache_info["cache_key_sha256"],
                 "cache_key_inputs": cache_info["cache_key_inputs"],
@@ -1064,35 +1330,43 @@ class OfflineMlxDriver:
                 "frames": int(disk_pcm.shape[0]),
                 "num_steps_25hz": int(all_codes.shape[0]),
             }
+            if call_trace_path is not None and call_trace_doc is not None and packed_cond_path:
+                cache_sidecar["call_trace_file_sha256"] = sha256_file(call_trace_path)
+                cache_sidecar["packed_cond_file_sha256"] = sha256_file(packed_cond_path)
+                cache_sidecar["packed_cond_sha256"] = str(call_trace_doc["packed_cond_sha256"])
+                cache_sidecar["prng_key_u32"] = list(call_trace_doc["prng_key_u32"])
             atomic_write_json(render_cache_path, cache_sidecar)
         except BaseException as exc:
             # Slot remains permanently spent on failure or interruption (incl. KeyboardInterrupt)!
-            self._append_budget_event(
-                {
-                    "reservation_id": res_id,
-                    "status": "failed",
-                    "take_stem": take_stem,
-                    "cache_key_sha256": cache_info["cache_key_sha256"],
-                    "error_type": type(exc).__name__,
-                    "error_message": str(exc),
-                    "timestamp": time.time(),
-                }
-            )
-            raise
-
-        self._append_budget_event(
-            {
+            fail_ev: dict[str, Any] = {
                 "reservation_id": res_id,
-                "status": "completed",
+                "status": "failed",
                 "take_stem": take_stem,
                 "cache_key_sha256": cache_info["cache_key_sha256"],
-                "elapsed_sec": round(float(elapsed), 3),
+                "error_type": type(exc).__name__,
+                "error_message": str(exc),
                 "timestamp": time.time(),
             }
-        )
+            if worker_session_id is not None:
+                fail_ev["worker_session_id"] = str(worker_session_id)
+            self._append_budget_event(fail_ev)
+            raise
 
-        return {
+        comp_ev: dict[str, Any] = {
             "reservation_id": res_id,
+            "status": "completed",
+            "take_stem": take_stem,
+            "cache_key_sha256": cache_info["cache_key_sha256"],
+            "elapsed_sec": round(float(elapsed), 3),
+            "timestamp": time.time(),
+        }
+        if worker_session_id is not None:
+            comp_ev["worker_session_id"] = str(worker_session_id)
+        self._append_budget_event(comp_ev)
+
+        res_dict: dict[str, Any] = {
+            "reservation_id": res_id,
+            "worker_session_id": worker_session_id,
             "wav_path": wav_path,
             "q0_path": q0_path,
             "all_tokens_path": all_path,
@@ -1113,3 +1387,17 @@ class OfflineMlxDriver:
             "all_codes": all_codes,
             "cache_key": cache_info,
         }
+        if call_trace_path is not None and call_trace_doc is not None and packed_cond_path:
+            res_dict.update(
+                {
+                    "call_trace_path": call_trace_path,
+                    "call_trace_file_sha256": sha256_file(call_trace_path),
+                    "packed_cond_path": packed_cond_path,
+                    "packed_cond_file_sha256": sha256_file(packed_cond_path),
+                    "packed_cond_sha256": str(call_trace_doc["packed_cond_sha256"]),
+                    "packed_cond_rows": np.asarray(packed_cond_rows, dtype=np.int32),
+                    "prng_key_u32": list(call_trace_doc["prng_key_u32"]),
+                    "call_trace": call_trace_doc,
+                }
+            )
+        return res_dict

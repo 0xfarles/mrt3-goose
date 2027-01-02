@@ -363,6 +363,7 @@ class FrontierMlxRunner:
         out_wav_path: Path,
         out_q0_path: Path,
         out_all_tokens_path: Path | None = None,
+        out_call_trace_path: Path | None = None,
         overwrite: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, bool, float]:
         """Batch-1 MLX render with real `state_62` PRNG seeding, schedules, and cache manifest."""
@@ -453,7 +454,8 @@ class FrontierMlxRunner:
         mrt = self.get_system(mlxfn_name, dad_alpha)
         assert mrt._output_tokens, f"{mlxfn_name} was exported without output_tokens=true"
 
-        state, _ = seed_initial_state(mrt._initial_state, seed=seed, batch_size=1)
+        state, prng_idx = seed_initial_state(mrt._initial_state, seed=seed, batch_size=1)
+        prng_key_u32 = [int(x) for x in np.asarray(state[prng_idx], dtype=np.uint32).reshape(-1)]
         fixed_style_toks = (
             None
             if style_tokens_per_frame is not None
@@ -466,10 +468,15 @@ class FrontierMlxRunner:
             return [ROLE_NAMES.index(r_name)]
 
         fixed_role_tok = _encode_role_tok(role) if role_per_frame is None else None
+        has_dad = str(mrt.metadata.get("signature_has_dad_alpha", "false")).lower() == "true"
+        scale_offset = 4 if has_dad else 3
+        trace_checkpoints = {0, 96, 97, 99, 100, max(0, num_frames - 1)}
 
         audio_frames: list[np.ndarray] = []
         q0_tokens: list[int] = []
         all_tokens: list[np.ndarray] = []
+        packed_cond_rows: list[np.ndarray] = []
+        observed_scalars_by_step: dict[str, dict[str, Any]] = {}
         t0 = time.perf_counter()
         for t_idx in range(num_frames):
             conditioning: dict[str, Any] = {
@@ -491,6 +498,28 @@ class FrontierMlxRunner:
                 cfg_scales_per_frame[t_idx] if cfg_scales_per_frame is not None else cfg_scales
             )
             args = mrt._build_mlxfn_args(conditioning, cur_cfg, float(temperature), int(top_k))
+            if out_call_trace_path is not None:
+                packed_row = np.asarray(args[0], dtype=np.int32).reshape(-1)
+                packed_cond_rows.append(packed_row)
+                if t_idx in trace_checkpoints:
+                    observed_scalars_by_step[str(t_idx)] = {
+                        "temperature": round(float(np.asarray(args[1]).reshape(-1)[0]), 6),
+                        "top_k": int(round(float(np.asarray(args[2]).reshape(-1)[0]))),
+                        "dad_alpha": (
+                            round(float(np.asarray(args[3]).reshape(-1)[0]), 6)
+                            if has_dad
+                            else None
+                        ),
+                        "musiccoca": round(
+                            float(np.asarray(args[scale_offset + 0]).reshape(-1)[0]), 6
+                        ),
+                        "audio": round(
+                            float(np.asarray(args[scale_offset + 1]).reshape(-1)[0]), 6
+                        ),
+                        "role": round(
+                            float(np.asarray(args[scale_offset + 2]).reshape(-1)[0]), 6
+                        ),
+                    }
             outputs = mrt._fn(args + state)
             mx.eval(outputs)
             audio_frames.append(np.array(outputs[0]))
@@ -516,6 +545,27 @@ class FrontierMlxRunner:
             assert int(all_arr.min()) >= 0 and int(all_arr.max()) < 1024
             out_all_tokens_path.parent.mkdir(parents=True, exist_ok=True)
             np.save(out_all_tokens_path, all_arr)
+        if out_call_trace_path is not None:
+            packed_arr = np.stack(packed_cond_rows, axis=0).astype(np.int32)
+            packed_npy_path = out_call_trace_path.with_suffix(".packed.npy")
+            out_call_trace_path.parent.mkdir(parents=True, exist_ok=True)
+            np.save(packed_npy_path, packed_arr)
+            atomic_write_json(
+                out_call_trace_path,
+                {
+                    "schema": "mrt3.mlx.call_trace.v1",
+                    "num_frames": num_frames,
+                    "seed": int(seed),
+                    "prng_state_index": int(prng_idx),
+                    "prng_key_u32": prng_key_u32,
+                    "packed_cond_shape": list(packed_arr.shape),
+                    "packed_cond_sha256": _sha256_array(packed_arr),
+                    "packed_cond_npy_name": packed_npy_path.name,
+                    "scale_offset": scale_offset,
+                    "signature_has_dad_alpha": has_dad,
+                    "observed_scalars_by_step": observed_scalars_by_step,
+                },
+            )
         atomic_write_json(meta_path, expected_meta)
         return wav, q0, False, elapsed
 
