@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -282,12 +283,14 @@ class MorphController:
         provenance: dict[str, Any],
         roles_param: str | None,
         morph_sec: float,
+        span_sec: float | None = None,
     ) -> tuple[PushResult, bool, int]:
         """Push stone 1 as a takeover (`owner=roulette`) and run stones 2..N with `if_epoch`."""
         first_emb, first_toks = plan[0]
         total_steps = len(plan)
         first_title = f"Gliding -> {title} (1/{total_steps})"
         with self._bridge.push_lock:
+            first_dispatch = time.monotonic()
             res1 = self._bridge.push_preset_locked(
                 preset_id=MORPH_SLOT_A_ID,
                 title=first_title,
@@ -332,6 +335,8 @@ class MorphController:
                 self._morph_state = {
                     "state": "running",
                     "step": 1,
+                    "span_sec": span_sec,
+                    "dispatch_sec": [0.0],
                     "total": total_steps,
                     "target_preset_id": preset_id,
                     "error": "",
@@ -343,8 +348,17 @@ class MorphController:
             def _run_morph() -> None:
                 last_pushed_slot = MORPH_SLOT_A_ID
                 last_pushed_tokens = first_toks
+                dispatches = [0.0]
                 for idx_off, (s_emb, s_toks) in enumerate(remaining, start=2):
-                    if cancel_ev.wait(step_delay):
+                    # Keep the original per-step wait unless the player chose a first-to-last
+                    # span. Anchor that schedule to the first dispatch, including verification.
+                    delay = step_delay
+                    if span_sec is not None:
+                        interval = span_sec / len(remaining)
+                        deadline = first_dispatch + (idx_off - 1) * interval
+                        # Avoid firing multiple changes back-to-back after a bridge stall.
+                        delay = max(deadline - time.monotonic(), min(0.1, interval / 2))
+                    if cancel_ev.wait(delay):
                         return
                     with self._morph_lock:
                         if self._morph_gen != my_gen:
@@ -386,6 +400,7 @@ class MorphController:
                         with self._morph_lock:
                             if self._morph_gen != my_gen:
                                 return
+                        dispatches.append(round(time.monotonic() - first_dispatch, 4))
                         step_res = self._bridge.push_preset_locked(
                             preset_id=slot_id,
                             title=step_title,
@@ -463,6 +478,8 @@ class MorphController:
                         self._morph_state = {
                             "state": "done" if is_final else "running",
                             "step": idx_off,
+                            "span_sec": span_sec,
+                            "dispatch_sec": list(dispatches),
                             "total": total_steps,
                             "target_preset_id": preset_id,
                             "error": "",

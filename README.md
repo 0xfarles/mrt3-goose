@@ -189,6 +189,8 @@ Because Hello A2A re-reads user preset JSONs (`~/Documents/Magenta/magenta-rt-v3
 
 ### Reusable Two-Module Maven Architecture
 
+For the live pad and rhythm editor in Practice Studio (⌘6), see [Guide Lab](clients/java/guide-lab/README.md). The Java module uses JFugue and a prepared FluidSynth kit. Build it separately from the two console modules below.
+
 `clients/java/` is split cleanly into two Java 21 LTS Maven modules (`mvn clean install` publishes both to `mavenLocal()` so any Java desktop app or music workbench—including [`practice-studio`](https://github.com/0xfarles/practice-studio)—can depend on them directly):
 
 - **`com.mrt3:mrt-core` (headless, zero Swing/AWT deps):** Embedded `MrtBridgeServer` (`127.0.0.1:62422`, with prompt-epoch arbitration), `MrtApi` / `HttpMrtApi` / `FakeMrtApi`, single-worker `MrtDriver` + `LatestOnly` coalescer, `PresetStore`, deterministic `GlideEngine` & `KnobGlideEngine`, `MrtConsoleSnapshot`, and `TriggerTarget` seams for MIDI footswitches / guitar-to-MIDI reactive control.
