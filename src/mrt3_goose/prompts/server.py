@@ -233,6 +233,8 @@ class PromptRouletteApp:
         self._default_smooth_morph = bool(default_smooth_morph)
         self._default_morph_sec = max(0.0, min(30.0, float(default_morph_sec)))
         self._default_morph_steps = max(2, min(12, int(default_morph_steps)))
+        # Session-only target for future Roulette sends from Studio or the browser.
+        self._prompt_span_sec: float | None = None
         self._bridge = BridgeClient(
             bridge_url=self.bridge_url,
             presets_dir=self.presets_dir,
@@ -432,6 +434,18 @@ class PromptRouletteApp:
         """Probe the local Hello A2A bridge (`127.0.0.1:62422/api/status`)."""
         return self._bridge.status().to_dict()
 
+    def set_prompt_span(self, seconds: object) -> None:
+        """None restores the original timing. Never retime an in-flight prompt."""
+        if seconds is None:
+            self._prompt_span_sec = None
+        elif type(seconds) in (int, float) and 1 <= seconds <= 30:
+            self._prompt_span_sec = float(seconds)
+        else:
+            raise ValueError("Expected span_sec from 1 to 30 seconds or null to reset")
+
+    def prompt_span(self) -> dict[str, Any]:
+        return {"ok": True, "span_sec": self._prompt_span_sec}
+
     def send_to_a2a(
         self,
         *,
@@ -449,6 +463,7 @@ class PromptRouletteApp:
         morph_steps: int | None = None,
     ) -> dict[str, Any]:
         """Encode exact 10 s float mix -> write `a2a_presets/<id>.json` -> push & verify live."""
+        span_sec = self._prompt_span_sec if morph_sec is None else None
         self.cancel_active_morph()
         with self._send_lock:
             # Cancel again after acquiring _send_lock to defeat R7 overlapping sends
@@ -551,6 +566,8 @@ class PromptRouletteApp:
                 if morph_steps is None
                 else max(2, min(12, int(morph_steps)))
             )
+            if span_sec is not None:
+                use_morph_sec = span_sec
 
             if status["reachable"] and status["connected"]:
                 roles_param: str | None = None
@@ -587,6 +604,7 @@ class PromptRouletteApp:
                         provenance=provenance,
                         roles_param=roles_param,
                         morph_sec=use_morph_sec,
+                        span_sec=span_sec,
                     )
                 else:
                     push_res = self._morph.push_direct(
@@ -639,6 +657,7 @@ class PromptRouletteApp:
                 "sent_live": sent_live,
                 "morphing": morphing,
                 "morph_steps": morph_step_count,
+                "span_sec": span_sec if morphing else None,
                 "bridge_connected": bool(status["connected"]),
                 "message": msg,
             }
@@ -825,6 +844,10 @@ class _PromptRouletteHandler(BaseHTTPRequestHandler):
             self._send_json(st_payload)
             return
 
+        if path == "/api/prompt_glide":
+            self._send_json(self.server.app.prompt_span())
+            return
+
         if path == "/api/roll":
             try:
                 source = qs.get("source", [SOURCE_DEMIXED_ACCOMP])[0]
@@ -929,6 +952,15 @@ class _PromptRouletteHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             self._send_json(res)
+            return
+
+        if path == "/api/prompt_glide":
+            try:
+                self.server.app.set_prompt_span(body["span_sec"])
+            except (KeyError, ValueError) as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(self.server.app.prompt_span())
             return
 
         if path == "/api/send_a2a":

@@ -479,6 +479,18 @@ def test_demixed_e2e_send_verification_gain_ladder_and_http_guards(tmp_path: Pat
     st_meta, raw_meta = _dispatch("GET", "/api/meta")
     assert st_meta == 200 and json.loads(raw_meta)["summary"]["total_tracks"] == 1
 
+    # Guide Lab changes the length for future sends in this process only.
+    route = "/api/prompt_glide"
+    headers = {"Content-Type": "application/json"}
+    assert json.loads(_dispatch("GET", route)[1])["span_sec"] is None
+    status, raw = _dispatch("POST", route, headers=headers, body=b'{"span_sec":8}')
+    assert status == 200 and json.loads(raw)["span_sec"] == 8
+    for invalid in (b"{}", b'{"span_sec":true}', b'{"span_sec":0}', b'{"span_sec":31}'):
+        assert _dispatch("POST", route, headers=headers, body=invalid)[0] == 400
+    assert json.loads(_dispatch("GET", route)[1])["span_sec"] == 8
+    status, raw = _dispatch("POST", route, headers=headers, body=b'{"span_sec":null}')
+    assert status == 200 and json.loads(raw)["span_sec"] is None
+
     # Bad query float returns 400 JSON instead of crashing handler (B12)
     st_bad, _ = _dispatch("GET", "/api/snippet?track_id=x&start=not_a_float")
     assert st_bad == 400
@@ -616,6 +628,7 @@ def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
     assert r2["morphing"] is True
     assert r2["morph_steps"] >= 3
     assert app.wait_for_morph(timeout=3.0) is True
+    assert app.morph_status()["span_sec"] is None
     morph_seq = pushed_events[1:]
     assert len(morph_seq) == r2["morph_steps"]
     assert morph_seq[0][0] == MORPH_SLOT_A_ID
@@ -623,6 +636,23 @@ def test_send_to_a2a_live_slerp_morph_and_cancellation(tmp_path: Path) -> None:
     assert morph_seq[-1][1] == r2["tokens"]
     t0_path = [tok_quiet[0], *[toks[0] for _, toks, _ in morph_seq]]
     assert all(a < b for a, b in zip(t0_path[:-1], t0_path[1:], strict=True))
+
+    # Rehearse the same route in reverse with a first-to-last span. Resetting the
+    # session while a morph is running must not shorten the already captured plan.
+    app.set_prompt_span(1)
+    slow = app.send_to_a2a(track_id=quiet_id, start_sec=0.0)
+    assert slow["morphing"] and slow["span_sec"] == 1
+    app.set_prompt_span(None)
+    assert app.wait_for_morph(timeout=3.0)
+    timing = app.morph_status()
+    assert timing["span_sec"] == 1 and timing["state"] == "done"
+    assert len(timing["dispatch_sec"]) == slow["morph_steps"]
+    assert timing["dispatch_sec"][0] == 0.0
+    assert timing["dispatch_sec"][-1] >= 0.99
+    app.set_prompt_span(8)
+    explicit = app.send_to_a2a(track_id=loud_id, start_sec=0.0, morph_sec=0.08)
+    assert explicit["span_sec"] is None and app.wait_for_morph(timeout=3.0)
+    app.set_prompt_span(None)
 
     # T1: Real mid-flight cancellation with a 0.2 s step (5 steps / 1.0 s)
     # Block briefly inside stone 2 push while cancelling to verify cancel waits out in-flight push
