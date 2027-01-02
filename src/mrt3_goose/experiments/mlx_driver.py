@@ -43,6 +43,15 @@ from mrt3_goose.experiments.schema import (
     sha256_pcm_48k,
 )
 
+
+def expected_prng_key_u32(seed: int) -> list[int]:
+    """Exact uint32 `(1, 2)` key produced by `mx.random.key(int(seed))` (pure CPU, no MLX)."""
+    s = int(seed)
+    assert not isinstance(seed, bool) and 0 <= s < (1 << 64), (
+        f"MLX uint64 seed out of range: {seed}"
+    )
+    return [int((s >> 32) & 0xFFFFFFFF), int(s & 0xFFFFFFFF)]
+
 RENDER_CACHE_SCHEMA = "mrt3.mlx.render_cache.v1"
 FRAME_HOP_SAMPLES = 1920
 CODEBOOK_VOCAB_SIZE = 1024
@@ -138,6 +147,146 @@ def verify_packed_conditioning_rows(
         "masked_style_slots_packed": [int(x) for x in arr_i32[0, int(style_rvq_levels) : 12]],
         "role_slot_packed": int(arr_i32[0, 20]),
     }
+
+
+def verify_call_trace_against_schedule(
+    *,
+    call_trace_path: Path,
+    guitar_tokens: np.ndarray,
+    style_codes_raw: list[int],
+    schedule: dict[str, Any],
+    expected_seed: int,
+    expected_call_trace_file_sha256: str | None = None,
+    expected_packed_cond_file_sha256: str | None = None,
+) -> tuple[dict[str, Any], Path, np.ndarray]:
+    """Strictly verify call_trace.json + packed.npy against seed, PRNG key, packed rows, & steps.
+
+    Validates native packed array shape and integer dtype before any cast, verifies the observed
+    PRNG key matches `expected_prng_key_u32(expected_seed)`, and verifies all `num_frames` observed
+    scalar rows match the compiled Performance schedule.
+    """
+    ct_path = Path(call_trace_path)
+    assert ct_path.is_file(), f"Missing required model call trace: {ct_path}"
+    if expected_call_trace_file_sha256 is not None:
+        got_ct_sha = sha256_file(ct_path)
+        assert got_ct_sha == str(expected_call_trace_file_sha256), (
+            f"Call trace file digest mismatch for {ct_path}: "
+            f"{got_ct_sha} != {expected_call_trace_file_sha256}"
+        )
+
+    doc = json.loads(ct_path.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict), f"Malformed call trace JSON object: {ct_path}"
+    assert doc.get("schema") == "mrt3.mlx.call_trace.v1", (
+        f"Unexpected call trace schema {doc.get('schema')!r} in {ct_path}"
+    )
+
+    num_frames = int(schedule["num_frames"])
+    raw_nf = doc.get("num_frames")
+    assert isinstance(raw_nf, int) and not isinstance(raw_nf, bool) and raw_nf == num_frames, (
+        f"Call trace num_frames {raw_nf!r} != expected {num_frames}"
+    )
+    raw_seed = doc.get("seed")
+    assert (
+        isinstance(raw_seed, int)
+        and not isinstance(raw_seed, bool)
+        and raw_seed == int(expected_seed)
+    ), f"Call trace seed {raw_seed!r} != expected {int(expected_seed)}"
+
+    prng_u32 = doc.get("prng_key_u32")
+    exp_key = expected_prng_key_u32(int(expected_seed))
+    assert (
+        isinstance(prng_u32, list)
+        and len(prng_u32) == 2
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in prng_u32)
+        and prng_u32 == exp_key
+    ), f"Call trace prng_key_u32 {prng_u32!r} != expected {exp_key} for seed={int(expected_seed)}"
+
+    packed_path = ct_path.with_suffix(".packed.npy")
+    assert packed_path.is_file(), f"Missing required packed conditioning array: {packed_path}"
+    if expected_packed_cond_file_sha256 is not None:
+        got_pk_sha = sha256_file(packed_path)
+        assert got_pk_sha == str(expected_packed_cond_file_sha256), (
+            f"Packed conditioning file digest mismatch for {packed_path}: "
+            f"{got_pk_sha} != {expected_packed_cond_file_sha256}"
+        )
+
+    raw_packed = np.load(packed_path)
+    assert np.issubdtype(raw_packed.dtype, np.integer), (
+        f"Packed conditioning array non-integer dtype {raw_packed.dtype} in {packed_path}"
+    )
+    assert raw_packed.shape == (num_frames, PACKED_COND_WIDTH), (
+        f"Packed conditioning native shape {raw_packed.shape} != "
+        f"({num_frames}, {PACKED_COND_WIDTH}) in {packed_path}"
+    )
+    assert doc.get("packed_cond_shape") == [num_frames, PACKED_COND_WIDTH], (
+        f"Call trace packed_cond_shape {doc.get('packed_cond_shape')!r} != "
+        f"[{num_frames}, {PACKED_COND_WIDTH}]"
+    )
+    verify_packed_conditioning_rows(
+        raw_packed,
+        guitar_tokens=guitar_tokens,
+        style_codes_raw=style_codes_raw,
+        style_rvq_levels=int(schedule["style_rvq_levels"]),
+        role=str(schedule["role"]),
+    )
+    packed_i32 = np.ascontiguousarray(raw_packed, dtype=np.int32)
+    assert sha256_array(packed_i32) == str(doc.get("packed_cond_sha256") or ""), (
+        f"Packed conditioning digest mismatch in {ct_path}"
+    )
+
+    obs = doc.get("observed_scalars_by_step")
+    assert isinstance(obs, dict), f"Missing observed_scalars_by_step dict in {ct_path}"
+    expected_keys = {str(i) for i in range(num_frames)}
+    assert set(obs.keys()) == expected_keys, (
+        f"Call trace observed_scalars_by_step covers {len(obs)} steps, "
+        f"expected exact {num_frames} steps (0..{num_frames - 1})"
+    )
+    obs_sha = doc.get("observed_scalars_sha256")
+    assert isinstance(obs_sha, str) and obs_sha == sha256_json(obs), (
+        f"Call trace observed_scalars_sha256 mismatch in {ct_path}"
+    )
+
+    cfg_per_frame = schedule["cfg_scales_per_frame"]
+    exp_temp = float(schedule["temperature"])
+    exp_topk = int(schedule["top_k"])
+    exp_dad = float(schedule["dad_alpha"])
+    has_dad = bool(doc.get("signature_has_dad_alpha", False))
+
+    for i in range(num_frames):
+        row = obs[str(i)]
+        assert isinstance(row, dict), f"Step {i} observed scalar entry is not a dict"
+        got_temp = row.get("temperature")
+        assert isinstance(got_temp, (int, float)) and not isinstance(got_temp, bool), (
+            f"Step {i} invalid temperature {got_temp!r}"
+        )
+        assert abs(float(got_temp) - exp_temp) <= 1e-5, (
+            f"Step {i} observed temperature {got_temp} != expected {exp_temp}"
+        )
+        got_topk = row.get("top_k")
+        assert (
+            isinstance(got_topk, int)
+            and not isinstance(got_topk, bool)
+            and got_topk == exp_topk
+        ), f"Step {i} observed top_k {got_topk!r} != expected {exp_topk}"
+        got_dad = row.get("dad_alpha")
+        if has_dad or got_dad is not None:
+            assert isinstance(got_dad, (int, float)) and not isinstance(got_dad, bool), (
+                f"Step {i} invalid dad_alpha {got_dad!r}"
+            )
+            assert abs(float(got_dad) - exp_dad) <= 1e-5, (
+                f"Step {i} observed dad_alpha {got_dad} != expected {exp_dad}"
+            )
+        exp_cfg = cfg_per_frame[i]
+        for k in ("musiccoca", "audio", "role"):
+            got_v = row.get(k)
+            assert isinstance(got_v, (int, float)) and not isinstance(got_v, bool), (
+                f"Step {i} invalid CFG scalar {k}={got_v!r}"
+            )
+            assert abs(float(got_v) - float(exp_cfg[k])) <= 1e-5, (
+                f"Step {i} observed {k} scale {got_v} != expected {exp_cfg[k]}"
+            )
+
+    return doc, packed_path, packed_i32
 
 
 def hash_mlx_state_template(state_list: list[Any] | tuple[Any, ...]) -> str:
@@ -1291,27 +1440,15 @@ class OfflineMlxDriver:
             )
 
             if call_trace_path is not None:
-                assert call_trace_path.is_file(), (
-                    f"Missing required model call trace after render: {call_trace_path}"
+                call_trace_doc, packed_cond_path, packed_cond_rows = (
+                    verify_call_trace_against_schedule(
+                        call_trace_path=call_trace_path,
+                        guitar_tokens=toks_8,
+                        style_codes_raw=style_codes_raw,
+                        schedule=schedule,
+                        expected_seed=int(seed),
+                    )
                 )
-                call_trace_doc = json.loads(call_trace_path.read_text(encoding="utf-8"))
-                packed_cond_path = call_trace_path.with_suffix(".packed.npy")
-                assert packed_cond_path.is_file(), (
-                    f"Missing required packed conditioning array: {packed_cond_path}"
-                )
-                packed_cond_rows = np.load(packed_cond_path)
-                verify_packed_conditioning_rows(
-                    packed_cond_rows,
-                    guitar_tokens=toks_8,
-                    style_codes_raw=style_codes_raw,
-                    style_rvq_levels=int(schedule["style_rvq_levels"]),
-                    role=str(schedule["role"]),
-                )
-                assert sha256_array(np.asarray(packed_cond_rows, dtype=np.int32)) == str(
-                    call_trace_doc["packed_cond_sha256"]
-                )
-                prng_u32 = call_trace_doc.get("prng_key_u32")
-                assert isinstance(prng_u32, list) and len(prng_u32) == 2
 
             # Persist verified render cache sidecar atomically BEFORE marking ledger completed!
             cache_sidecar: dict[str, Any] = {
@@ -1334,6 +1471,9 @@ class OfflineMlxDriver:
                 cache_sidecar["call_trace_file_sha256"] = sha256_file(call_trace_path)
                 cache_sidecar["packed_cond_file_sha256"] = sha256_file(packed_cond_path)
                 cache_sidecar["packed_cond_sha256"] = str(call_trace_doc["packed_cond_sha256"])
+                cache_sidecar["observed_scalars_sha256"] = str(
+                    call_trace_doc["observed_scalars_sha256"]
+                )
                 cache_sidecar["prng_key_u32"] = list(call_trace_doc["prng_key_u32"])
             atomic_write_json(render_cache_path, cache_sidecar)
         except BaseException as exc:
@@ -1396,6 +1536,7 @@ class OfflineMlxDriver:
                     "packed_cond_file_sha256": sha256_file(packed_cond_path),
                     "packed_cond_sha256": str(call_trace_doc["packed_cond_sha256"]),
                     "packed_cond_rows": np.asarray(packed_cond_rows, dtype=np.int32),
+                    "observed_scalars_sha256": str(call_trace_doc["observed_scalars_sha256"]),
                     "prng_key_u32": list(call_trace_doc["prng_key_u32"]),
                     "call_trace": call_trace_doc,
                 }

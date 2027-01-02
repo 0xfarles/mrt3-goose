@@ -73,8 +73,8 @@ from mrt3_goose.experiments.mlx_driver import (
     compile_performance_schedule,
     expected_cfg_bins,
     hash_mlx_state_template,
+    verify_call_trace_against_schedule,
     verify_mlxfn_step_args,
-    verify_packed_conditioning_rows,
 )
 from mrt3_goose.experiments.run1 import (
     DEFAULT_PRACTICE_STUDIO_ROOT,
@@ -391,6 +391,8 @@ def compare_warm_reset_pair(
     a1_prng_key_u32: list[int],
     a0_controls_sha256: str,
     a1_controls_sha256: str,
+    a0_observed_scalars: dict[str, dict[str, Any]],
+    a1_observed_scalars: dict[str, dict[str, Any]],
     a0_all_codes: np.ndarray,
     a1_all_codes: np.ndarray,
     a0_pcm: np.ndarray,
@@ -417,9 +419,22 @@ def compare_warm_reset_pair(
     if not ws_match:
         _record_first("worker_session", worker_sessions=worker_sessions)
 
-    tpl_vals = [v for k, v in template_hashes.items() if k.startswith("model_") and v is not None]
+    model_before_vals = [
+        v for k, v in template_hashes.items() if k.startswith("model_before_") and v is not None
+    ]
+    model_after_items = [
+        (k, v)
+        for k, v in template_hashes.items()
+        if k.startswith("model_") and not k.startswith("model_before_")
+    ]
+    model_after_vals = [v for _, v in model_after_items if v is not None]
+    missing_after_when_before_present = bool(model_before_vals) and any(
+        v is None for _, v in model_after_items
+    )
+    all_model_vals = model_before_vals + model_after_vals
+    model_tpl_const = (not missing_after_when_before_present) and (len(set(all_model_vals)) <= 1)
+
     enc_vals = [v for k, v in template_hashes.items() if k.startswith("encoder_") and v is not None]
-    model_tpl_const = len(set(tpl_vals)) <= 1
     enc_tpl_const = len(set(enc_vals)) <= 1
     if not model_tpl_const:
         _record_first("model_initial_state_template", hashes=template_hashes)
@@ -433,6 +448,25 @@ def compare_warm_reset_pair(
     ctrl_eq = str(a0_controls_sha256) == str(a1_controls_sha256)
     if not ctrl_eq:
         _record_first("controls_jsonl", a0_sha=a0_controls_sha256, a1_sha=a1_controls_sha256)
+
+    obs_scalars_eq = (
+        len(a0_observed_scalars) == DISCOVERY_NUM_STEPS
+        and len(a1_observed_scalars) == DISCOVERY_NUM_STEPS
+        and a0_observed_scalars == a1_observed_scalars
+    )
+    if not obs_scalars_eq:
+        mismatch_info: dict[str, Any] = {
+            "a0_steps": len(a0_observed_scalars),
+            "a1_steps": len(a1_observed_scalars),
+        }
+        for step_i in range(DISCOVERY_NUM_STEPS):
+            sk = str(step_i)
+            r0 = a0_observed_scalars.get(sk)
+            r1 = a1_observed_scalars.get(sk)
+            if r0 != r1:
+                mismatch_info = {"step": step_i, "a0": r0, "a1": r1}
+                break
+        _record_first("observed_scalars", **mismatch_info)
 
     inp_eq = bool(np.array_equal(a0_input_tokens, a1_input_tokens))
     if not inp_eq:
@@ -493,6 +527,7 @@ def compare_warm_reset_pair(
         and enc_tpl_const
         and prng_eq
         and ctrl_eq
+        and obs_scalars_eq
         and inp_eq
         and packed_eq
         and codes_eq
@@ -507,6 +542,7 @@ def compare_warm_reset_pair(
         "encoder_template_constant": enc_tpl_const,
         "prng_key_exact": prng_eq,
         "controls_exact": ctrl_eq,
+        "observed_scalars_exact": obs_scalars_eq,
         "input_tokens_exact": inp_eq,
         "packed_conditioning_exact": packed_eq,
         "output_codes_exact": codes_eq,
@@ -531,6 +567,26 @@ def _build_discovery_schedule() -> dict[str, Any]:
             "style_rvq_levels": DEFAULT_STYLE_RVQ_LEVELS,
         }
     )
+
+
+def _resolve_d2_practice_studio_revision(study_dir: Path, ps_root: Path) -> str:
+    """Return the recorded D2 capture Practice Studio revision, falling back to live checkout."""
+    d2_sum_path = Path(study_dir) / "d2_studio_summary.json"
+    if d2_sum_path.is_file():
+        doc = json.loads(d2_sum_path.read_text(encoding="utf-8"))
+        rev = str(doc.get("practice_studio_revision") or "").strip()
+        assert rev, f"Empty practice_studio_revision in {d2_sum_path}"
+        receipts_dir = Path(study_dir) / "mcp_receipts"
+        for arm in DISCOVERY_ARMS:
+            rc_path = receipts_dir / f"arm_{arm.lower()}.json"
+            if rc_path.is_file():
+                rc_doc = json.loads(rc_path.read_text(encoding="utf-8"))
+                assert str(rc_doc.get("practice_studio_revision") or "") == rev, (
+                    f"Practice Studio revision mismatch between {d2_sum_path} ({rev!r}) "
+                    f"and {rc_path} ({rc_doc.get('practice_studio_revision')!r})"
+                )
+        return rev
+    return practice_studio_launcher_revision(ps_root)
 
 
 def build_discovery_dry_run_manifest(
@@ -559,7 +615,7 @@ def build_discovery_dry_run_manifest(
         exp_root, verify_pinned_digest=verify_pinned_prompt_digest
     )
     bundle = verify_staged_discovery_bundle(sdir)
-    expected_rev = practice_studio_launcher_revision(ps_root)
+    expected_rev = _resolve_d2_practice_studio_revision(sdir, ps_root)
 
     # Verify all 5 MCP evidence dirs (surface: "window") & cross-arm sends
     mcp_ev_root = sdir / "drive_evidence" / "mcp"
@@ -810,8 +866,14 @@ def _reconcile_discovery_ledger_with_attempts(
         unmatched.remove(rid)
     assert not unmatched, f"Unbound ledger reservations without attempts: {sorted(unmatched)}"
 
-    # Chronological Gate (all 3: A0, B, A1 completed in same worker) -> Expansion ordering!
-    gate_completed: set[str] = set()
+    # Chronological Gate (strict A0 -> B -> A1 in exact order & same worker) -> Expansion!
+    expected_gate_order = [
+        str(r["trial_id"])
+        for r in sorted(
+            (r for r in plan if int(r["stage"]) == 1), key=lambda x: int(x["order_index"])
+        )
+    ]
+    gate_completed_order: list[str] = []
     gate_worker_sessions: dict[str, str] = {}
     expansion_started = False
     for idx, ev in enumerate(entries, 1):
@@ -821,12 +883,15 @@ def _reconcile_discovery_ledger_with_attempts(
         stage_num = stage_by_stem[stem]
         if st == "dispatched":
             if stage_num == 2:
-                missing_g = sorted(gate_tids - gate_completed)
-                assert not missing_g, (
+                assert gate_completed_order == expected_gate_order, (
                     f"Expansion take {stem!r} (slot {ev.get('slot_number')}, line {idx}) "
-                    f"dispatched before all 3 warm-reset gate takes completed; missing: {missing_g}"
+                    f"dispatched without exact A0 -> B -> A1 gate completion order: "
+                    f"got {gate_completed_order}, expected {expected_gate_order}"
                 )
-                assert len(set(gate_worker_sessions.values())) == 1, (
+                assert (
+                    len(gate_worker_sessions) == len(expected_gate_order)
+                    and len(set(gate_worker_sessions.values())) == 1
+                ), (
                     f"Expansion dispatched without single worker_session_id across gate: "
                     f"{gate_worker_sessions}"
                 )
@@ -835,17 +900,34 @@ def _reconcile_discovery_ledger_with_attempts(
                 assert not expansion_started, (
                     f"Gate take {stem!r} dispatched after expansion already began!"
                 )
+                assert len(gate_completed_order) < len(expected_gate_order), (
+                    f"Extra Stage 1 dispatch {stem!r} after all gate takes completed"
+                )
+                expected_next = expected_gate_order[len(gate_completed_order)]
+                assert tid == expected_next, (
+                    f"Stage 1 gate dispatch out of A0 -> B -> A1 order at line {idx}: "
+                    f"got {tid!r}, expected {expected_next!r}"
+                )
         elif st == "completed" and stage_num == 1:
-            gate_completed.add(tid)
+            assert len(gate_completed_order) < len(expected_gate_order), (
+                f"Extra Stage 1 completion {stem!r} at line {idx}"
+            )
+            expected_next = expected_gate_order[len(gate_completed_order)]
+            assert tid == expected_next, (
+                f"Stage 1 gate completion out of A0 -> B -> A1 order at line {idx}: "
+                f"got {tid!r}, expected {expected_next!r}"
+            )
+            gate_completed_order.append(tid)
             ws = str(ev.get("worker_session_id") or "")
-            if ws:
-                gate_worker_sessions[tid] = ws
+            assert ws, f"Stage 1 gate completion {tid!r} missing worker_session_id at line {idx}"
+            gate_worker_sessions[tid] = ws
 
     return {
         "dispatched": len(dispatched_order),
         "completed": sum(1 for ev in terminal_by_id.values() if ev["status"] == "completed"),
         "failed": sum(1 for ev in terminal_by_id.values() if ev["status"] == "failed"),
         "gate_worker_sessions": gate_worker_sessions,
+        "gate_completed_order": gate_completed_order,
     }
 
 
@@ -895,8 +977,8 @@ def _reconcile_discovery_pending(
     mcp_runs: dict[str, dict[str, Any]],
     runtime_digests: dict[str, Any],
     ps_rev: str,
-) -> list[str]:
-    """Recover `_pending/*.json` markers cleanly (including post-A1 registration recovery!)."""
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Recover `_pending/*.json` markers cleanly (requiring positive post-render template proof)."""
     pending_dir = study_dir / "_pending"
     pending_files = sorted(pending_dir.glob("*.json")) if pending_dir.is_dir() else []
     plan_by_tid = {str(r["trial_id"]): r for r in plan}
@@ -913,6 +995,7 @@ def _reconcile_discovery_pending(
 
     pending_rids: set[str] = set()
     reconciled: list[str] = []
+    recovery_stop: dict[str, Any] | None = None
     renders_root = study_dir / "mlx_renders"
 
     for pfile in pending_files:
@@ -979,7 +1062,7 @@ def _reconcile_discovery_pending(
 
         term_ev = term_by_id.get(rid)
         inp_tok_p = take_dir / f"{take_stem}_input_tokens.npy"
-        # Case 2: Ledger completed -> recover registration without spending any extra slot!
+        # Case 2: Ledger completed -> recover registration ONLY with positive post-render proof!
         if term_ev is not None and term_ev.get("status") == "completed":
             assert inp_tok_p.is_file(), f"Missing input tokens for completed {aid}: {inp_tok_p}"
             toks_8 = _load_strict_int_npy(inp_tok_p, (DISCOVERY_NUM_STEPS, 8))
@@ -996,16 +1079,18 @@ def _reconcile_discovery_pending(
                     f"Completed reservation {rid} for {aid} failed artifact check ({miss_reason})"
                 )
             ct_path = take_dir / f"{take_stem}.call_trace.json"
-            assert ct_path.is_file(), f"Missing call_trace for completed {aid}: {ct_path}"
-            ct_doc = json.loads(ct_path.read_text(encoding="utf-8"))
-            packed_p = ct_path.with_suffix(".packed.npy")
-            packed_arr = _load_strict_packed_npy(packed_p, (DISCOVERY_NUM_STEPS, 21))
-            verify_packed_conditioning_rows(
-                packed_arr,
+            ct_doc, packed_p, _packed_arr = verify_call_trace_against_schedule(
+                call_trace_path=ct_path,
                 guitar_tokens=toks_8,
                 style_codes_raw=[int(x) for x in tr["style_codes_raw"]],
-                style_rvq_levels=DEFAULT_STYLE_RVQ_LEVELS,
-                role=DEFAULT_ROLE,
+                schedule=schedule,
+                expected_seed=int(tr["seed"]),
+            )
+            tpl_before = rec.get("model_template_sha_before")
+            tpl_after = rec.get("model_template_sha_after")
+            tpl_ok_flag = rec.get("post_render_template_check_passed")
+            has_positive_proof = tpl_ok_flag is True and (
+                tpl_before is None or (tpl_after is not None and tpl_after == tpl_before)
             )
             eff_ws = str(term_ev.get("worker_session_id") or ws_id or "")
             catalog.record_attempt(
@@ -1025,13 +1110,14 @@ def _reconcile_discovery_pending(
                         "packed_cond_path": packed_p,
                         "packed_cond_file_sha256": sha256_file(packed_p),
                         "packed_cond_sha256": str(ct_doc["packed_cond_sha256"]),
+                        "observed_scalars_sha256": str(ct_doc["observed_scalars_sha256"]),
                         "prng_key_u32": list(ct_doc["prng_key_u32"]),
                         "call_trace": ct_doc,
                     },
                     encode_meta=dict(rec.get("encode_meta") or {}),
-                    model_template_sha_before=rec.get("model_template_sha_before"),
-                    model_template_sha_after=rec.get("model_template_sha_after")
-                    or rec.get("model_template_sha_before"),
+                    model_template_sha_before=tpl_before,
+                    model_template_sha_after=tpl_after,
+                    post_render_template_check_passed=has_positive_proof,
                     bundle=bundle,
                     mcp_run=mcp_runs[arm],
                     runtime_digests=runtime_digests,
@@ -1042,6 +1128,17 @@ def _reconcile_discovery_pending(
             )
             pfile.unlink(missing_ok=True)
             reconciled.append(aid)
+            if not has_positive_proof and recovery_stop is None:
+                recovery_stop = {
+                    "reason": "missing_or_failed_post_render_template_proof",
+                    "detail": {
+                        "trial_id": tid,
+                        "attempt_id": aid,
+                        "model_template_sha_before": tpl_before,
+                        "model_template_sha_after": tpl_after,
+                        "post_render_template_check_passed": tpl_ok_flag,
+                    },
+                }
             continue
 
         # Case 3: Unresolved dispatched -> resolve once as failed, keeping slot charged
@@ -1085,7 +1182,7 @@ def _reconcile_discovery_pending(
     orphans = sorted(rid for rid in disp_by_id if rid not in term_by_id and rid not in pending_rids)
     if orphans:
         raise RuntimeError(f"Ambiguous discovery ledger state: orphaned reservations {orphans}")
-    return reconciled
+    return reconciled, recovery_stop
 
 
 def _build_completed_discovery_manifest(
@@ -1095,6 +1192,7 @@ def _build_completed_discovery_manifest(
     encode_meta: dict[str, Any],
     model_template_sha_before: str | None,
     model_template_sha_after: str | None,
+    post_render_template_check_passed: bool = True,
     bundle: dict[str, Any],
     mcp_run: dict[str, Any],
     runtime_digests: dict[str, Any],
@@ -1147,6 +1245,7 @@ def _build_completed_discovery_manifest(
         "packed_cond_relpath": relpath_str(rend["packed_cond_path"], repo_root),
         "packed_cond_file_sha256": rend["packed_cond_file_sha256"],
         "packed_cond_sha256": rend["packed_cond_sha256"],
+        "observed_scalars_sha256": rend["observed_scalars_sha256"],
         "prng_key_u32": list(rend["prng_key_u32"]),
         "elapsed_sec": float(rend["elapsed_sec"]),
         "cached": False,
@@ -1158,6 +1257,7 @@ def _build_completed_discovery_manifest(
         "encode_meta": encode_meta,
         "model_template_sha256_before": model_template_sha_before,
         "model_template_sha256_after": model_template_sha_after,
+        "post_render_template_check_passed": bool(post_render_template_check_passed),
         "runtime_digests": runtime_digests,
         "cache_key": rend["cache_key"],
         "drive_evidence": {
@@ -1375,6 +1475,11 @@ def run_discovery_pilot(
                 f"Discovery study {study_id!r} is in a terminal stopped_incomplete state "
                 f"({st_doc.get('stop_reason')}); refusing automatic replay."
             )
+        if st_doc.get("status") == "completed" and not in_progress_marker.exists():
+            raise FileExistsError(
+                f"Discovery study {study_id!r} is already completed and published "
+                "(no _in_progress.json marker); use --verify-only for read-only verification."
+            )
 
     t0 = time.perf_counter()
     with StudyExecutionLock(sdir, study_id=study_id):
@@ -1382,7 +1487,7 @@ def run_discovery_pilot(
             exp_root, verify_pinned_digest=verify_pinned_prompt_digest
         )
         bundle = verify_staged_discovery_bundle(sdir)
-        ps_rev = practice_studio_launcher_revision(ps_root)
+        ps_rev = _resolve_d2_practice_studio_revision(sdir, ps_root)
 
         # Preflight ALL 5 MCP Drive evidence runs BEFORE warming the MLX model!
         mcp_ev_root = sdir / "drive_evidence" / "mcp"
@@ -1466,7 +1571,7 @@ def run_discovery_pilot(
         catalog.register_study(study_id, design_payload)
         catalog.write_trials(study_id, plan)
 
-        _reconcile_discovery_pending(
+        _reconciled_ids, recovery_stop = _reconcile_discovery_pending(
             study_dir=sdir,
             study_id=study_id,
             catalog=catalog,
@@ -1488,6 +1593,55 @@ def run_discovery_pilot(
             require_non_empty=False,
         )
         driver.new_renders_used = max(driver.new_renders_used, pre_stats["dispatched"])
+
+        if recovery_stop is not None:
+            stopped = _write_stopped_state(
+                study_dir=sdir,
+                study_id=study_id,
+                reason=str(recovery_stop["reason"]),
+                detail=dict(recovery_stop.get("detail") or {}),
+                budget_stats=pre_stats,
+            )
+            in_progress_marker.unlink(missing_ok=True)
+            return {
+                "study_id": study_id,
+                "study_status": "stopped_incomplete",
+                "stop_reason": stopped["stop_reason"],
+                "budget_used": int(pre_stats["dispatched"]),
+                "takes_completed": int(pre_stats["completed"]),
+            }
+
+        # Any previously completed attempt lacking positive template proof MUST stop expansion!
+        for tr_chk in plan:
+            found_chk = _find_completed_attempt(sdir, str(tr_chk["trial_id"]))
+            if found_chk is None:
+                continue
+            aid_chk, doc_chk = found_chk
+            tb = doc_chk.get("model_template_sha256_before")
+            ta = doc_chk.get("model_template_sha256_after")
+            ok_flag = doc_chk.get("post_render_template_check_passed")
+            if ok_flag is not True or (tb is not None and (ta is None or ta != tb)):
+                stopped = _write_stopped_state(
+                    study_dir=sdir,
+                    study_id=study_id,
+                    reason="missing_or_failed_post_render_template_proof",
+                    detail={
+                        "trial_id": str(tr_chk["trial_id"]),
+                        "attempt_id": aid_chk,
+                        "model_template_sha_before": tb,
+                        "model_template_sha_after": ta,
+                        "post_render_template_check_passed": ok_flag,
+                    },
+                    budget_stats=pre_stats,
+                )
+                in_progress_marker.unlink(missing_ok=True)
+                return {
+                    "study_id": study_id,
+                    "study_status": "stopped_incomplete",
+                    "stop_reason": stopped["stop_reason"],
+                    "budget_used": int(pre_stats["dispatched"]),
+                    "takes_completed": int(pre_stats["completed"]),
+                }
 
         # CRITICAL: Check whether a prior process died midway through the 3-take warm-reset gate!
         gate_rows = [r for r in plan if int(r["stage"]) == 1]
@@ -1542,9 +1696,11 @@ def run_discovery_pilot(
         attempt_id_by_trial: dict[str, str] = {}
         input_tokens_by_trial: dict[str, np.ndarray] = {}
         packed_rows_by_trial: dict[str, np.ndarray] = {}
+        observed_scalars_by_trial: dict[str, dict[str, dict[str, Any]]] = {}
         prng_key_by_trial: dict[str, list[int]] = {}
         worker_session_by_trial: dict[str, str] = {}
         template_hashes_gate: dict[str, str | None] = {}
+        verified_t_vs_pk: dict[str, dict[str, Any]] = {}
         # arm -> tokens_sha256 for distinct-guide collapse check
         distinct_arm_token_sha: dict[str, str] = {}
         per_take_timings: list[dict[str, Any]] = []
@@ -1560,6 +1716,101 @@ def run_discovery_pilot(
                 stage_timings=extra,
             )
             return cum
+
+        def _check_post_take_invariants(
+            tr: dict[str, Any], rend: dict[str, Any]
+        ) -> dict[str, Any] | None:
+            """Fail fast on full-scale overload or T-vs-PK prefix mismatch as soon as known."""
+            tid = str(tr["trial_id"])
+            peak_lin = float(np.max(np.abs(rend["disk_pcm"])))
+            if peak_lin >= 1.0:
+                peak_dbfs = round(float(20.0 * np.log10(peak_lin)), 4)
+                st_cur = _reconcile_discovery_ledger_with_attempts(
+                    study_dir=sdir,
+                    ledger_path=budget_ledger,
+                    plan=plan,
+                    max_new_renders=int(max_new_renders),
+                    require_non_empty=True,
+                )
+                return _write_stopped_state(
+                    study_dir=sdir,
+                    study_id=study_id,
+                    reason="hazardous_overload_peak_detected",
+                    detail={
+                        "trial_id": tid,
+                        "peak_linear": round(peak_lin, 6),
+                        "peak_dbfs": peak_dbfs,
+                    },
+                    budget_stats=st_cur,
+                )
+
+            for ctx_id in ("ctx_I", "ctx_II"):
+                if ctx_id in verified_t_vs_pk:
+                    continue
+                tid_pk = f"{study_id}__{ctx_id}__PK"
+                tid_t = f"{study_id}__{ctx_id}__T"
+                if tid_pk not in renders_by_trial or tid_t not in renders_by_trial:
+                    continue
+                toks_pk = input_tokens_by_trial[tid_pk]
+                toks_t = input_tokens_by_trial[tid_t]
+                diffs_pk_t = np.flatnonzero(np.any(toks_pk != toks_t, axis=1))
+                if diffs_pk_t.size == 0:
+                    st_cur = _reconcile_discovery_ledger_with_attempts(
+                        study_dir=sdir,
+                        ledger_path=budget_ledger,
+                        plan=plan,
+                        max_new_renders=int(max_new_renders),
+                        require_non_empty=True,
+                    )
+                    return _write_stopped_state(
+                        study_dir=sdir,
+                        study_id=study_id,
+                        reason="t_vs_pk_input_tokens_never_diverged",
+                        detail={"context_id": ctx_id, "tid_pk": tid_pk, "tid_t": tid_t},
+                        budget_stats=st_cur,
+                    )
+                d_step = int(diffs_pk_t[0])
+                codes_ok = bool(
+                    np.array_equal(
+                        renders_by_trial[tid_pk]["all_codes"][:d_step],
+                        renders_by_trial[tid_t]["all_codes"][:d_step],
+                    )
+                )
+                pcm_end = d_step * FRAME_HOP_SAMPLES
+                pcm_ok = bool(
+                    np.array_equal(
+                        renders_by_trial[tid_pk]["disk_pcm"][:pcm_end],
+                        renders_by_trial[tid_t]["disk_pcm"][:pcm_end],
+                    )
+                )
+                if not (codes_ok and pcm_ok):
+                    st_cur = _reconcile_discovery_ledger_with_attempts(
+                        study_dir=sdir,
+                        ledger_path=budget_ledger,
+                        plan=plan,
+                        max_new_renders=int(max_new_renders),
+                        require_non_empty=True,
+                    )
+                    return _write_stopped_state(
+                        study_dir=sdir,
+                        study_id=study_id,
+                        reason="t_vs_pk_prefix_mismatch",
+                        detail={
+                            "context_id": ctx_id,
+                            "first_diff_step": d_step,
+                            "pcm_prefix_frames": pcm_end,
+                            "codes_prefix_exact": codes_ok,
+                            "pcm_prefix_exact": pcm_ok,
+                        },
+                        budget_stats=st_cur,
+                    )
+                verified_t_vs_pk[ctx_id] = {
+                    "first_diff_step": d_step,
+                    "pcm_prefix_frames": pcm_end,
+                    "codes_prefix_exact": True,
+                    "pcm_prefix_exact": True,
+                }
+            return None
 
         def _load_existing_completed(tr: dict[str, Any]) -> dict[str, Any] | None:
             tid = str(tr["trial_id"])
@@ -1585,17 +1836,34 @@ def run_discovery_pilot(
                     f"Existing completed discovery attempt {aid} failed verification ({miss})"
                 )
             ct_path = take_dir / f"{take_stem}.call_trace.json"
-            ct_doc = json.loads(ct_path.read_text(encoding="utf-8"))
-            packed_arr = _load_strict_packed_npy(
-                ct_path.with_suffix(".packed.npy"), (DISCOVERY_NUM_STEPS, 21)
+            ct_doc, _packed_p, packed_arr = verify_call_trace_against_schedule(
+                call_trace_path=ct_path,
+                guitar_tokens=toks_8,
+                style_codes_raw=[int(x) for x in tr["style_codes_raw"]],
+                schedule=schedule,
+                expected_seed=int(tr["seed"]),
+                expected_call_trace_file_sha256=str(att_doc["call_trace_file_sha256"]),
+                expected_packed_cond_file_sha256=str(att_doc["packed_cond_file_sha256"]),
             )
             attempt_id_by_trial[tid] = aid
             renders_by_trial[tid] = rend
             input_tokens_by_trial[tid] = toks_8
             packed_rows_by_trial[tid] = packed_arr
+            observed_scalars_by_trial[tid] = ct_doc["observed_scalars_by_step"]
             prng_key_by_trial[tid] = list(ct_doc["prng_key_u32"])
             worker_session_by_trial[tid] = str(att_doc.get("worker_session_id") or "")
             distinct_arm_token_sha.setdefault(str(tr["arm"]), sha256_array(toks_8))
+            if tr.get("gate_role"):
+                grole = str(tr["gate_role"])
+                template_hashes_gate[f"model_before_{grole}"] = att_doc.get(
+                    "model_template_sha256_before"
+                )
+                template_hashes_gate[f"model_{grole}"] = att_doc.get(
+                    "model_template_sha256_after"
+                )
+                template_hashes_gate[f"encoder_{grole}"] = (
+                    att_doc.get("encode_meta") or {}
+                ).get("encoder_template_sha256")
             return rend
 
         def _execute_take(
@@ -1604,6 +1872,9 @@ def run_discovery_pilot(
             """Run one fresh uncached encode + render, or return `(None, stopped_doc)` on stop."""
             existing_r = _load_existing_completed(tr)
             if existing_r is not None:
+                stopped_post = _check_post_take_invariants(tr, existing_r)
+                if stopped_post is not None:
+                    return None, stopped_post
                 return existing_r, None
 
             tid = str(tr["trial_id"])
@@ -1705,24 +1976,22 @@ def run_discovery_pilot(
             )["cache_key_sha256"]
             res_id = f"slot_{int(time.time())}_{uuid.uuid4().hex[:8]}"
             pending_file = sdir / "_pending" / f"{tid}__{aid}.json"
-            atomic_write_json(
-                pending_file,
-                {
-                    "study_id": study_id,
-                    "trial_id": tid,
-                    "attempt_id": aid,
-                    "context_id": tr["context_id"],
-                    "arm": arm,
-                    "seed": seed,
-                    "take_stem": take_stem,
-                    "cache_key_sha256": expected_ckey,
-                    "reservation_id": res_id,
-                    "worker_session_id": worker_session_id,
-                    "encode_meta": enc_meta,
-                    "model_template_sha_before": tpl_before,
-                    "started_at": time.time(),
-                },
-            )
+            pending_payload: dict[str, Any] = {
+                "study_id": study_id,
+                "trial_id": tid,
+                "attempt_id": aid,
+                "context_id": tr["context_id"],
+                "arm": arm,
+                "seed": seed,
+                "take_stem": take_stem,
+                "cache_key_sha256": expected_ckey,
+                "reservation_id": res_id,
+                "worker_session_id": worker_session_id,
+                "encode_meta": enc_meta,
+                "model_template_sha_before": tpl_before,
+                "started_at": time.time(),
+            }
+            atomic_write_json(pending_file, pending_payload)
             try:
                 rend = driver.render_take(
                     guitar_tokens=toks_8,
@@ -1741,11 +2010,15 @@ def run_discovery_pilot(
                     if hasattr(mrt, "_initial_state") and mrt._initial_state is not None
                     else None
                 )
-                if pristine_model_tpl_sha is not None and tpl_after != pristine_model_tpl_sha:
-                    raise RuntimeError(
-                        f"Model initial_state template mutated after {tid}: "
-                        f"{pristine_model_tpl_sha} != {tpl_after}"
-                    )
+                tpl_check_passed = bool(
+                    pristine_model_tpl_sha is None or tpl_after == pristine_model_tpl_sha
+                )
+                # Persist observed post-render check BEFORE recording or treating as recoverable!
+                pending_payload["model_template_sha_after"] = tpl_after
+                pending_payload["post_render_template_check_passed"] = tpl_check_passed
+                pending_payload["post_render_template_checked_at"] = time.time()
+                atomic_write_json(pending_file, pending_payload)
+
                 catalog.record_attempt(
                     study_id=study_id,
                     trial_id=tid,
@@ -1756,6 +2029,7 @@ def run_discovery_pilot(
                         encode_meta=enc_meta,
                         model_template_sha_before=tpl_before,
                         model_template_sha_after=tpl_after,
+                        post_render_template_check_passed=tpl_check_passed,
                         bundle=bundle,
                         mcp_run=mcp_runs[arm],
                         runtime_digests=runtime_digests,
@@ -1806,10 +2080,12 @@ def run_discovery_pilot(
             renders_by_trial[tid] = rend
             input_tokens_by_trial[tid] = toks_8
             packed_rows_by_trial[tid] = rend["packed_cond_rows"]
+            observed_scalars_by_trial[tid] = rend["call_trace"]["observed_scalars_by_step"]
             prng_key_by_trial[tid] = list(rend["prng_key_u32"])
             worker_session_by_trial[tid] = worker_session_id
             if tr.get("gate_role"):
                 grole = str(tr["gate_role"])
+                template_hashes_gate[f"model_before_{grole}"] = tpl_before
                 template_hashes_gate[f"model_{grole}"] = tpl_after
                 template_hashes_gate[f"encoder_{grole}"] = enc_meta.get("encoder_template_sha256")
             per_take_timings.append(
@@ -1823,6 +2099,31 @@ def run_discovery_pilot(
                 }
             )
             _persist_timings()
+
+            if not tpl_check_passed:
+                st_cur = _reconcile_discovery_ledger_with_attempts(
+                    study_dir=sdir,
+                    ledger_path=budget_ledger,
+                    plan=plan,
+                    max_new_renders=int(max_new_renders),
+                    require_non_empty=True,
+                )
+                return None, _write_stopped_state(
+                    study_dir=sdir,
+                    study_id=study_id,
+                    reason="model_initial_state_template_mutated",
+                    detail={
+                        "trial_id": tid,
+                        "attempt_id": aid,
+                        "model_template_sha_before": tpl_before,
+                        "model_template_sha_after": tpl_after,
+                    },
+                    budget_stats=st_cur,
+                )
+
+            stopped_post = _check_post_take_invariants(tr, rend)
+            if stopped_post is not None:
+                return None, stopped_post
             return rend, None
 
         # --- STAGE 1: Warm-Reset Determinism Gate (A0 -> B -> A1) ---
@@ -1844,13 +2145,15 @@ def run_discovery_pilot(
             tid_b = str(gate_rows[1]["trial_id"])
             tid_a1 = str(gate_rows[2]["trial_id"])
 
-            # Verify B independently against its own planned guide (K), style (B3), & seed (1337)!
-            verify_packed_conditioning_rows(
-                packed_rows_by_trial[tid_b],
+            # Verify B independently against its own planned guide (K), style (B3), seed & scalars!
+            b_take_dir = _discovery_take_dir(renders_root, gate_rows[1])
+            b_take_stem = _discovery_take_stem(gate_rows[1])
+            verify_call_trace_against_schedule(
+                call_trace_path=b_take_dir / f"{b_take_stem}.call_trace.json",
                 guitar_tokens=input_tokens_by_trial[tid_b],
                 style_codes_raw=[int(x) for x in gate_rows[1]["style_codes_raw"]],
-                style_rvq_levels=DEFAULT_STYLE_RVQ_LEVELS,
-                role=DEFAULT_ROLE,
+                schedule=schedule,
+                expected_seed=int(gate_rows[1]["seed"]),
             )
 
             # Populate gate template hashes for recovered A0/B/A1 if loaded from disk
@@ -1861,6 +2164,9 @@ def run_discovery_pilot(
                     g_aid = attempt_id_by_trial[g_tid]
                     g_mf = json.loads(
                         (sdir / "attempts" / g_tid / g_aid / "manifest.json").read_text("utf-8")
+                    )
+                    template_hashes_gate[f"model_before_{grole}"] = g_mf.get(
+                        "model_template_sha256_before"
                     )
                     template_hashes_gate[f"model_{grole}"] = g_mf.get("model_template_sha256_after")
                     template_hashes_gate[f"encoder_{grole}"] = (
@@ -1876,6 +2182,8 @@ def run_discovery_pilot(
                 a1_prng_key_u32=prng_key_by_trial[tid_a1],
                 a0_controls_sha256=str(renders_by_trial[tid_a0]["controls_sha256"]),
                 a1_controls_sha256=str(renders_by_trial[tid_a1]["controls_sha256"]),
+                a0_observed_scalars=observed_scalars_by_trial[tid_a0],
+                a1_observed_scalars=observed_scalars_by_trial[tid_a1],
                 a0_all_codes=renders_by_trial[tid_a0]["all_codes"],
                 a1_all_codes=renders_by_trial[tid_a1]["all_codes"],
                 a0_pcm=renders_by_trial[tid_a0]["disk_pcm"],
@@ -2011,44 +2319,17 @@ def run_discovery_pilot(
                     }
                 )
 
-            # T vs PK exact prefix ([0, d) codes & [0, d*1920) PCM16) + T vs P codec tail
-            t_vs_pk: dict[str, dict[str, Any]] = {}
+            # T vs PK already verified fail-fast as each pair arrived; collect T vs P codec tail
+            assert set(verified_t_vs_pk.keys()) == {"ctx_I", "ctx_II"}, (
+                f"Expected verified T vs PK prefix checks for both contexts, got {verified_t_vs_pk}"
+            )
+            t_vs_pk: dict[str, dict[str, Any]] = dict(verified_t_vs_pk)
             t_vs_p: dict[str, dict[str, Any]] = {}
             for ctx_id in ("ctx_I", "ctx_II"):
-                tid_pk = f"{study_id}__{ctx_id}__PK"
                 tid_t = f"{study_id}__{ctx_id}__T"
                 tid_p = f"{study_id}__{ctx_id}__P"
-                toks_pk = input_tokens_by_trial[tid_pk]
                 toks_t = input_tokens_by_trial[tid_t]
                 toks_p = input_tokens_by_trial[tid_p]
-
-                diffs_pk_t = np.flatnonzero(np.any(toks_pk != toks_t, axis=1))
-                assert diffs_pk_t.size > 0, f"{ctx_id}: T and PK input tokens never diverged!"
-                d_step = int(diffs_pk_t[0])
-                codes_ok = bool(
-                    np.array_equal(
-                        renders_by_trial[tid_pk]["all_codes"][:d_step],
-                        renders_by_trial[tid_t]["all_codes"][:d_step],
-                    )
-                )
-                pcm_end = d_step * FRAME_HOP_SAMPLES
-                pcm_ok = bool(
-                    np.array_equal(
-                        renders_by_trial[tid_pk]["disk_pcm"][:pcm_end],
-                        renders_by_trial[tid_t]["disk_pcm"][:pcm_end],
-                    )
-                )
-                assert codes_ok and pcm_ok, (
-                    f"{ctx_id}: T vs PK prefix mismatch before step {d_step} "
-                    f"(codes_ok={codes_ok}, pcm_ok={pcm_ok})"
-                )
-                t_vs_pk[ctx_id] = {
-                    "first_diff_step": d_step,
-                    "pcm_prefix_frames": pcm_end,
-                    "codes_prefix_exact": True,
-                    "pcm_prefix_exact": True,
-                }
-
                 diffs_p_t = np.flatnonzero(np.any(toks_p != toks_t, axis=1))
                 last_diff_p_t = int(diffs_p_t[-1]) if diffs_p_t.size else None
                 t_vs_p[ctx_id] = {
@@ -2265,9 +2546,11 @@ def verify_published_discovery_study(
         )
 
     catalog = ExperimentCatalog(exp_root, repo_root=root, read_only=True)
+    schedule = _build_discovery_schedule()
     att_id_by_trial: dict[str, str] = {}
     input_tokens_by_trial: dict[str, np.ndarray] = {}
     packed_by_trial: dict[str, np.ndarray] = {}
+    observed_scalars_by_trial: dict[str, dict[str, dict[str, Any]]] = {}
     codes_by_trial: dict[str, np.ndarray] = {}
     pcm_by_trial: dict[str, np.ndarray] = {}
     att_by_trial: dict[str, dict[str, Any]] = {}
@@ -2280,6 +2563,16 @@ def verify_published_discovery_study(
             aid, att = found
             att_id_by_trial[tid] = aid
             att_by_trial[tid] = att
+
+            assert att.get("post_render_template_check_passed") is True, (
+                f"Attempt {aid} missing positive post_render_template_check_passed proof"
+            )
+            tb = att.get("model_template_sha256_before")
+            ta = att.get("model_template_sha256_after")
+            if tb is not None:
+                assert ta is not None and ta == tb, (
+                    f"Attempt {aid} model template mismatch: before={tb}, after={ta}"
+                )
 
             ctrl_p = (root / str(att["replay_recipe"]["controls_relpath"])).resolve()
             _verify_controls_jsonl_file(
@@ -2294,6 +2587,9 @@ def verify_published_discovery_study(
             assert sha256_file(wav_p) == str(att["wav_file_sha256"])
             pcm, sr = read_audio_stereo_48k(wav_p)
             assert sr == TARGET_SAMPLE_RATE and sha256_pcm_48k(pcm) == str(att["pcm_sha256"])
+            assert float(np.max(np.abs(pcm))) < 1.0, (
+                f"Completed attempt {aid} has hazardous full-scale peak >= 0 dBFS"
+            )
 
             codes = _load_strict_int_npy(
                 (root / str(att["tokens_relpath"])).resolve(), (DISCOVERY_NUM_STEPS, 12)
@@ -2303,17 +2599,21 @@ def verify_published_discovery_study(
                 (root / str(att["input_tokens_relpath"])).resolve(), (DISCOVERY_NUM_STEPS, 8)
             )
             assert sha256_array(inp_toks) == str(att["guitar_tokens_sha256"])
-            packed = _load_strict_packed_npy(
-                (root / str(att["packed_cond_relpath"])).resolve(), (DISCOVERY_NUM_STEPS, 21)
-            )
-            verify_packed_conditioning_rows(
-                packed,
+
+            ct_p = (root / str(att["call_trace_relpath"])).resolve()
+            ct_doc, packed_p, packed = verify_call_trace_against_schedule(
+                call_trace_path=ct_p,
                 guitar_tokens=inp_toks,
                 style_codes_raw=[int(x) for x in tr["style_codes_raw"]],
-                style_rvq_levels=DEFAULT_STYLE_RVQ_LEVELS,
-                role=DEFAULT_ROLE,
+                schedule=schedule,
+                expected_seed=int(tr["seed"]),
+                expected_call_trace_file_sha256=str(att["call_trace_file_sha256"]),
+                expected_packed_cond_file_sha256=str(att["packed_cond_file_sha256"]),
             )
+            assert packed_p.resolve() == (root / str(att["packed_cond_relpath"])).resolve()
             assert sha256_array(packed) == str(att["packed_cond_sha256"])
+            assert list(ct_doc["prng_key_u32"]) == list(att["prng_key_u32"])
+            assert str(ct_doc["observed_scalars_sha256"]) == str(att["observed_scalars_sha256"])
 
             akey = make_analysis_key(study_id, tid, aid, EXTRACTOR_VERSION)
             an_row = conn.execute(
@@ -2329,13 +2629,17 @@ def verify_published_discovery_study(
 
             input_tokens_by_trial[tid] = inp_toks
             packed_by_trial[tid] = packed
+            observed_scalars_by_trial[tid] = ct_doc["observed_scalars_by_step"]
             codes_by_trial[tid] = codes
             pcm_by_trial[tid] = pcm
 
-        # Re-verify Warm-Reset Gate (A0 vs A1 only + shared worker/templates across A0, B, A1)
+        # Re-verify Warm-Reset Gate (A0 vs A1 + shared worker/templates across A0 -> B -> A1)
         tid_a0 = str(disk_trials[0]["trial_id"])
         tid_b = str(disk_trials[1]["trial_id"])
         tid_a1 = str(disk_trials[2]["trial_id"])
+        assert budget_stats.get("gate_completed_order") == [tid_a0, tid_b, tid_a1], (
+            f"Gate completed order mismatch: {budget_stats.get('gate_completed_order')}"
+        )
         wrg_re = compare_warm_reset_pair(
             a0_input_tokens=input_tokens_by_trial[tid_a0],
             a1_input_tokens=input_tokens_by_trial[tid_a1],
@@ -2345,6 +2649,8 @@ def verify_published_discovery_study(
             a1_prng_key_u32=list(att_by_trial[tid_a1]["prng_key_u32"]),
             a0_controls_sha256=str(att_by_trial[tid_a0]["controls_sha256"]),
             a1_controls_sha256=str(att_by_trial[tid_a1]["controls_sha256"]),
+            a0_observed_scalars=observed_scalars_by_trial[tid_a0],
+            a1_observed_scalars=observed_scalars_by_trial[tid_a1],
             a0_all_codes=codes_by_trial[tid_a0],
             a1_all_codes=codes_by_trial[tid_a1],
             a0_pcm=pcm_by_trial[tid_a0],
@@ -2357,21 +2663,48 @@ def verify_published_discovery_study(
                 "A1": str(att_by_trial[tid_a1].get("worker_session_id") or ""),
             },
             template_hashes={
-                "model_A0": att_by_trial[tid_a0].get("model_template_sha256_after"),
-                "model_B": att_by_trial[tid_b].get("model_template_sha256_after"),
-                "model_A1": att_by_trial[tid_a1].get("model_template_sha256_after"),
-                "encoder_A0": (att_by_trial[tid_a0].get("encode_meta") or {}).get(
+                "model_before_A0_cold": att_by_trial[tid_a0].get("model_template_sha256_before"),
+                "model_A0_cold": att_by_trial[tid_a0].get("model_template_sha256_after"),
+                "model_before_B_stress": att_by_trial[tid_b].get("model_template_sha256_before"),
+                "model_B_stress": att_by_trial[tid_b].get("model_template_sha256_after"),
+                "model_before_A1_warm_repeat": att_by_trial[tid_a1].get(
+                    "model_template_sha256_before"
+                ),
+                "model_A1_warm_repeat": att_by_trial[tid_a1].get("model_template_sha256_after"),
+                "encoder_A0_cold": (att_by_trial[tid_a0].get("encode_meta") or {}).get(
                     "encoder_template_sha256"
                 ),
-                "encoder_B": (att_by_trial[tid_b].get("encode_meta") or {}).get(
+                "encoder_B_stress": (att_by_trial[tid_b].get("encode_meta") or {}).get(
                     "encoder_template_sha256"
                 ),
-                "encoder_A1": (att_by_trial[tid_a1].get("encode_meta") or {}).get(
+                "encoder_A1_warm_repeat": (att_by_trial[tid_a1].get("encode_meta") or {}).get(
                     "encoder_template_sha256"
                 ),
             },
         )
+        wrg_re["b_verified_independently"] = True
+        wrg_re["b_trial_id"] = tid_b
+        wrg_re["a0_trial_id"] = tid_a0
+        wrg_re["a1_trial_id"] = tid_a1
         assert wrg_re["passed"] is True, f"Warm-reset gate failed verification: {wrg_re}"
+
+        # Re-verify warm_reset_gate.json on disk & SQLite against recomputed gate report!
+        wrg_disk_path = sdir / "warm_reset_gate.json"
+        assert wrg_disk_path.is_file(), f"Missing warm_reset_gate.json: {wrg_disk_path}"
+        wrg_disk = json.loads(wrg_disk_path.read_text(encoding="utf-8"))
+        assert canonical_json_bytes(wrg_disk) == canonical_json_bytes(wrg_re), (
+            "On-disk warm_reset_gate.json disagrees with independently recomputed gate result"
+        )
+        wrg_cmp_key = make_comparison_key(
+            study_id, "warm_reset_determinism_gate", EXTRACTOR_VERSION
+        )
+        wrg_row = conn.execute(
+            "SELECT payload_json FROM comparisons WHERE comparison_key = ?", (wrg_cmp_key,)
+        ).fetchone()
+        assert wrg_row is not None, "Missing warm_reset_determinism_gate comparison in SQLite"
+        assert canonical_json_bytes(wrg_re) == canonical_json_bytes(
+            json.loads(wrg_row["payload_json"])["payload"]
+        ), "SQLite warm_reset_determinism_gate disagrees with recomputed gate result"
 
         # Re-verify T vs PK exact prefix ([0, d) codes & [0, d * 1920) PCM16)
         for ctx_id in ("ctx_I", "ctx_II"):
@@ -2388,8 +2721,11 @@ def verify_published_discovery_study(
                 pcm_by_trial[tid_t][: d_step * FRAME_HOP_SAMPLES],
             )
 
-        # Verify summary comparison synced with SQLite
+        # Verify summary comparison synced with SQLite & warm_reset_gate
         sum_disk = json.loads((sdir / "discovery_summary.json").read_text(encoding="utf-8"))
+        assert canonical_json_bytes(sum_disk.get("warm_reset_gate")) == canonical_json_bytes(
+            wrg_re
+        ), "discovery_summary.json warm_reset_gate disagrees with recomputed gate result"
         sum_key = make_comparison_key(study_id, "discovery_pilot_summary", EXTRACTOR_VERSION)
         sum_row = conn.execute(
             "SELECT payload_json FROM comparisons WHERE comparison_key = ?", (sum_key,)

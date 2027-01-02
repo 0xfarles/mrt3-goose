@@ -52,6 +52,8 @@ from mrt3_goose.experiments.discovery_pilot import (
     PINNED_RESERVE_C1,
     REQUIRED_PROMPT_SOURCE_STUDY,
     build_discovery_dry_run_manifest,
+    build_discovery_trial_plan,
+    compare_warm_reset_pair,
     compute_objective_onset_sec,
     load_pinned_discovery_prompts,
     run_discovery_pilot,
@@ -64,12 +66,15 @@ from mrt3_goose.experiments.mlx_driver import (
     build_expected_packed_conditioning,
     compile_performance_schedule,
     expected_cfg_bins,
+    expected_prng_key_u32,
+    verify_call_trace_against_schedule,
     verify_mlxfn_step_args,
 )
 from mrt3_goose.experiments.schema import (
     atomic_write_json,
     sha256_array,
     sha256_bytes,
+    sha256_json,
 )
 
 SR = TARGET_SAMPLE_RATE
@@ -530,7 +535,22 @@ class _FakeDiscoveryRunner:
         if out_call_trace_path is not None:
             packed_p = out_call_trace_path.with_suffix(".packed.npy")
             np.save(packed_p, packed)
-            prng_key = [int(seed) & 0xFFFFFFFF, (int(seed) * 2654435761) & 0xFFFFFFFF]
+            prng_key = expected_prng_key_u32(int(seed))
+            obs_scalars: dict[str, dict[str, Any]] = {}
+            for i_step in range(num_frames):
+                c_step = (
+                    cfg_scales_per_frame[i_step]
+                    if cfg_scales_per_frame is not None
+                    else cfg_scales
+                )
+                obs_scalars[str(i_step)] = {
+                    "temperature": round(float(temperature), 6),
+                    "top_k": int(top_k),
+                    "dad_alpha": round(float(dad_alpha), 6),
+                    "musiccoca": round(float(c_step["musiccoca"]), 6),
+                    "audio": round(float(c_step["audio"]), 6),
+                    "role": round(float(c_step["role"]), 6),
+                }
             atomic_write_json(
                 out_call_trace_path,
                 {
@@ -542,7 +562,9 @@ class _FakeDiscoveryRunner:
                     "packed_cond_shape": list(packed.shape),
                     "packed_cond_sha256": sha256_array(packed),
                     "packed_cond_npy_name": packed_p.name,
-                    "observed_scalars_by_step": {"0": dict(cfg_scales)},
+                    "signature_has_dad_alpha": True,
+                    "observed_scalars_sha256": sha256_json(obs_scalars),
+                    "observed_scalars_by_step": obs_scalars,
                 },
             )
         if self.mrt._mutate_template_on_call == self.calls:
@@ -891,7 +913,7 @@ def test_d1_warm_reset_gate_pass_fail_interrupt_recovery_and_order(
     led_sw.write_text(
         "\n".join(json.dumps(e) for p in pairs for e in p) + "\n", encoding="utf-8"
     )
-    with pytest.raises(AssertionError, match="dispatched before all 3 warm-reset gate takes"):
+    with pytest.raises(AssertionError, match="dispatched without exact A0 -> B -> A1 gate"):
         verify_published_discovery_study(
             study_id=sid, repo_root=r_sw, experiments_root=e_sw, practice_studio_root=r_sw
         )
@@ -1222,3 +1244,422 @@ def test_d1_catalog_v2_disposable_upgrade_and_pre_reveal_lock_ballot(
     tone = np.zeros((RUN_TOTAL_FRAMES, 2), dtype=np.float32)
     tone[2 * SR : 3 * SR, :] = 0.1
     assert compute_objective_onset_sec(tone) == 2.0
+
+
+# ==============================================================================
+# Test 6: D1/D2 Review Finding 1 — Reset Mutation, Missing Proof & Resume Guard
+# ==============================================================================
+
+
+def test_d1_review_finding1_template_mutation_missing_proof_and_resume_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep failed resets failed across restart, reject missing post-render proof without
+    fabricating after-hashes, preserve genuine post-proof recovery, & refuse --resume on
+    completed publication with zero mutated files."""
+    import mrt3_goose.experiments.discovery_pilot as dp_mod
+
+    monkeypatch.setattr(dp_mod, "practice_studio_launcher_revision", lambda _: "00dd70f-dirty")
+    sid = "discovery_test_v1"
+
+    # 6A. Live mutate on A1 (slot 3): stops immediately at 3 calls; resume refuses with 0 calls.
+    repo_m, exp_m, sdir_m, _ = _setup_synthetic_discovery_env(tmp_path / "mutate")
+    led_m = sdir_m / "_budget/render_budget.jsonl"
+    drv_m1 = _make_fake_driver(
+        repo_root=repo_m, budget_ledger=led_m, max_renders=11, mutate_template_on_call=3
+    )
+    res_m1 = run_discovery_pilot(
+        study_id=sid, repo_root=repo_m, experiments_root=exp_m, practice_studio_root=repo_m,
+        model_name="fake_cotter_s0400", driver_override=drv_m1,
+    )
+    assert drv_m1._runner.calls == 3
+    assert res_m1["study_status"] == "stopped_incomplete"
+    assert res_m1["stop_reason"] == "model_initial_state_template_mutated"
+    assert not (sdir_m / "_in_progress.json").exists()
+    assert not (sdir_m / "audition/public_queue.json").exists()
+
+    drv_m2 = _make_fake_driver(repo_root=repo_m, budget_ledger=led_m, max_renders=11)
+    with pytest.raises(RuntimeError, match="stopped_incomplete"):
+        run_discovery_pilot(
+            study_id=sid, repo_root=repo_m, experiments_root=exp_m, practice_studio_root=repo_m,
+            model_name="fake_cotter_s0400", resume=True, driver_override=drv_m2,
+        )
+    assert drv_m2._runner.calls == 0
+    ver_m = verify_published_discovery_study(
+        study_id=sid, repo_root=repo_m, experiments_root=exp_m, practice_studio_root=repo_m,
+        allow_stopped=True,
+    )
+    assert ver_m["verified"] is True and ver_m["budget_dispatched"] == 3
+
+    # 6B. Crash AFTER A1 ledger completion BEFORE post-render proof persisted -> resume stops!
+    repo_mp, exp_mp, sdir_mp, _ = _setup_synthetic_discovery_env(tmp_path / "missing_proof")
+    led_mp = sdir_mp / "_budget/render_budget.jsonl"
+    drv_mp1 = _make_fake_driver(repo_root=repo_mp, budget_ledger=led_mp, max_renders=11)
+    orig_hash = dp_mod.hash_mlx_state_template
+    hash_calls = 0
+
+    def _crash_before_post_proof(state_list: Any) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        # Call 1=pristine, 2=A0 bef, 3=A0 aft, 4=B bef, 5=B aft, 6=A1 bef, 7=A1 aft -> crash!
+        if hash_calls == 7:
+            raise KeyboardInterrupt("simulated kill before post-render template proof written")
+        return orig_hash(state_list)
+
+    monkeypatch.setattr(dp_mod, "hash_mlx_state_template", _crash_before_post_proof)
+    with pytest.raises(KeyboardInterrupt):
+        run_discovery_pilot(
+            study_id=sid, repo_root=repo_mp, experiments_root=exp_mp,
+            practice_studio_root=repo_mp, model_name="fake_cotter_s0400",
+            driver_override=drv_mp1,
+        )
+    monkeypatch.setattr(dp_mod, "hash_mlx_state_template", orig_hash)
+    assert drv_mp1._runner.calls == 3
+    pfiles = list((sdir_mp / "_pending").glob("*.json"))
+    assert len(pfiles) == 1
+    pdoc = json.loads(pfiles[0].read_text("utf-8"))
+    assert "post_render_template_check_passed" not in pdoc
+
+    drv_mp2 = _make_fake_driver(repo_root=repo_mp, budget_ledger=led_mp, max_renders=11)
+    res_mp2 = run_discovery_pilot(
+        study_id=sid, repo_root=repo_mp, experiments_root=exp_mp,
+        practice_studio_root=repo_mp, model_name="fake_cotter_s0400",
+        resume=True, driver_override=drv_mp2,
+    )
+    assert drv_mp2._runner.calls == 0
+    assert res_mp2["study_status"] == "stopped_incomplete"
+    assert res_mp2["stop_reason"] == "missing_or_failed_post_render_template_proof"
+    a1_mf = json.loads(
+        (
+            sdir_mp
+            / "attempts"
+            / f"{sid}__gate_warm_repeat__ctx_I__PK"
+            / f"{sid}__gate_warm_repeat__ctx_I__PK__attempt_1"
+            / "manifest.json"
+        ).read_text("utf-8")
+    )
+    assert a1_mf["model_template_sha256_after"] is None
+    assert a1_mf["post_render_template_check_passed"] is False
+    assert (
+        verify_published_discovery_study(
+            study_id=sid, repo_root=repo_mp, experiments_root=exp_mp,
+            practice_studio_root=repo_mp, allow_stopped=True,
+        )["verified"]
+        is True
+    )
+
+    # 6C. --resume on completed publication with no _in_progress.json refuses & changes 0 files!
+    repo_c, exp_c, sdir_c, _ = _setup_synthetic_discovery_env(tmp_path / "completed_resume")
+    led_c = sdir_c / "_budget/render_budget.jsonl"
+    drv_c1 = _make_fake_driver(repo_root=repo_c, budget_ledger=led_c, max_renders=11)
+    res_c1 = run_discovery_pilot(
+        study_id=sid, repo_root=repo_c, experiments_root=exp_c, practice_studio_root=repo_c,
+        model_name="fake_cotter_s0400", driver_override=drv_c1,
+    )
+    assert res_c1["study_status"] == "completed" and not (sdir_c / "_in_progress.json").exists()
+
+    def _snap(root_dir: Path) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(root_dir)): hashlib.sha256(p.read_bytes()).digest()
+            for p in root_dir.rglob("*")
+            if p.is_file()
+        }
+
+    before_snap = _snap(sdir_c)
+    drv_c2 = _make_fake_driver(repo_root=repo_c, budget_ledger=led_c, max_renders=11)
+    with pytest.raises(FileExistsError, match="already completed and published"):
+        run_discovery_pilot(
+            study_id=sid, repo_root=repo_c, experiments_root=exp_c, practice_studio_root=repo_c,
+            model_name="fake_cotter_s0400", resume=True, driver_override=drv_c2,
+        )
+    assert drv_c2._runner.calls == 0
+    assert _snap(sdir_c) == before_snap
+
+
+# ==============================================================================
+# Test 7: D1/D2 Review Finding 2 — Intervening Take Trace & Clean Tampers
+# ==============================================================================
+
+
+def test_d1_review_finding2_intervening_take_trace_and_verifier_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject contradictory B trace inside charged call, validate native packed shape/dtype &
+    all 724 observed scalar steps, and reject B<->A1 ledger swap, missing B trace, & empty gate."""
+    import mrt3_goose.experiments.discovery_pilot as dp_mod
+
+    monkeypatch.setattr(dp_mod, "practice_studio_launcher_revision", lambda _: "00dd70f-dirty")
+    sid = "discovery_test_v1"
+
+    # 7A. Contradictory B trace (seed 42, key [0,0], audio=999) fails inside slot 2!
+    repo_t, exp_t, sdir_t, _ = _setup_synthetic_discovery_env(tmp_path / "trace")
+    led_t = sdir_t / "_budget/render_budget.jsonl"
+    drv_t = _make_fake_driver(repo_root=repo_t, budget_ledger=led_t, max_renders=11)
+    orig_rb1 = drv_t._runner.render_batch1
+
+    def _corrupt_b_trace(**kw: Any) -> Any:
+        n = drv_t._runner.calls + 1
+        out = orig_rb1(**kw)
+        if n == 2:
+            p = kw["out_call_trace_path"]
+            row = json.loads(p.read_text("utf-8"))
+            row["prng_key_u32"] = [0, 0]
+            row["seed"] = 42
+            row["observed_scalars_by_step"]["0"]["audio"] = 999.0
+            p.write_text(json.dumps(row), encoding="utf-8")
+        return out
+
+    drv_t._runner.render_batch1 = _corrupt_b_trace  # type: ignore[method-assign]
+    with pytest.raises(AssertionError):
+        run_discovery_pilot(
+            study_id=sid, repo_root=repo_t, experiments_root=exp_t, practice_studio_root=repo_t,
+            model_name="fake_cotter_s0400", driver_override=drv_t,
+        )
+    assert drv_t._runner.calls == 2  # Blocked A1 and all 8 expansion takes!
+    led_rows = [json.loads(ln) for ln in led_t.read_text("utf-8").splitlines() if ln.strip()]
+    assert led_rows[-1]["status"] == "failed"
+
+    # 7B. Clean run + 3 independent verifier tampers + native packed shape/dtype + step-350 scalar
+    repo_c, exp_c, sdir_c, _ = _setup_synthetic_discovery_env(tmp_path / "clean_tamper")
+    led_c = sdir_c / "_budget/render_budget.jsonl"
+    drv_c = _make_fake_driver(repo_root=repo_c, budget_ledger=led_c, max_renders=11)
+    res_c = run_discovery_pilot(
+        study_id=sid, repo_root=repo_c, experiments_root=exp_c, practice_studio_root=repo_c,
+        model_name="fake_cotter_s0400", driver_override=drv_c,
+    )
+    assert res_c["study_status"] == "completed"
+
+    def _assert_tamper_rejected(target_path: Path, mutated: bytes | None) -> None:
+        orig = target_path.read_bytes()
+        try:
+            if mutated is None:
+                target_path.unlink()
+            else:
+                target_path.write_bytes(mutated)
+            with pytest.raises(AssertionError):
+                verify_published_discovery_study(
+                    study_id=sid, repo_root=repo_c, experiments_root=exp_c,
+                    practice_studio_root=repo_c,
+                )
+        finally:
+            target_path.write_bytes(orig)
+
+    # Tamper 1: Swap B (slot 2) and A1 (slot 3) pairs in budget ledger with consecutive slots
+    rows = [json.loads(ln) for ln in led_c.read_text("utf-8").splitlines() if ln.strip()]
+    rows[2:6] = rows[4:6] + rows[2:4]
+    rows[2]["slot_number"] = 2
+    rows[4]["slot_number"] = 3
+    _assert_tamper_rejected(led_c, "".join(json.dumps(r) + "\n" for r in rows).encode("utf-8"))
+
+    # Tamper 2: Remove B's call_trace.json
+    b_trace_p = sdir_c / "mlx_renders/ctx_II/K/1337_ctx_II_K.call_trace.json"
+    _assert_tamper_rejected(b_trace_p, None)
+
+    # Tamper 3: Empty warm_reset_gate.json
+    _assert_tamper_rejected(sdir_c / "warm_reset_gate.json", b"{}")
+
+    # Direct check: native float32 packed array, wrong shape, & step-350 scalar mismatch rejected!
+    sched = compile_performance_schedule(
+        {
+            "num_frames": DISCOVERY_NUM_STEPS,
+            "baseline_cfg": DISCOVERY_BASELINE_CFG,
+            "window_audio_cfg": DISCOVERY_BASELINE_CFG["audio"],
+            "window_start_step": 0,
+            "window_end_step": 0,
+        }
+    )
+    b_toks = np.load(sdir_c / "mlx_renders/ctx_II/K/1337_ctx_II_K_input_tokens.npy")
+    b_packed_p = b_trace_p.with_suffix(".packed.npy")
+    orig_packed = np.load(b_packed_p)
+    orig_trace_bytes = b_trace_p.read_bytes()
+    orig_packed_bytes = b_packed_p.read_bytes()
+    try:
+        # Float dtype packed array rejected before cast
+        np.save(b_packed_p, orig_packed.astype(np.float32))
+        with pytest.raises(AssertionError, match="non-integer dtype"):
+            verify_call_trace_against_schedule(
+                call_trace_path=b_trace_p,
+                guitar_tokens=b_toks,
+                style_codes_raw=PINNED_CONTRAST_B3["codes_12"],
+                schedule=sched,
+                expected_seed=1337,
+            )
+        # Wrong native shape rejected before reshape
+        np.save(b_packed_p, orig_packed[:, :20])
+        with pytest.raises(AssertionError, match="native shape"):
+            verify_call_trace_against_schedule(
+                call_trace_path=b_trace_p,
+                guitar_tokens=b_toks,
+                style_codes_raw=PINNED_CONTRAST_B3["codes_12"],
+                schedule=sched,
+                expected_seed=1337,
+            )
+        b_packed_p.write_bytes(orig_packed_bytes)
+
+        # Non-checkpoint step 350 scalar corruption caught even if sha updated!
+        doc_350 = json.loads(orig_trace_bytes.decode("utf-8"))
+        doc_350["observed_scalars_by_step"]["350"]["audio"] = 2.5
+        doc_350["observed_scalars_sha256"] = sha256_json(doc_350["observed_scalars_by_step"])
+        b_trace_p.write_text(json.dumps(doc_350), encoding="utf-8")
+        with pytest.raises(AssertionError, match="Step 350"):
+            verify_call_trace_against_schedule(
+                call_trace_path=b_trace_p,
+                guitar_tokens=b_toks,
+                style_codes_raw=PINNED_CONTRAST_B3["codes_12"],
+                schedule=sched,
+                expected_seed=1337,
+            )
+    finally:
+        b_trace_p.write_bytes(orig_trace_bytes)
+        b_packed_p.write_bytes(orig_packed_bytes)
+
+    # Full-horizon observed_scalars mismatch at step 350 caught by compare_warm_reset_pair!
+    a0_obs = json.loads(
+        (sdir_c / "mlx_renders/ctx_I/PK/42_ctx_I_PK.call_trace.json").read_text("utf-8")
+    )["observed_scalars_by_step"]
+    a1_obs = json.loads(json.dumps(a0_obs))
+    a1_obs["350"]["role"] = 1.0
+    zero_inp = np.zeros((DISCOVERY_NUM_STEPS, 8), dtype=np.int32)
+    zero_pk = np.zeros((DISCOVERY_NUM_STEPS, 21), dtype=np.int32)
+    zero_c = np.zeros((DISCOVERY_NUM_STEPS, 12), dtype=np.int32)
+    zero_p = np.zeros((DISCOVERY_NUM_STEPS * FRAME_HOP_SAMPLES, 2), dtype=np.float32)
+    cmp = compare_warm_reset_pair(
+        a0_input_tokens=zero_inp,
+        a1_input_tokens=zero_inp,
+        a0_packed_rows=zero_pk,
+        a1_packed_rows=zero_pk,
+        a0_prng_key_u32=[0, 42],
+        a1_prng_key_u32=[0, 42],
+        a0_controls_sha256="x",
+        a1_controls_sha256="x",
+        a0_observed_scalars=a0_obs,
+        a1_observed_scalars=a1_obs,
+        a0_all_codes=zero_c,
+        a1_all_codes=zero_c,
+        a0_pcm=zero_p,
+        a1_pcm=zero_p,
+        a0_wav_sha256="w",
+        a1_wav_sha256="w",
+        worker_sessions={"A0": "ws1", "B": "ws1", "A1": "ws1"},
+        template_hashes={"model_A0": "h", "model_B": "h", "model_A1": "h"},
+    )
+    assert cmp["passed"] is False and cmp["observed_scalars_exact"] is False
+    assert cmp["first_mismatch"]["stage"] == "observed_scalars"
+    assert cmp["first_mismatch"]["step"] == 350
+
+
+# ==============================================================================
+# Test 8: D1/D2 Review Finding 3 — Fail-Fast Overload & Prefix Stop
+# ==============================================================================
+
+
+def test_d1_review_finding3_fail_fast_overload_and_prefix_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop immediately on full-scale overload (take 2) and on first T-vs-PK prefix mismatch
+    (slot 8, including recovered takes), leaving verifiable stopped_incomplete with no queue."""
+    import mrt3_goose.experiments.discovery_pilot as dp_mod
+
+    monkeypatch.setattr(dp_mod, "practice_studio_launcher_revision", lambda _: "00dd70f-dirty")
+    sid = "discovery_test_v1"
+
+    # 8A. Full-scale overload (-1.0) on take 2 stops IMMEDIATELY at 2 calls!
+    repo_o, exp_o, sdir_o, _ = _setup_synthetic_discovery_env(tmp_path / "overload")
+    led_o = sdir_o / "_budget/render_budget.jsonl"
+    drv_o = _make_fake_driver(repo_root=repo_o, budget_ledger=led_o, max_renders=11)
+    orig_o = drv_o._runner.render_batch1
+
+    def _overload_take2(**kw: Any) -> Any:
+        n = drv_o._runner.calls + 1
+        wav, q0, hit, dt = orig_o(**kw)
+        if n == 2:
+            wav[1, 0] = -1.0
+            sf.write(kw["out_wav_path"], wav, SR, subtype="PCM_16")
+        return wav, q0, hit, dt
+
+    drv_o._runner.render_batch1 = _overload_take2  # type: ignore[method-assign]
+    res_o = run_discovery_pilot(
+        study_id=sid, repo_root=repo_o, experiments_root=exp_o, practice_studio_root=repo_o,
+        model_name="fake_cotter_s0400", driver_override=drv_o,
+    )
+    assert drv_o._runner.calls == 2
+    assert res_o["study_status"] == "stopped_incomplete"
+    assert res_o["stop_reason"] == "hazardous_overload_peak_detected"
+    assert not (sdir_o / "_in_progress.json").exists()
+    assert not (sdir_o / "audition/public_queue.json").exists()
+    ver_o = verify_published_discovery_study(
+        study_id=sid, repo_root=repo_o, experiments_root=exp_o, practice_studio_root=repo_o,
+        allow_stopped=True,
+    )
+    assert ver_o["verified"] is True and ver_o["budget_dispatched"] == 2
+
+    # 8B. T vs PK prefix mismatch stops IMMEDIATELY as soon as the first (PK, T) pair completes!
+    repo_p, exp_p, sdir_p, bundle_p = _setup_synthetic_discovery_env(tmp_path / "prefix")
+    prompts_p = load_pinned_discovery_prompts(exp_p)
+    plan_p = build_discovery_trial_plan(
+        study_id=sid, prompts=prompts_p, bundle=bundle_p, model_name="fake_cotter_s0400"
+    )
+    seen_arms_by_ctx: dict[str, set[str]] = {"ctx_I": set(), "ctx_II": set()}
+    first_pair_slot = 0
+    for tr_p in plan_p:
+        seen_arms_by_ctx[str(tr_p["context_id"])].add(str(tr_p["arm"]))
+        if {"PK", "T"}.issubset(seen_arms_by_ctx[str(tr_p["context_id"])]):
+            first_pair_slot = int(tr_p["order_index"])
+            break
+    assert 4 <= first_pair_slot < 11
+
+    led_p = sdir_p / "_budget/render_budget.jsonl"
+    drv_p1 = _make_fake_driver(repo_root=repo_p, budget_ledger=led_p, max_renders=11)
+    orig_p = drv_p1._runner.render_batch1
+
+    def _corrupt_t_prefix(**kw: Any) -> Any:
+        wav, q0, hit, dt = orig_p(**kw)
+        if kw["out_wav_path"].stem.split("_")[-1] == "T":
+            wav[0, 0] = 0.55
+            sf.write(kw["out_wav_path"], wav, SR, subtype="PCM_16")
+        return wav, q0, hit, dt
+
+    drv_p1._runner.render_batch1 = _corrupt_t_prefix  # type: ignore[method-assign]
+    res_p1 = run_discovery_pilot(
+        study_id=sid, repo_root=repo_p, experiments_root=exp_p, practice_studio_root=repo_p,
+        model_name="fake_cotter_s0400", driver_override=drv_p1,
+    )
+    assert drv_p1._runner.calls == first_pair_slot
+    assert res_p1["study_status"] == "stopped_incomplete"
+    assert res_p1["stop_reason"] == "t_vs_pk_prefix_mismatch"
+    assert not (sdir_p / "_in_progress.json").exists()
+    assert not (sdir_p / "audition/public_queue.json").exists()
+
+    # Resume on durable stopped prefix mismatch refuses with 0 extra calls!
+    drv_p2 = _make_fake_driver(repo_root=repo_p, budget_ledger=led_p, max_renders=11)
+    with pytest.raises(RuntimeError, match="stopped_incomplete"):
+        run_discovery_pilot(
+            study_id=sid, repo_root=repo_p, experiments_root=exp_p, practice_studio_root=repo_p,
+            model_name="fake_cotter_s0400", resume=True, driver_override=drv_p2,
+        )
+    assert drv_p2._runner.calls == 0
+    ver_p = verify_published_discovery_study(
+        study_id=sid, repo_root=repo_p, experiments_root=exp_p, practice_studio_root=repo_p,
+        allow_stopped=True,
+    )
+    assert ver_p["verified"] is True and ver_p["budget_dispatched"] == first_pair_slot
+
+    # 8C. Recovered pair prefix mismatch (crash right after slot 8) stops on resume with 0 calls!
+    (sdir_p / "study_state.json").unlink()
+    atomic_write_json(sdir_p / "_in_progress.json", {"study_id": sid, "status": "in_progress"})
+    drv_p3 = _make_fake_driver(repo_root=repo_p, budget_ledger=led_p, max_renders=11)
+    res_p3 = run_discovery_pilot(
+        study_id=sid, repo_root=repo_p, experiments_root=exp_p, practice_studio_root=repo_p,
+        model_name="fake_cotter_s0400", resume=True, driver_override=drv_p3,
+    )
+    assert drv_p3._runner.calls == 0
+    assert res_p3["study_status"] == "stopped_incomplete"
+    assert res_p3["stop_reason"] == "t_vs_pk_prefix_mismatch"
+    assert not (sdir_p / "_in_progress.json").exists()
+    assert (
+        verify_published_discovery_study(
+            study_id=sid, repo_root=repo_p, experiments_root=exp_p, practice_studio_root=repo_p,
+            allow_stopped=True,
+        )["verified"]
+        is True
+    )

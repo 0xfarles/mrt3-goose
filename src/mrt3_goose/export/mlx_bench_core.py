@@ -188,6 +188,15 @@ def parse_batch_state_indices(metadata: dict[str, str]) -> list[int]:
     return indices
 
 
+def expected_prng_key_u32(seed: int) -> list[int]:
+    """Exact uint32 `(1, 2)` key produced by `mx.random.key(int(seed))` (pure CPU, no Metal)."""
+    s = int(seed)
+    assert not isinstance(seed, bool) and 0 <= s < (1 << 64), (
+        f"MLX uint64 seed out of range: {seed}"
+    )
+    return [int((s >> 32) & 0xFFFFFFFF), int(s & 0xFFFFFFFF)]
+
+
 def seed_initial_state(
     initial_state: list[Any],
     seed: int,
@@ -456,6 +465,10 @@ class FrontierMlxRunner:
 
         state, prng_idx = seed_initial_state(mrt._initial_state, seed=seed, batch_size=1)
         prng_key_u32 = [int(x) for x in np.asarray(state[prng_idx], dtype=np.uint32).reshape(-1)]
+        exp_key = expected_prng_key_u32(seed)
+        assert prng_key_u32 == exp_key, (
+            f"Seeded PRNG key {prng_key_u32} != expected {exp_key} for seed={seed}"
+        )
         fixed_style_toks = (
             None
             if style_tokens_per_frame is not None
@@ -470,7 +483,6 @@ class FrontierMlxRunner:
         fixed_role_tok = _encode_role_tok(role) if role_per_frame is None else None
         has_dad = str(mrt.metadata.get("signature_has_dad_alpha", "false")).lower() == "true"
         scale_offset = 4 if has_dad else 3
-        trace_checkpoints = {0, 96, 97, 99, 100, max(0, num_frames - 1)}
 
         audio_frames: list[np.ndarray] = []
         q0_tokens: list[int] = []
@@ -499,27 +511,33 @@ class FrontierMlxRunner:
             )
             args = mrt._build_mlxfn_args(conditioning, cur_cfg, float(temperature), int(top_k))
             if out_call_trace_path is not None:
-                packed_row = np.asarray(args[0], dtype=np.int32).reshape(-1)
+                raw_packed = np.asarray(args[0])
+                assert np.issubdtype(raw_packed.dtype, np.integer), (
+                    f"Step {t_idx} args[0] must have integer dtype, got {raw_packed.dtype}"
+                )
+                assert raw_packed.shape == (1, 1, 21), (
+                    f"Step {t_idx} args[0] expected shape (1, 1, 21), got {raw_packed.shape}"
+                )
+                packed_row = np.asarray(raw_packed, dtype=np.int32).reshape(21)
                 packed_cond_rows.append(packed_row)
-                if t_idx in trace_checkpoints:
-                    observed_scalars_by_step[str(t_idx)] = {
-                        "temperature": round(float(np.asarray(args[1]).reshape(-1)[0]), 6),
-                        "top_k": int(round(float(np.asarray(args[2]).reshape(-1)[0]))),
-                        "dad_alpha": (
-                            round(float(np.asarray(args[3]).reshape(-1)[0]), 6)
-                            if has_dad
-                            else None
-                        ),
-                        "musiccoca": round(
-                            float(np.asarray(args[scale_offset + 0]).reshape(-1)[0]), 6
-                        ),
-                        "audio": round(
-                            float(np.asarray(args[scale_offset + 1]).reshape(-1)[0]), 6
-                        ),
-                        "role": round(
-                            float(np.asarray(args[scale_offset + 2]).reshape(-1)[0]), 6
-                        ),
-                    }
+                observed_scalars_by_step[str(t_idx)] = {
+                    "temperature": round(float(np.asarray(args[1]).reshape(-1)[0]), 6),
+                    "top_k": int(round(float(np.asarray(args[2]).reshape(-1)[0]))),
+                    "dad_alpha": (
+                        round(float(np.asarray(args[3]).reshape(-1)[0]), 6)
+                        if has_dad
+                        else None
+                    ),
+                    "musiccoca": round(
+                        float(np.asarray(args[scale_offset + 0]).reshape(-1)[0]), 6
+                    ),
+                    "audio": round(
+                        float(np.asarray(args[scale_offset + 1]).reshape(-1)[0]), 6
+                    ),
+                    "role": round(
+                        float(np.asarray(args[scale_offset + 2]).reshape(-1)[0]), 6
+                    ),
+                }
             outputs = mrt._fn(args + state)
             mx.eval(outputs)
             audio_frames.append(np.array(outputs[0]))
@@ -563,6 +581,7 @@ class FrontierMlxRunner:
                     "packed_cond_npy_name": packed_npy_path.name,
                     "scale_offset": scale_offset,
                     "signature_has_dad_alpha": has_dad,
+                    "observed_scalars_sha256": _sha256_json(observed_scalars_by_step),
                     "observed_scalars_by_step": observed_scalars_by_step,
                 },
             )
